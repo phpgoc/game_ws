@@ -3,7 +3,7 @@ use share_type_public::games::who_is_landlord::*;
 use std::collections::BTreeMap;
 const PLAYER_COUNT: usize = 3;
 const DECK_SIZE: usize = 54;
-const HAND_SIZE: usize = 17;
+const HAND_SIZE: usize = DECK_SIZE / PLAYER_COUNT;
 const BASE_SCORE: i32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ComboKind {
@@ -51,11 +51,9 @@ pub(crate) struct AutomaticTurn {
     #[allow(dead_code)]
     pub revision: u64,
     pub position: usize,
-    pub phase: WhoIsLandlordPhase,
     pub hand: Vec<i32>,
     pub hand_sizes: [usize; PLAYER_COUNT],
     pub self_is_landlord: bool,
-    pub bottom_cards: Vec<i32>,
     pub last_play_position: Option<usize>,
     pub last_play: Vec<i32>,
     pub play_history: Vec<PublicPlay>,
@@ -66,9 +64,7 @@ pub(crate) struct AutomaticTurn {
 impl AutomaticTurn {
     pub(crate) fn legal_play(&self, cards: &[i32]) -> bool {
         if cards.is_empty()
-            || cards
-                .iter()
-                .any(|card| !self.hand.contains(card))
+            || cards.iter().any(|card| !self.hand.contains(card))
             || cards.iter().collect::<std::collections::HashSet<_>>().len() != cards.len()
         {
             return false;
@@ -81,11 +77,6 @@ impl AutomaticTurn {
     }
 
     pub(crate) fn decide(&self) -> WhoIsLandlordAction {
-        if self.phase == WhoIsLandlordPhase::BURY {
-            return WhoIsLandlordAction::Bury {
-                cards: self.hand.iter().rev().take(3).copied().collect(),
-            };
-        }
         let mut ordered = self.hand.clone();
         ordered.sort_by_key(|card| (card_rank(*card), *card));
         ordered
@@ -114,9 +105,7 @@ pub(crate) struct Room {
     players: [PlayerSlot; PLAYER_COUNT],
     landlord_position: usize,
     current_position: usize,
-    first_position: usize,
     pub(crate) phase: WhoIsLandlordPhase,
-    bottom_cards: Vec<i32>,
     last_play: Option<Play>,
     consecutive_passes: usize,
     bomb_count: i32,
@@ -133,9 +122,6 @@ impl Room {
         let first_position = rng.random_range(0..PLAYER_COUNT);
         let players = std::array::from_fn(|position| {
             let mut hand = deck[position * HAND_SIZE..(position + 1) * HAND_SIZE].to_vec();
-            if position == landlord_position {
-                hand.extend_from_slice(&deck[51..]);
-            }
             sort_hand(&mut hand);
             PlayerSlot {
                 name: names[position].clone(),
@@ -153,9 +139,7 @@ impl Room {
             players,
             landlord_position,
             current_position: first_position,
-            first_position,
-            phase: WhoIsLandlordPhase::BURY,
-            bottom_cards: Vec::new(),
+            phase: WhoIsLandlordPhase::PLAY,
             last_play: None,
             consecutive_passes: 0,
             bomb_count: 0,
@@ -205,9 +189,7 @@ impl Room {
         {
             return false;
         }
-        let bury = matches!(action, WhoIsLandlordAction::Bury { .. });
         let valid = match action {
-            WhoIsLandlordAction::Bury { cards } => Self::bury_cards(self, position, cards),
             WhoIsLandlordAction::Play { cards }
                 if self.phase == WhoIsLandlordPhase::PLAY && position == self.current_position =>
             {
@@ -220,26 +202,12 @@ impl Room {
             }
             _ => false,
         };
-        if valid && !bury {
+        if valid {
             self.advance();
         }
         valid
     }
     pub(crate) fn automatic_step(&mut self) -> bool {
-        if self.phase == WhoIsLandlordPhase::BURY {
-            let position = self.landlord_position;
-            if !self.players[position].away && !self.players[position].automated {
-                return false;
-            }
-            let cards = self.players[position]
-                .hand
-                .iter()
-                .rev()
-                .take(3)
-                .copied()
-                .collect();
-            return Self::bury_cards(self, position, cards);
-        }
         if self.phase != WhoIsLandlordPhase::PLAY
             || (!self.players[self.current_position].away
                 && !self.players[self.current_position].automated)
@@ -295,23 +263,6 @@ impl Room {
             self.current_position = (self.current_position + 1) % PLAYER_COUNT;
         }
     }
-    /// 处理地主埋牌并切换到出牌阶段。
-    fn bury_cards(room: &mut Room, position: usize, cards: Vec<i32>) -> bool {
-        if room.phase != WhoIsLandlordPhase::BURY || position != room.landlord_position {
-            return false;
-        }
-        let cards = normalize_cards(cards);
-        if cards.len() != 3 || !contains_cards(&room.players[position].hand, &cards) {
-            return false;
-        }
-        remove_cards(&mut room.players[position].hand, &cards);
-        room.bottom_cards = cards;
-        sort_hand(&mut room.players[position].hand);
-        room.phase = WhoIsLandlordPhase::PLAY;
-        room.current_position = room.first_position;
-        true
-    }
-
     /// 验证牌型和压制关系后执行一次出牌。
     fn play_cards(room: &mut Room, position: usize, cards: Vec<i32>) -> bool {
         let cards = normalize_cards(cards);
@@ -393,14 +344,7 @@ impl Room {
                 .map(|(position, player)| WhoIsLandlordPlayerView {
                     position: position as i32,
                     name: player.name.clone(),
-                    // 埋牌结束前统一显示17张，避免从张数泄露地主身份。
-                    card_count: if self.phase == WhoIsLandlordPhase::BURY
-                        && position != viewer_position
-                    {
-                        HAND_SIZE as i32
-                    } else {
-                        player.hand.len() as i32
-                    },
+                    card_count: player.hand.len() as i32,
                     connected: player.connected,
                     away: player.away,
                     role: if reveal_roles || position == viewer_position {
@@ -415,14 +359,6 @@ impl Room {
                 })
                 .collect(),
             hand: self.players[viewer_position].hand.clone(),
-            bottom_cards: if matches!(
-                self.phase,
-                WhoIsLandlordPhase::PLAY | WhoIsLandlordPhase::SETTLEMENT
-            ) {
-                self.bottom_cards.clone()
-            } else {
-                Vec::new()
-            },
             last_play_position: self.last_play.as_ref().map(|play| play.position as i32),
             last_play_cards: self
                 .last_play
@@ -442,11 +378,9 @@ impl Room {
         AutomaticTurn {
             revision: self.play_history_revision(),
             position,
-            phase: self.phase,
             hand: self.players[position].hand.clone(),
             hand_sizes: std::array::from_fn(|seat| self.players[seat].hand.len()),
             self_is_landlord: position == self.landlord_position,
-            bottom_cards: self.bottom_cards.clone(),
             last_play_position: self.last_play.as_ref().map(|play| play.position),
             last_play: self
                 .last_play
@@ -479,9 +413,7 @@ fn smart_brain_action(room: &Room, position: usize) -> BrainAction {
     match crate::ai::choose_action(&room.automatic_turn(position, true)) {
         WhoIsLandlordAction::Play { cards } => BrainAction::Play(cards),
         WhoIsLandlordAction::Pass => BrainAction::Pass,
-        WhoIsLandlordAction::Bury { .. } | WhoIsLandlordAction::SetAuto { .. } => {
-            brain_action(room, position)
-        }
+        WhoIsLandlordAction::SetAuto { .. } => brain_action(room, position),
     }
 }
 

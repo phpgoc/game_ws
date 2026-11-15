@@ -157,7 +157,7 @@ fn private_snapshot_survives_reconnect_and_new_hand_uses_new_lifecycle() {
             .unwrap()
             .core
             .phase,
-        WhoIsLandlordPhase::BURY
+        WhoIsLandlordPhase::PLAY
     );
 }
 #[test]

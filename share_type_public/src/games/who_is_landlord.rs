@@ -28,7 +28,6 @@ pub struct WhoIsLandlordActionRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", content = "data")]
 pub enum WhoIsLandlordAction {
-    Bury { cards: Vec<i32> },
     Play { cards: Vec<i32> },
     Pass,
     SetAuto { intelligent: bool },
@@ -40,7 +39,6 @@ pub enum WhoIsLandlordAction {
 #[allow(non_camel_case_types)]
 pub enum WhoIsLandlordPhase {
     DEAL = 0,
-    BURY = 1,
     PLAY = 2,
     SETTLEMENT = 3,
 }
@@ -82,7 +80,6 @@ pub struct WhoIsLandlordStateEvent {
     pub phase: WhoIsLandlordPhase,
     pub players: Vec<WhoIsLandlordPlayerView>,
     pub hand: Vec<i32>,
-    pub bottom_cards: Vec<i32>,
     pub last_play_position: Option<i32>,
     pub last_play_cards: Vec<i32>,
     pub multiplier: i32,

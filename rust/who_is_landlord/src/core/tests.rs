@@ -8,63 +8,77 @@ fn room() -> Room {
     )
 }
 #[test]
-fn deal_and_roles_remain_private_and_buried_cards_become_public() {
-    for seed in 0..30 {
+fn every_player_receives_eighteen_cards_and_play_starts_with_private_roles() {
+    let mut seen_leaders = std::collections::BTreeSet::new();
+    for seed in 0..128 {
         let mut room = Room::new(
             "room".into(),
             ["A".into(), "B".into(), "C".into()],
             &mut StdRng::seed_from_u64(seed),
         );
         let landlord = room.landlord_position;
+        let leader = room.current_position;
+        seen_leaders.insert((landlord, leader));
+        assert_eq!(room.phase, WhoIsLandlordPhase::PLAY);
         let deck = room
             .players
             .iter()
             .flat_map(|p| p.hand.iter().copied())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(deck, (1..=54).collect());
+            .collect::<Vec<_>>();
+        assert_eq!(deck.len(), 54);
+        assert_eq!(
+            deck.into_iter().collect::<std::collections::BTreeSet<_>>(),
+            (1..=54).collect()
+        );
         for position in 0..3 {
             let state = room.state_for(position);
-            assert_eq!(state.hand.len(), if position == landlord { 20 } else { 17 });
+            assert_eq!(state.hand.len(), 18);
+            assert_eq!(state.current_position, leader as i32);
             assert_eq!(
                 state.landlord_position,
                 (position == landlord).then_some(landlord as i32)
             );
+            assert!(state.players.iter().all(|p| p.card_count == 18));
             for player in state.players {
                 assert_eq!(
-                    player.card_count,
-                    if position == landlord && player.position == position as i32 {
-                        20
+                    player.role,
+                    if player.position != position as i32 {
+                        WhoIsLandlordRole::UNKNOWN
+                    } else if position == landlord {
+                        WhoIsLandlordRole::LANDLORD
                     } else {
-                        17
+                        WhoIsLandlordRole::FARMER
                     }
                 );
-                if player.position != position as i32 {
-                    assert_eq!(player.role, WhoIsLandlordRole::UNKNOWN);
-                }
             }
+            let wire = serde_json::to_value(room.state_for(position)).unwrap();
+            assert!(wire.get("bottom_cards").is_none());
         }
-        let cards = room.players[landlord].hand[..3].to_vec();
+        let card = room.players[leader].hand[0];
         assert!(!room.apply(
-            (landlord + 1) % 3,
-            WhoIsLandlordAction::Bury {
-                cards: cards.clone()
-            }
+            (leader + 1) % 3,
+            WhoIsLandlordAction::Play { cards: vec![card] }
         ));
-        assert!(!room.apply(
-            landlord,
-            WhoIsLandlordAction::Bury {
-                cards: vec![cards[0]; 3]
-            }
-        ));
-        assert!(room.apply(landlord, WhoIsLandlordAction::Bury { cards }));
-        assert_eq!(room.current_position, room.first_position);
-        for position in 0..3 {
-            let state = room.state_for(position);
-            assert_eq!(state.bottom_cards.len(), 3);
-            assert_eq!(state.hand.len(), 17);
-            assert!(state.players.iter().all(|p| p.card_count == 17));
-        }
+        assert!(room.apply(leader, WhoIsLandlordAction::Play { cards: vec![card] }));
+        assert_eq!(room.players[leader].hand.len(), 17);
+        assert_eq!(room.current_position, (leader + 1) % 3);
     }
+    assert_eq!(
+        seen_leaders.len(),
+        9,
+        "the first player must remain independent of the hidden role"
+    );
+}
+
+#[test]
+fn removed_bury_action_and_phase_are_rejected_by_the_protocol() {
+    assert!(
+        serde_json::from_value::<WhoIsLandlordAction>(
+            serde_json::json!({"type":"Bury","data":{"cards":[1,2,3]}})
+        )
+        .is_err()
+    );
+    assert!(serde_json::from_value::<WhoIsLandlordPhase>(serde_json::json!(1)).is_err());
 }
 #[test]
 fn full_takeover_finishes_and_settlement_is_zero_sum() {
