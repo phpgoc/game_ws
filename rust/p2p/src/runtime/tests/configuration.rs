@@ -1,0 +1,88 @@
+use super::*;
+
+async fn invalid_timing(idle_timeout: Duration, heartbeat_interval: Duration, expected: &str) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (_stop, signal) = watch::channel(false);
+    let (ready, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let mut task = tokio::spawn(run_p2p_listener_until_stopped_with_options(
+        listener,
+        ice_config(),
+        idle_timeout,
+        heartbeat_interval,
+        signal,
+        Some(ready),
+        P2pRuntimeOptions::default(),
+    ));
+    let result = tokio::time::timeout(Duration::from_secs(2), &mut task).await;
+    if result.is_err() {
+        task.abort();
+        let _ = task.await;
+    }
+    let result = result
+        .expect("invalid timing must fail before accepting any connections")
+        .unwrap();
+    let error = match result {
+        Ok(_) => panic!("invalid timing must fail"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains(expected),
+        "unexpected error: {error}"
+    );
+    assert!(matches!(
+        ready_rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
+    assert!(TcpStream::connect(address).await.is_err());
+}
+
+#[tokio::test]
+async fn zero_heartbeat_is_rejected_before_readiness() {
+    invalid_timing(
+        Duration::from_secs(60),
+        Duration::ZERO,
+        "heartbeat_interval",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn zero_idle_timeout_is_rejected_before_readiness() {
+    invalid_timing(Duration::ZERO, Duration::from_secs(60), "idle_timeout").await;
+}
+
+#[tokio::test]
+async fn overflowing_heartbeat_is_rejected_before_readiness_and_accepting_clients() {
+    invalid_timing(Duration::from_secs(60), Duration::MAX, "heartbeat_interval").await;
+}
+
+#[tokio::test]
+async fn overflowing_idle_timeout_is_rejected_before_readiness_and_accepting_clients() {
+    invalid_timing(Duration::MAX, Duration::from_secs(60), "idle_timeout").await;
+}
+
+#[tokio::test]
+async fn positive_representable_timing_remains_valid() {
+    for duration in [Duration::from_nanos(1), Duration::from_secs(24 * 60 * 60)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (_stop, signal) = watch::channel(true);
+        let (ready, receiver) = std::sync::mpsc::sync_channel(1);
+        let stats = run_p2p_listener_until_stopped_with_options(
+            listener,
+            ice_config(),
+            duration,
+            duration,
+            signal,
+            Some(ready),
+            P2pRuntimeOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.client_count(), 0);
+        assert_eq!(stats.room_count().await, 0);
+        assert!(receiver.try_recv().is_ok());
+        assert!(TcpStream::connect(address).await.is_err());
+    }
+}

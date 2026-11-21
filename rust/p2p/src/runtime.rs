@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     future::Future,
     net::SocketAddr,
+    panic::AssertUnwindSafe,
     pin::Pin,
     sync::{
         Arc,
@@ -11,7 +12,10 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{SinkExt, StreamExt};
+use anyhow::Context;
+#[cfg(test)]
+use futures_util::SinkExt;
+use futures_util::{FutureExt, StreamExt};
 use serde_json::Value;
 use share_type_public::{
     CommonEvent, P2pRoutes, P2pSignalKind, P2pStartState, P2pWsCode, WsP2pJoinRequest,
@@ -21,12 +25,29 @@ use share_type_public::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Mutex, mpsc, watch},
+    sync::{Mutex, watch},
     task::JoinSet,
 };
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio_tungstenite::{
+    accept_async_with_config,
+    tungstenite::{Message, protocol::WebSocketConfig},
+};
 
 use crate::config::IceServiceConfig;
+#[cfg(test)]
+use tokio::sync::mpsc;
+
+mod dispatch;
+#[cfg(test)]
+#[path = "runtime/tests/dispatch_ordering.rs"]
+mod dispatch_ordering_tests;
+mod message_queue;
+mod outbound;
+mod rate_limit;
+use dispatch::PendingDispatch;
+use message_queue::{QueuedMessage, Sender, message_channel};
+use outbound::write_messages;
+use rate_limit::MessageRateLimiter;
 
 const MAX_CANDIDATE_BYTES: usize = 16 * 1024;
 const MAX_SDP_MID_BYTES: usize = 128;
@@ -37,9 +58,34 @@ const MAX_ROOM_BYTES: usize = 128;
 const MAX_SESSION_ID_BYTES: usize = 256;
 
 const MAX_SDP_BYTES: usize = 256 * 1024;
+// SDP 经 JSON 转义后最多扩为 6 倍，保留 envelope 余量且在解析 JSON 前限流量。
+const MAX_SIGNALING_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(10);
+const INBOUND_QUEUE_CAPACITY: usize = 32;
+const MAX_INBOUND_BYTES: usize = 4 * 1024 * 1024;
+const OUTBOUND_QUEUE_CAPACITY: usize = 64;
+const MAX_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_RETRY_MIN_DELAY: Duration = Duration::from_millis(100);
+const ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 
 struct ClientCountGuard {
     client_count: Arc<AtomicUsize>,
+}
+
+struct ConnectionTasks {
+    reader: tokio::task::JoinHandle<()>,
+    writer: tokio::task::JoinHandle<()>,
+    heartbeat: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ConnectionTasks {
+    fn drop(&mut self) {
+        self.reader.abort();
+        self.writer.abort();
+        self.heartbeat.abort();
+    }
 }
 
 struct Delivery {
@@ -78,16 +124,17 @@ struct RoomKey {
     game: String,
     room: String,
 }
-type Sender = mpsc::UnboundedSender<Message>;
-
 type SessionId = u64;
 
 pub type P2pTurnPermissionFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 pub type P2pTurnPermissionChecker =
     Arc<dyn Fn(Option<String>) -> P2pTurnPermissionFuture + Send + Sync>;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct P2pRuntimeOptions {
+    /// Maximum concurrent accepted TCP connections, including pending handshakes
+    /// and permission checks. Must be greater than zero.
+    pub max_connections: usize,
     /// When present, both JOIN session IDs must pass this check before TURN is
     /// offered after a failed direct connection.
     ///
@@ -96,10 +143,28 @@ pub struct P2pRuntimeOptions {
     pub turn_permission_checker: Option<P2pTurnPermissionChecker>,
 }
 
+impl Default for P2pRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            max_connections: 4_096,
+            turn_permission_checker: None,
+        }
+    }
+}
+
 impl P2pRuntimeOptions {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.max_connections > 0,
+            "P2P max_connections must be greater than zero"
+        );
+        Ok(())
+    }
+
     pub fn turn_permission_gated(checker: P2pTurnPermissionChecker) -> Self {
         Self {
             turn_permission_checker: Some(checker),
+            ..Self::default()
         }
     }
 
@@ -114,10 +179,8 @@ struct SignalingState {
     memberships: HashMap<SessionId, Membership>,
 }
 
-fn deliver(deliveries: Vec<Delivery>) {
-    for delivery in deliveries {
-        let _ = delivery.sender.send(delivery.message);
-    }
+fn deliver<'a>(deliveries: impl Into<PendingDispatch<'a>>) {
+    deliveries.into().deliver();
 }
 
 fn event_delivery<T: serde::Serialize>(sender: Sender, code: P2pWsCode, data: &T) -> Delivery {
@@ -138,34 +201,37 @@ fn start_state_delivery(sender: Sender, state: P2pStartState) -> Delivery {
     )
 }
 
-async fn forward_signal(
-    state: &Arc<Mutex<SignalingState>>,
+async fn forward_signal<'a>(
+    state: &'a Arc<Mutex<SignalingState>>,
     session_id: SessionId,
     sender: Sender,
     signal: WsP2pSignalRequest,
-) -> Vec<Delivery> {
+) -> PendingDispatch<'a> {
     if !signal_is_valid(&signal) {
         return vec![response_delivery(
             sender,
             P2pRoutes::SIGNAL as i32,
             WsResponseCode::ERROR_FORMAT,
-        )];
+        )]
+        .into();
     }
+    let state = state.lock().await;
     let (target, from_position) = {
-        let state = state.lock().await;
         let Some(membership) = state.memberships.get(&session_id) else {
             return vec![response_delivery(
                 sender,
                 P2pRoutes::SIGNAL as i32,
                 WsResponseCode::NOT_LOGIN,
-            )];
+            )]
+            .into();
         };
         if signal.target_position == membership.position as i32 {
             return vec![response_delivery(
                 sender,
                 P2pRoutes::SIGNAL as i32,
                 WsResponseCode::ERROR_FORMAT,
-            )];
+            )]
+            .into();
         }
         let target = state
             .rooms
@@ -180,7 +246,8 @@ async fn forward_signal(
             sender,
             P2pRoutes::SIGNAL as i32,
             WsResponseCode::NO_PERMISSION,
-        )];
+        )]
+        .into();
     };
     let event = WsP2pSignalEvent {
         from_position,
@@ -191,49 +258,64 @@ async fn forward_signal(
         sdp_m_line_index: signal.sdp_m_line_index,
         username_fragment: signal.username_fragment,
     };
-    vec![
-        event_delivery(target.sender, P2pWsCode::SIGNAL, &event),
-        response_delivery(sender, P2pRoutes::SIGNAL as i32, WsResponseCode::OK),
-    ]
+    PendingDispatch::ordered(
+        vec![
+            event_delivery(target.sender, P2pWsCode::SIGNAL, &event),
+            response_delivery(sender, P2pRoutes::SIGNAL as i32, WsResponseCode::OK),
+        ],
+        state,
+    )
 }
 
-async fn report_network_result(
-    state: &Arc<Mutex<SignalingState>>,
+async fn report_network_result<'a>(
+    state: &'a Arc<Mutex<SignalingState>>,
     ice_config: &IceServiceConfig,
     options: &P2pRuntimeOptions,
     session_id: SessionId,
     sender: Sender,
     result: WsP2pNetworkResultRequest,
-) -> Vec<Delivery> {
+) -> PendingDispatch<'a> {
+    let mut state = state.lock().await;
     let (start_state, targets, turn_targets) = {
-        let mut state = state.lock().await;
         let Some(membership) = state.memberships.get(&session_id).cloned() else {
             return vec![response_delivery(
                 sender,
                 P2pRoutes::NETWORK_RESULT as i32,
                 WsResponseCode::NOT_LOGIN,
-            )];
+            )]
+            .into();
         };
         let Some(room) = state.rooms.get_mut(&membership.key) else {
             return vec![response_delivery(
                 sender,
                 P2pRoutes::NETWORK_RESULT as i32,
                 WsResponseCode::NOT_LOGIN,
-            )];
+            )]
+            .into();
         };
+        if room.peers[1 - membership.position].is_none() {
+            return vec![response_delivery(
+                sender,
+                P2pRoutes::NETWORK_RESULT as i32,
+                WsResponseCode::NO_PERMISSION,
+            )]
+            .into();
+        }
         let Some(peer) = room.peers[membership.position].as_mut() else {
             return vec![response_delivery(
                 sender,
                 P2pRoutes::NETWORK_RESULT as i32,
                 WsResponseCode::NOT_LOGIN,
-            )];
+            )]
+            .into();
         };
         if peer.session_id != session_id {
             return vec![response_delivery(
                 sender,
                 P2pRoutes::NETWORK_RESULT as i32,
                 WsResponseCode::NOT_LOGIN,
-            )];
+            )]
+            .into();
         }
         peer.direct_result = Some(result.direct);
 
@@ -242,7 +324,12 @@ async fn report_network_result(
             .iter()
             .filter_map(|peer| peer.as_ref().map(|peer| peer.sender.clone()))
             .collect();
-        if result.direct {
+        // 两端报告可能交错到达；只要一端当前仍确认直连成功，就不回退为等待状态。
+        let direct_connected = room.peers.iter().any(|peer| {
+            peer.as_ref()
+                .is_some_and(|peer| peer.direct_result == Some(true))
+        });
+        if direct_connected {
             (Some(P2pStartState::DIRECT), targets, Vec::new())
         } else {
             let both_failed = room.peers.iter().all(|peer| {
@@ -300,7 +387,7 @@ async fn report_network_result(
             )),
         }
     }
-    deliveries
+    PendingDispatch::ordered(deliveries, state)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -313,20 +400,82 @@ async fn handle_connection(
     options: Arc<P2pRuntimeOptions>,
     idle_timeout: Duration,
     heartbeat_interval: Duration,
+    mut stop_signal: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let socket = accept_async(stream).await?;
+    let mut websocket_config = WebSocketConfig::default();
+    websocket_config.max_message_size = Some(MAX_SIGNALING_MESSAGE_BYTES);
+    websocket_config.max_frame_size = Some(MAX_SIGNALING_MESSAGE_BYTES);
+    let socket = tokio::select! {
+        biased;
+        _ = wait_for_stop(&mut stop_signal) => return Ok(()),
+        result = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            accept_async_with_config(stream, Some(websocket_config)),
+        ) => result.context("P2P websocket handshake timed out")??,
+    };
     #[cfg(feature = "official")]
     tracing::debug!(session_id, peer = %_peer, "p2p websocket connected");
-    let (mut sink, mut source) = socket.split();
-    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let (sink, mut source) = socket.split();
+    let (disconnect, mut disconnected) = watch::channel(false);
+    let (sender, receiver) = message_channel(
+        OUTBOUND_QUEUE_CAPACITY,
+        MAX_OUTBOUND_BYTES,
+        disconnect.clone(),
+    );
     let heartbeat_sender = sender.clone();
+    let writer_disconnect = disconnect.clone();
+    let reader_disconnect = disconnect.clone();
+    let (incoming_tx, mut incoming) =
+        message_channel(INBOUND_QUEUE_CAPACITY, MAX_INBOUND_BYTES, disconnect);
 
-    let writer = tokio::spawn(async move {
-        while let Some(message) = receiver.recv().await {
-            if sink.send(message).await.is_err() {
+    let writer = tokio::spawn(write_messages(
+        sink,
+        receiver,
+        writer_disconnect,
+        WRITE_TIMEOUT,
+    ));
+    // 鉴权等待期间继续读取 Close / EOF；应用请求仍顺序执行，队列满则断开连接。
+    let reader = tokio::spawn(async move {
+        let mut rate_limiter = MessageRateLimiter::new();
+        loop {
+            let frame = match tokio::time::timeout(idle_timeout, source.next()).await {
+                Ok(Some(Ok(frame))) => frame,
+                Ok(Some(Err(_error))) => {
+                    #[cfg(feature = "official")]
+                    tracing::debug!(session_id, error = %_error, "p2p websocket read failed");
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    #[cfg(feature = "official")]
+                    tracing::debug!(session_id, "p2p websocket idle timeout");
+                    break;
+                }
+            };
+            // 控制消息也消耗额度，不能用 Ping/Pong 绕过应用队列限制。
+            if !rate_limiter.allow() {
+                #[cfg(feature = "official")]
+                tracing::warn!(
+                    target: "lan_game_security", session_id, peer = %_peer,
+                    "p2p inbound message rate limit exceeded"
+                );
+                break;
+            }
+            match frame {
+                Message::Close(_) => break,
+                Message::Ping(_) | Message::Pong(_) => continue,
+                _ => {}
+            }
+            if incoming_tx.send(frame).is_err() {
+                #[cfg(feature = "official")]
+                tracing::warn!(
+                    target: "lan_game_security", session_id,
+                    "p2p inbound request queue unavailable"
+                );
                 break;
             }
         }
+        let _ = reader_disconnect.send(true);
     });
     let heartbeat = tokio::spawn(async move {
         let mut interval = tokio::time::interval(heartbeat_interval);
@@ -341,93 +490,98 @@ async fn handle_connection(
         }
     });
 
-    let mut transport_error = None;
-    loop {
-        let frame = match tokio::time::timeout(idle_timeout, source.next()).await {
-            Ok(Some(Ok(frame))) => frame,
-            Ok(Some(Err(error))) => {
-                transport_error = Some(error);
-                break;
-            }
-            Ok(None) => break,
-            Err(_) => {
-                #[cfg(feature = "official")]
-                tracing::debug!(session_id, peer = %_peer, "p2p websocket idle timeout");
-                break;
-            }
-        };
-        if frame.is_close() {
-            break;
+    let mut tasks = ConnectionTasks {
+        reader,
+        writer,
+        heartbeat,
+    };
+    let request_loop = async {
+        while let Some(QueuedMessage { message, _budget }) = incoming.recv().await {
+            let text = match message {
+                Message::Text(text) => text,
+                Message::Binary(_) => {
+                    #[cfg(feature = "official")]
+                    tracing::warn!(
+                        target: "lan_game_security",
+                        session_id,
+                        peer = %_peer,
+                        "binary P2P websocket frame rejected"
+                    );
+                    continue;
+                }
+                _ => continue,
+            };
+            let request = match serde_json::from_str::<WsRequest<Value>>(&text) {
+                Ok(request) => request,
+                Err(_) => {
+                    #[cfg(feature = "official")]
+                    tracing::warn!(
+                        target: "lan_game_security",
+                        session_id,
+                        peer = %_peer,
+                        "invalid P2P websocket payload rejected"
+                    );
+                    send_serialized(
+                        &sender,
+                        &WsWithoutDataResponse {
+                            request_id: None,
+                            route: 0,
+                            code: WsResponseCode::ERROR_FORMAT,
+                        },
+                    );
+                    continue;
+                }
+            };
+            let request_route = request.route;
+            let request_data = request.data.clone();
+            let mut deliveries = handle_request(
+                &state,
+                &ice_config,
+                &options,
+                session_id,
+                sender.clone(),
+                request,
+            )
+            .await;
+            annotate_request_id(&mut deliveries, request_route, &request_data);
+            deliver(deliveries);
         }
-        let text = match frame {
-            Message::Text(text) => text,
-            Message::Binary(_) => {
-                #[cfg(feature = "official")]
-                tracing::warn!(
-                    target: "lan_game_security",
-                    session_id,
-                    peer = %_peer,
-                    "binary P2P websocket frame rejected"
-                );
-                continue;
-            }
-            _ => continue,
-        };
-        let request = match serde_json::from_str::<WsRequest<Value>>(&text) {
-            Ok(request) => request,
-            Err(_) => {
-                #[cfg(feature = "official")]
-                tracing::warn!(
-                    target: "lan_game_security",
-                    session_id,
-                    peer = %_peer,
-                    "invalid P2P websocket payload rejected"
-                );
-                send_serialized(
-                    &sender,
-                    &WsWithoutDataResponse {
-                        request_id: None,
-                        route: 0,
-                        code: WsResponseCode::ERROR_FORMAT,
-                    },
-                );
-                continue;
-            }
-        };
-        let request_route = request.route;
-        let request_data = request.data.clone();
-        let mut deliveries = handle_request(
-            &state,
-            &ice_config,
-            &options,
-            session_id,
-            sender.clone(),
-            request,
-        )
-        .await;
-        annotate_request_id(&mut deliveries, request_route, &request_data);
-        deliver(deliveries);
-    }
 
+        Ok(())
+    };
+    // 停止时取消当前握手/鉴权/读取等待，再沿统一出口执行异步退房。
+    // catch_unwind 保证权限检查器 panic 也先释放会话与传输任务。
+    let outcome = AssertUnwindSafe(async {
+        tokio::select! {
+            biased;
+            _ = wait_for_stop(&mut stop_signal) => Ok(()),
+            _ = disconnected.changed() => Ok(()),
+            result = request_loop => result,
+        }
+    })
+    .catch_unwind()
+    .await;
+    tasks.reader.abort();
+    tasks.heartbeat.abort();
+    tasks.writer.abort();
+    let _ = tokio::join!(&mut tasks.reader, &mut tasks.writer, &mut tasks.heartbeat);
     deliver(leave_room(&state, session_id).await);
-    heartbeat.abort();
-    writer.abort();
     #[cfg(feature = "official")]
     tracing::debug!(session_id, peer = %_peer, "p2p websocket disconnected");
-    match transport_error {
-        Some(error) => Err(error.into()),
-        None => Ok(()),
+    match outcome {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
     }
 }
 
-async fn handle_request(
-    state: &Arc<Mutex<SignalingState>>,
+async fn handle_request<'a>(
+    state: &'a Arc<Mutex<SignalingState>>,
     ice_config: &IceServiceConfig,
     options: &Arc<P2pRuntimeOptions>,
     session_id: SessionId,
     sender: Sender,
     request: WsRequest<Value>,
-) -> Vec<Delivery> {
+) -> PendingDispatch<'a> {
     match request.route {
         route if route == P2pRoutes::JOIN as i32 => {
             let Ok(join) = serde_json::from_value::<WsP2pJoinRequest>(request.data) else {
@@ -435,7 +589,8 @@ async fn handle_request(
                     sender,
                     route,
                     WsResponseCode::ERROR_FORMAT,
-                )];
+                )]
+                .into();
             };
             join_room(state, ice_config, options, session_id, sender, join).await
         }
@@ -445,7 +600,8 @@ async fn handle_request(
                     sender,
                     route,
                     WsResponseCode::ERROR_FORMAT,
-                )];
+                )]
+                .into();
             };
             forward_signal(state, session_id, sender, signal).await
         }
@@ -461,7 +617,8 @@ async fn handle_request(
                     sender,
                     route,
                     WsResponseCode::ERROR_FORMAT,
-                )];
+                )]
+                .into();
             };
             report_network_result(state, ice_config, options, session_id, sender, result).await
         }
@@ -472,7 +629,8 @@ async fn handle_request(
             sender,
             route,
             WsResponseCode::NOT_IN_RANGE,
-        )],
+        )]
+        .into(),
     }
 }
 
@@ -501,14 +659,14 @@ fn annotate_request_id(deliveries: &mut [Delivery], route: i32, data: &Value) {
     }
 }
 
-async fn join_room(
-    state: &Arc<Mutex<SignalingState>>,
+async fn join_room<'a>(
+    state: &'a Arc<Mutex<SignalingState>>,
     ice_config: &IceServiceConfig,
     options: &Arc<P2pRuntimeOptions>,
     session_id: SessionId,
     sender: Sender,
     join: WsP2pJoinRequest,
-) -> Vec<Delivery> {
+) -> PendingDispatch<'a> {
     if !valid_identifier(&join.game, MAX_GAME_BYTES)
         || !valid_room(&join.room)
         || !valid_name(&join.name)
@@ -522,27 +680,62 @@ async fn join_room(
             sender,
             P2pRoutes::JOIN as i32,
             WsResponseCode::ERROR_FORMAT,
-        )];
+        )]
+        .into();
     }
-
-    let turn_allowed = if let Some(checker) = &options.turn_permission_checker {
-        checker(join.session_id.clone()).await
-    } else {
-        true
-    };
 
     let key = RoomKey {
         game: join.game,
         room: join.room,
     };
+    let rejection = {
+        let state = state.lock().await;
+        if sender.is_closed() {
+            return Vec::new().into();
+        }
+        if state.memberships.contains_key(&session_id) {
+            Some(WsResponseCode::NO_PERMISSION)
+        } else if state
+            .rooms
+            .get(&key)
+            .is_some_and(|room| room.peers.iter().all(Option::is_some))
+        {
+            Some(WsResponseCode::ROOM_FULL)
+        } else {
+            None
+        }
+    };
+    if let Some(code) = rejection {
+        return vec![response_delivery(sender, P2pRoutes::JOIN as i32, code)].into();
+    }
+
+    // 查询期间不持有房间锁，写入席位前仍须重新检查成员身份和容量。
+    let turn_allowed = if let Some(checker) = &options.turn_permission_checker {
+        let result =
+            tokio::time::timeout(AUTHORIZATION_TIMEOUT, checker(join.session_id.clone())).await;
+        #[cfg(feature = "official")]
+        if result.is_err() {
+            tracing::warn!(session_id, "P2P TURN permission lookup timed out");
+        }
+        result.unwrap_or(false)
+    } else {
+        true
+    };
+
+    let mut state = state.lock().await;
+    // 权限 Future 返回 Ready 的同一次 poll 内也可能已收到断线标记。
+    // 外层 select 不会在 Future 的每个 await 后重新检查，提交席位前必须再确认。
+    if sender.is_closed() {
+        return Vec::new().into();
+    }
     let (position, peer, ice_targets, peer_state_targets, start_state_targets, room_is_full) = {
-        let mut state = state.lock().await;
         if state.memberships.contains_key(&session_id) {
             return vec![response_delivery(
                 sender,
                 P2pRoutes::JOIN as i32,
                 WsResponseCode::NO_PERMISSION,
-            )];
+            )]
+            .into();
         }
         let room = state.rooms.entry(key.clone()).or_insert_with(Room::new);
         let Some(position) = room.peers.iter().position(Option::is_none) else {
@@ -550,7 +743,8 @@ async fn join_room(
                 sender,
                 P2pRoutes::JOIN as i32,
                 WsResponseCode::ROOM_FULL,
-            )];
+            )]
+            .into();
         };
         room.peers[position] = Some(Peer {
             session_id,
@@ -650,17 +844,17 @@ async fn join_room(
     for target in start_state_targets {
         deliveries.push(start_state_delivery(target, initial_state));
     }
-    deliveries
+    PendingDispatch::ordered(deliveries, state)
 }
 
-async fn refresh_ice_config(
-    state: &Arc<Mutex<SignalingState>>,
+async fn refresh_ice_config<'a>(
+    state: &'a Arc<Mutex<SignalingState>>,
     ice_config: &IceServiceConfig,
     session_id: SessionId,
     sender: Sender,
-) -> Vec<Delivery> {
+) -> PendingDispatch<'a> {
+    let state = state.lock().await;
     let membership_info = {
-        let state = state.lock().await;
         state.memberships.get(&session_id).and_then(|membership| {
             let room = state.rooms.get(&membership.key)?;
             let peer = room.peers.get(membership.position)?.as_ref()?;
@@ -672,7 +866,8 @@ async fn refresh_ice_config(
             sender,
             P2pRoutes::REFRESH_ICE_CONFIG as i32,
             WsResponseCode::NOT_LOGIN,
-        )];
+        )]
+        .into();
     };
 
     let mut deliveries = vec![response_delivery(
@@ -688,13 +883,16 @@ async fn refresh_ice_config(
             WsResponseCode::NO_PERMISSION,
         )),
     }
-    deliveries
+    PendingDispatch::ordered(deliveries, state)
 }
 
-async fn leave_room(state: &Arc<Mutex<SignalingState>>, session_id: SessionId) -> Vec<Delivery> {
+async fn leave_room(
+    state: &Arc<Mutex<SignalingState>>,
+    session_id: SessionId,
+) -> PendingDispatch<'_> {
     let mut state = state.lock().await;
     let Some(membership) = state.memberships.remove(&session_id) else {
-        return Vec::new();
+        return Vec::new().into();
     };
     let mut peer_delivery = None;
     let mut remove_room = false;
@@ -718,7 +916,7 @@ async fn leave_room(state: &Arc<Mutex<SignalingState>>, session_id: SessionId) -
     if remove_room {
         state.rooms.remove(&membership.key);
     }
-    peer_delivery.into_iter().collect()
+    PendingDispatch::ordered(peer_delivery.into_iter().collect(), state)
 }
 
 fn response_delivery(sender: Sender, route: i32, code: WsResponseCode) -> Delivery {
@@ -795,10 +993,54 @@ pub async fn run_p2p_listener_until_stopped_with_options(
     ice_config: IceServiceConfig,
     idle_timeout: Duration,
     heartbeat_interval: Duration,
+    stop_signal: watch::Receiver<bool>,
+    ready: Option<SyncSender<P2pRuntimeStats>>,
+    options: P2pRuntimeOptions,
+) -> anyhow::Result<P2pRuntimeStats> {
+    crate::lifecycle::run_owned(
+        move |signal| {
+            run_p2p_listener_inner(
+                listener,
+                ice_config,
+                idle_timeout,
+                heartbeat_interval,
+                signal,
+                ready,
+                options,
+            )
+        },
+        stop_signal,
+    )
+    .await
+}
+
+async fn run_p2p_listener_inner(
+    listener: TcpListener,
+    ice_config: IceServiceConfig,
+    idle_timeout: Duration,
+    heartbeat_interval: Duration,
     mut stop_signal: watch::Receiver<bool>,
     ready: Option<SyncSender<P2pRuntimeStats>>,
     options: P2pRuntimeOptions,
 ) -> anyhow::Result<P2pRuntimeStats> {
+    options.validate()?;
+    anyhow::ensure!(
+        !idle_timeout.is_zero(),
+        "P2P idle_timeout must be greater than zero"
+    );
+    anyhow::ensure!(
+        !heartbeat_interval.is_zero(),
+        "P2P heartbeat_interval must be greater than zero"
+    );
+    let now = tokio::time::Instant::now();
+    anyhow::ensure!(
+        now.checked_add(idle_timeout).is_some(),
+        "P2P idle_timeout exceeds the monotonic clock range"
+    );
+    anyhow::ensure!(
+        now.checked_add(heartbeat_interval).is_some(),
+        "P2P heartbeat_interval exceeds the monotonic clock range"
+    );
     let state = Arc::new(Mutex::new(SignalingState::default()));
     let client_count = Arc::new(AtomicUsize::new(0));
     let stats = P2pRuntimeStats {
@@ -809,20 +1051,66 @@ pub async fn run_p2p_listener_until_stopped_with_options(
     let options = Arc::new(options);
     let session_sequence = Arc::new(AtomicU64::new(1));
     let mut connections = JoinSet::new();
+    let mut next_accept_retry_delay = ACCEPT_RETRY_MIN_DELAY;
+    let mut accept_retry_remaining = Duration::ZERO;
     if let Some(ready) = ready {
-        let _ = ready.send(stats.clone());
+        ready.try_send(stats.clone()).map_err(|error| match error {
+            std::sync::mpsc::TrySendError::Full(_) => anyhow::anyhow!("P2P ready channel is full"),
+            std::sync::mpsc::TrySendError::Disconnected(_) => {
+                anyhow::anyhow!("P2P ready receiver is disconnected")
+            }
+        })?;
     }
 
     loop {
         tokio::select! {
+            biased;
             _ = wait_for_stop(&mut stop_signal) => break,
-            accepted = listener.accept() => {
-                let (stream, peer) = accepted?;
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = result {
+                    #[cfg(feature = "official")]
+                    tracing::error!(error = %error, "p2p connection task failed");
+                    #[cfg(not(feature = "official"))]
+                    eprintln!("p2p connection task failed: {error}");
+                }
+            }
+            accepted = listener.accept(), if accept_retry_remaining.is_zero() => {
+                let (stream, peer) = match accepted {
+                    Ok(connection) => {
+                        next_accept_retry_delay = ACCEPT_RETRY_MIN_DELAY;
+                        connection
+                    }
+                    Err(error) => {
+                        accept_retry_remaining = next_accept_retry_delay;
+                        #[cfg(feature = "official")]
+                        tracing::warn!(
+                            %error,
+                            retry_in_ms = accept_retry_remaining.as_millis() as u64,
+                            "p2p listener accept failed; retrying"
+                        );
+                        #[cfg(not(feature = "official"))]
+                        eprintln!(
+                            "p2p listener accept failed ({error}); retrying in {} ms",
+                            accept_retry_remaining.as_millis()
+                        );
+                        next_accept_retry_delay = next_accept_retry_delay
+                            .saturating_mul(2)
+                            .min(ACCEPT_RETRY_MAX_DELAY);
+                        continue;
+                    }
+                };
+                let Some(count_guard) = ClientCountGuard::try_new(
+                    Arc::clone(&client_count), options.max_connections,
+                ) else {
+                    // 在握手或创建任务前拒绝，不为容量外连接分配等待任务。
+                    drop(stream);
+                    continue;
+                };
                 let session_id = session_sequence.fetch_add(1, Ordering::Relaxed);
                 let state = Arc::clone(&state);
                 let ice_config = Arc::clone(&ice_config);
                 let options = Arc::clone(&options);
-                let count_guard = ClientCountGuard::new(Arc::clone(&client_count));
+                let connection_stop = stop_signal.clone();
                 connections.spawn(async move {
                     let _count_guard = count_guard;
                     if let Err(error) = handle_connection(
@@ -834,6 +1122,7 @@ pub async fn run_p2p_listener_until_stopped_with_options(
                         options,
                         idle_timeout,
                         heartbeat_interval,
+                        connection_stop,
                     )
                     .await
                     {
@@ -844,21 +1133,24 @@ pub async fn run_p2p_listener_until_stopped_with_options(
                     }
                 });
             }
-            Some(result) = connections.join_next(), if !connections.is_empty() => {
-                if let Err(error) = result {
-                    #[cfg(feature = "official")]
-                    tracing::error!(error = %error, "p2p connection task failed");
-                    #[cfg(not(feature = "official"))]
-                    eprintln!("p2p connection task failed: {error}");
-                }
+            _ = tokio::time::sleep(accept_retry_remaining), if !accept_retry_remaining.is_zero() => {
+                accept_retry_remaining = Duration::ZERO;
             }
         }
     }
 
-    connections.abort_all();
+    drop(listener);
+    // 连接接收同一停止信号，自行退房并结束 writer / heartbeat 后才返回。
     while connections.join_next().await.is_some() {}
     Ok(stats)
 }
+
+#[cfg(test)]
+#[path = "runtime/tests/limits.rs"]
+mod limits_tests;
+#[cfg(test)]
+#[path = "runtime/tests/shutdown.rs"]
+mod shutdown_tests;
 
 fn send_serialized<T: serde::Serialize>(sender: &Sender, payload: &T) {
     let text = serialize_payload(payload);
@@ -936,17 +1228,22 @@ fn valid_room(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-async fn wait_for_stop(stop_signal: &mut watch::Receiver<bool>) {
-    if *stop_signal.borrow() {
-        return;
+pub(crate) async fn wait_for_stop(stop_signal: &mut watch::Receiver<bool>) {
+    while !*stop_signal.borrow_and_update() {
+        if stop_signal.changed().await.is_err() {
+            return;
+        }
     }
-    let _ = stop_signal.changed().await;
 }
 
 impl ClientCountGuard {
-    fn new(client_count: Arc<AtomicUsize>) -> Self {
-        client_count.fetch_add(1, Ordering::Relaxed);
-        Self { client_count }
+    fn try_new(client_count: Arc<AtomicUsize>, max_connections: usize) -> Option<Self> {
+        client_count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < max_connections).then(|| count + 1)
+            })
+            .ok()?;
+        Some(Self { client_count })
     }
 }
 
@@ -979,8 +1276,9 @@ impl Room {
 mod tests {
     use super::*;
 
-    fn channel() -> (Sender, mpsc::UnboundedReceiver<Message>) {
-        mpsc::unbounded_channel()
+    fn channel() -> (Sender, mpsc::Receiver<QueuedMessage>) {
+        let (disconnect, _disconnected) = watch::channel(false);
+        message_channel(OUTBOUND_QUEUE_CAPACITY, MAX_OUTBOUND_BYTES, disconnect)
     }
 
     fn ice_config() -> IceServiceConfig {
@@ -1056,6 +1354,7 @@ mod tests {
         let third_response = third_rx.recv().await.expect("third response");
         assert!(
             third_response
+                .message
                 .into_text()
                 .expect("text")
                 .contains("\"code\":409")
@@ -1066,6 +1365,7 @@ mod tests {
         let peer_left = red_rx.recv().await.expect("peer left");
         assert!(
             peer_left
+                .message
                 .into_text()
                 .expect("text")
                 .contains("\"code\":5004")
@@ -1107,7 +1407,7 @@ mod tests {
 
         let mut red_messages = Vec::new();
         while let Ok(message) = red_rx.try_recv() {
-            red_messages.push(message.into_text().expect("text").to_string());
+            red_messages.push(message.message.into_text().expect("text").to_string());
         }
         assert_eq!(
             red_messages
@@ -1142,7 +1442,7 @@ mod tests {
         deliver(forward_signal(&state, 1, red_sender, signal).await);
         let mut black_messages = Vec::new();
         while let Ok(message) = black_rx.try_recv() {
-            black_messages.push(message.into_text().expect("text").to_string());
+            black_messages.push(message.message.into_text().expect("text").to_string());
         }
         assert!(
             black_messages

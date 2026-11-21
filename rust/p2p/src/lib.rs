@@ -1,4 +1,5 @@
 pub mod config;
+mod lifecycle;
 #[cfg(feature = "official")]
 pub mod official;
 pub mod runtime;
