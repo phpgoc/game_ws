@@ -45,7 +45,7 @@ mod message_queue;
 mod outbound;
 mod rate_limit;
 use dispatch::PendingDispatch;
-use message_queue::{QueuedMessage, Sender, message_channel};
+use message_queue::{QueuedMessage, RuntimeBudgets, Sender, message_channel};
 use outbound::write_messages;
 use rate_limit::MessageRateLimiter;
 
@@ -177,6 +177,7 @@ impl P2pRuntimeOptions {
 struct SignalingState {
     rooms: HashMap<RoomKey, Room>,
     memberships: HashMap<SessionId, Membership>,
+    queue_budgets: Arc<RuntimeBudgets>,
 }
 
 fn deliver<'a>(deliveries: impl Into<PendingDispatch<'a>>) {
@@ -398,6 +399,7 @@ async fn handle_connection(
     state: Arc<Mutex<SignalingState>>,
     ice_config: Arc<IceServiceConfig>,
     options: Arc<P2pRuntimeOptions>,
+    queue_budgets: Arc<RuntimeBudgets>,
     idle_timeout: Duration,
     heartbeat_interval: Duration,
     mut stop_signal: watch::Receiver<bool>,
@@ -422,11 +424,13 @@ async fn handle_connection(
         MAX_OUTBOUND_BYTES,
         disconnect.clone(),
     );
+    let sender = sender.with_runtime_budget(Arc::clone(&queue_budgets.outbound));
     let heartbeat_sender = sender.clone();
     let writer_disconnect = disconnect.clone();
     let reader_disconnect = disconnect.clone();
     let (incoming_tx, mut incoming) =
         message_channel(INBOUND_QUEUE_CAPACITY, MAX_INBOUND_BYTES, disconnect);
+    let incoming_tx = incoming_tx.with_runtime_budget(Arc::clone(&queue_budgets.inbound));
 
     let writer = tokio::spawn(write_messages(
         sink,
@@ -1041,7 +1045,9 @@ async fn run_p2p_listener_inner(
         now.checked_add(heartbeat_interval).is_some(),
         "P2P heartbeat_interval exceeds the monotonic clock range"
     );
-    let state = Arc::new(Mutex::new(SignalingState::default()));
+    let initial_state = SignalingState::default();
+    let queue_budgets = Arc::clone(&initial_state.queue_budgets);
+    let state = Arc::new(Mutex::new(initial_state));
     let client_count = Arc::new(AtomicUsize::new(0));
     let stats = P2pRuntimeStats {
         state: Arc::clone(&state),
@@ -1110,6 +1116,7 @@ async fn run_p2p_listener_inner(
                 let state = Arc::clone(&state);
                 let ice_config = Arc::clone(&ice_config);
                 let options = Arc::clone(&options);
+                let queue_budgets = Arc::clone(&queue_budgets);
                 let connection_stop = stop_signal.clone();
                 connections.spawn(async move {
                     let _count_guard = count_guard;
@@ -1120,6 +1127,7 @@ async fn run_p2p_listener_inner(
                         state,
                         ice_config,
                         options,
+                        queue_budgets,
                         idle_timeout,
                         heartbeat_interval,
                         connection_stop,

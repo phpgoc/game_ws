@@ -3,6 +3,22 @@ use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
+const MAX_RUNTIME_BYTES: usize = 64 * 1024 * 1024;
+
+pub(super) struct RuntimeBudgets {
+    pub(super) inbound: Arc<Semaphore>,
+    pub(super) outbound: Arc<Semaphore>,
+}
+
+impl Default for RuntimeBudgets {
+    fn default() -> Self {
+        Self {
+            inbound: Arc::new(Semaphore::new(MAX_RUNTIME_BYTES)),
+            outbound: Arc::new(Semaphore::new(MAX_RUNTIME_BYTES)),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SendError {
     Full,
@@ -13,16 +29,27 @@ pub(super) enum SendError {
 pub(super) struct Sender {
     tx: mpsc::Sender<QueuedMessage>,
     budget: Arc<Semaphore>,
+    runtime_budget: Option<Arc<Semaphore>>,
     disconnect: watch::Sender<bool>,
 }
 
 pub(super) struct QueuedMessage {
     pub(super) message: Message,
     // 收发两侧均持有预算直到当前请求/写入完成或取消，出队不能提前归还。
-    pub(super) _budget: OwnedSemaphorePermit,
+    pub(super) _budget: BytePermit,
+}
+
+pub(super) struct BytePermit {
+    _connection: OwnedSemaphorePermit,
+    _runtime: Option<OwnedSemaphorePermit>,
 }
 
 impl Sender {
+    pub(super) fn with_runtime_budget(mut self, budget: Arc<Semaphore>) -> Self {
+        self.runtime_budget = Some(budget);
+        self
+    }
+
     pub(super) fn is_closed(&self) -> bool {
         *self.disconnect.borrow() || self.tx.is_closed()
     }
@@ -37,10 +64,22 @@ impl Sender {
             .clone()
             .try_acquire_many_owned(bytes)
             .map_err(|_| self.reject(SendError::Full))?;
+        let runtime_budget = match &self.runtime_budget {
+            Some(budget) => Some(
+                budget
+                    .clone()
+                    .try_acquire_many_owned(bytes)
+                    .map_err(|_| self.reject(SendError::Full))?,
+            ),
+            None => None,
+        };
         self.tx
             .try_send(QueuedMessage {
                 message,
-                _budget: budget,
+                _budget: BytePermit {
+                    _connection: budget,
+                    _runtime: runtime_budget,
+                },
             })
             .map_err(|error| {
                 self.reject(match error {
@@ -66,6 +105,7 @@ pub(super) fn message_channel(
         Sender {
             tx,
             budget: Arc::new(Semaphore::new(max_bytes)),
+            runtime_budget: None,
             disconnect,
         },
         rx,
@@ -75,3 +115,7 @@ pub(super) fn message_channel(
 #[cfg(test)]
 #[path = "tests/outbound.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/runtime_budget.rs"]
+mod runtime_budget_tests;
