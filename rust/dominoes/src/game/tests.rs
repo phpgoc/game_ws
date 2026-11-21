@@ -2,6 +2,9 @@ use super::DominoesGameHandler;
 
 #[path = "tests/lobby.rs"]
 mod lobby;
+#[cfg(not(feature = "official"))]
+#[path = "tests/shutdown.rs"]
+mod shutdown;
 
 #[test]
 fn game_handler_module_has_external_tests() {

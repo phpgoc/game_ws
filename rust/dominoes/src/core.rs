@@ -375,8 +375,7 @@ impl DominoesRoundState {
         self.settlement_time_seconds = seconds.clamp(1, 30);
     }
 
-    pub(crate) fn has_same_participants(&self) -> bool {
-        let common = self.base.lock().expect("dominoes common state lock");
+    pub(crate) fn has_same_participants(&self, common: &CommonGameState) -> bool {
         common.players.len() == self.participant_names.len()
             && self.participant_names.iter().all(|(position, name)| {
                 common

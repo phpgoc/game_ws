@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+
 use std::sync::{Arc, Mutex};
 
 use share_type_public::{
@@ -98,31 +99,59 @@ impl DominoesGameHandler {
     }
 
     fn prune_stale_states(&self, room_service: &mut RoomService) {
-        self.states
+        let states = self
+            .states
             .lock()
             .expect("dominoes registry lock")
-            .retain(|room_key, state| {
-                let same_room = room_service
-                    .room_common_state(room_key)
-                    .is_some_and(|common| state_matches_common(state, &common));
-                if !same_room {
-                    return false;
+            .iter()
+            .map(|(key, state)| (key.clone(), Arc::clone(state)))
+            .collect::<Vec<_>>();
+        for (room_key, state) in states {
+            let inspected = (|| {
+                let state = state.lock().ok()?;
+                let common = state.base.lock().ok()?;
+                let obsolete = common.stop_requested()
+                    || (state.phase == DominoesPhase::GameOver
+                        && !state.has_same_participants(&common));
+                Some((Arc::clone(&state.base), obsolete))
+            })();
+            let Some((common, obsolete)) = inspected else {
+                ws_common::tracing::error!(
+                    room_key,
+                    "discarding poisoned dominoes state from registry"
+                );
+                self.remove_state_if_same(&room_key, &state);
+                continue;
+            };
+            // 游戏回调在索引和单房状态锁之外执行，单房失败不打断整批清理。
+            let current = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                room_service.room_common_state(&room_key)
+            }));
+            let same_room = match current {
+                Ok(current) => current.is_some_and(|current| Arc::ptr_eq(&current, &common)),
+                Err(_) => {
+                    ws_common::tracing::error!(room_key, "failed to inspect dominoes room state");
+                    false
                 }
-                let state = state.lock().expect("dominoes state lock");
-                let changed_terminal_roster =
-                    state.phase == DominoesPhase::GameOver && !state.has_same_participants();
-                let stopping = state
-                    .base
-                    .lock()
-                    .expect("dominoes common state lock")
-                    .stop_requested;
-                drop(state);
-                if stopping || changed_terminal_roster {
-                    // 成员变更已由通用事件广播；旧座位的私牌、比分和胜者不能再归给新人。
-                    room_service.clear_room_game_state(room_key);
+            };
+            if same_room && !obsolete {
+                continue;
+            }
+            self.remove_state_if_same(&room_key, &state);
+            if same_room && obsolete {
+                // 旧座位的私牌、比分和胜者不能归给新人，且不能清理同名新房间。
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    room_service.clear_room_game_state_if_same(&room_key, &common);
+                }))
+                .is_err()
+                {
+                    ws_common::tracing::error!(
+                        room_key,
+                        "failed to clear obsolete dominoes room state"
+                    );
                 }
-                !stopping && !changed_terminal_roster
-            });
+            }
+        }
     }
 
     fn configs(
@@ -1009,3 +1038,7 @@ fn map_error(error: CoreError) -> WsResponseCode {
 #[cfg(test)]
 #[path = "game/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "game/pruning_tests.rs"]
+mod pruning_tests;
