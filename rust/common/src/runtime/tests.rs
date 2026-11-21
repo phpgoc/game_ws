@@ -15,13 +15,33 @@ use crate::{
 
 use super::{
     GameHandler, JoinAuthorization, RuntimeConfig, RuntimeStats, SessionSendError, SessionSender,
-    cleanup_abandoned_room_after, deliver, run_game_server, run_room_runtime,
-    run_room_runtime_until_stopped, runtime_stop_channel, session_sender_channel,
-    tests::TestHandler,
+    WEBSOCKET_HANDSHAKE_TIMEOUT, accept_websocket_with_timeout, cleanup_abandoned_room_after,
+    deliver, run_game_server, run_room_runtime, run_room_runtime_until_stopped,
+    runtime_stop_channel, session_sender_channel, tests::TestHandler,
 };
 
+#[path = "tests/cleanup.rs"]
+mod cleanup;
+#[path = "tests/configuration.rs"]
+mod configuration;
+#[path = "tests/failure.rs"]
+mod failure;
+#[path = "tests/lock_cancellation.rs"]
+mod lock_cancellation;
+#[path = "tests/official_shutdown.rs"]
+mod official_shutdown;
 #[path = "tests/ordering.rs"]
 mod ordering;
+#[path = "tests/outbound.rs"]
+mod outbound;
+#[path = "tests/room_shutdown.rs"]
+mod room_shutdown;
+#[path = "tests/shutdown.rs"]
+mod shutdown;
+#[path = "tests/shutdown_failure.rs"]
+mod shutdown_failure;
+#[path = "tests/stop_signal.rs"]
+mod stop_signal;
 
 struct DefaultHookHandler;
 
@@ -95,6 +115,33 @@ async fn stop_signal_supports_waiting_and_already_stopped_consumers() {
     assert!(immediate_signal.is_stopped());
     let receiver = immediate_signal.into_receiver();
     assert!(*receiver.borrow());
+}
+
+#[tokio::test]
+async fn incomplete_websocket_handshake_times_out_and_releases_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = TcpStream::connect(address).await.unwrap();
+    let (server_stream, _) = listener.accept().await.unwrap();
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        accept_websocket_with_timeout(
+            server_stream,
+            tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default(),
+            std::time::Duration::from_millis(50),
+        ),
+    )
+    .await
+    .expect("websocket handshake must have a deadline");
+
+    assert!(result.is_err());
+    assert!(result.unwrap_err().to_string().contains("timed out"));
+    assert_eq!(
+        WEBSOCKET_HANDSHAKE_TIMEOUT,
+        std::time::Duration::from_secs(10)
+    );
+    drop(client);
 }
 
 #[tokio::test]

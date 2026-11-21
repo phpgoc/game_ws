@@ -14,6 +14,27 @@ use crate::{
 
 use super::{AI_SESSION_ID_BASE, SessionState};
 
+#[path = "external_tests/settings_atomicity.rs"]
+mod settings_atomicity;
+
+#[path = "external_tests/join_atomicity.rs"]
+mod join_atomicity;
+
+#[path = "external_tests/official_creation.rs"]
+mod official_creation;
+
+#[path = "external_tests/cleanup_failure.rs"]
+mod cleanup_failure;
+
+#[path = "external_tests/disconnect_failure.rs"]
+mod disconnect_failure;
+
+#[path = "external_tests/departure_failure.rs"]
+mod departure_failure;
+
+#[path = "external_tests/ai_allocation.rs"]
+mod ai_allocation;
+
 struct LockedGameState {
     common: Arc<Mutex<CommonGameState>>,
 }
@@ -893,7 +914,11 @@ fn stale_session_records_and_missing_rooms_are_safe_to_handle() {
             official_user_id: None,
         },
     );
-    assert_eq!(service.allocate_ai_session_id(), AI_SESSION_ID_BASE + 2);
+    let mut allocation = service.prepare_ai_session_allocation("missing");
+    assert_eq!(
+        service.allocate_ai_session_id(&mut allocation),
+        Some(AI_SESSION_ID_BASE + 2)
+    );
 
     for (route, data) in [
         (Routes::ADD_AI, json!({"count": 1})),

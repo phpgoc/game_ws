@@ -1,0 +1,152 @@
+use super::*;
+use std::time::Duration;
+use tokio::sync::oneshot;
+
+#[tokio::test]
+async fn rejected_settlement_does_not_call_its_future_constructor() {
+    let tasks = OfficialTasks::default();
+    let handle = ready(&tasks);
+    drain_official_tasks(tasks.close()).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let constructor_calls = calls.clone();
+    assert!(!handle.spawn_settlement(move |_| {
+        constructor_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::ready(())
+    }));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn future_constructor_panic_is_isolated_from_the_caller_and_other_settlements() {
+    let tasks = OfficialTasks::default();
+    let handle = ready(&tasks);
+    let accepted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle.spawn_settlement(|_| -> std::future::Ready<()> {
+            panic!("injected settlement constructor panic")
+        })
+    }));
+    assert!(
+        accepted.is_ok(),
+        "constructing a settlement must run inside its task"
+    );
+    assert!(accepted.unwrap());
+    let (sent, result) = oneshot::channel();
+    assert!(handle.spawn_settlement(move |_| async move {
+        sent.send(()).unwrap();
+    }));
+    drain_official_tasks(tasks.close()).await;
+    result.await.unwrap();
+}
+
+#[tokio::test]
+async fn accepted_settlement_constructs_its_future_on_the_worker() {
+    let tasks = OfficialTasks::default();
+    let handle = ready(&tasks);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let constructor_calls = calls.clone();
+    let (sent, result) = oneshot::channel();
+    assert!(handle.spawn_settlement(move |handle| {
+        constructor_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            assert_eq!(handle.wait().await.unwrap().id, 101);
+            sent.send(()).unwrap();
+        }
+    }));
+    // current-thread runtime 未让出执行权，已接受的任务尚未被轮询。
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    drain_official_tasks(tasks.close()).await;
+    result.await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+fn ready(tasks: &OfficialTasks) -> OfficialMatchHandle {
+    OfficialMatchHandle::ready(
+        OfficialMatchInfo {
+            id: 101,
+            user_ids_by_position: HashMap::new(),
+        },
+        tasks.clone(),
+    )
+}
+
+#[tokio::test]
+async fn closed_task_scope_rejects_new_settlements_and_keeps_other_scopes_open() {
+    let first = OfficialTasks::default();
+    let second = OfficialTasks::default();
+    let handle = ready(&first);
+    drain_official_tasks(first.close()).await;
+    let (sent, result) = oneshot::channel();
+    assert!(!handle.spawn_settlement(|_| async move {
+        sent.send(()).unwrap();
+    }));
+    assert!(result.await.is_err());
+    let (sent, result) = oneshot::channel();
+    assert!(ready(&second).spawn_settlement(|_| async move {
+        sent.send(()).unwrap();
+    }));
+    drain_official_tasks(second.close()).await;
+    result.await.unwrap();
+}
+
+#[tokio::test]
+async fn settlement_panic_does_not_skip_other_accepted_tasks() {
+    let tasks = OfficialTasks::default();
+    let handle = ready(&tasks);
+    assert!(handle.spawn_settlement(|_| async { panic!("injected settlement panic") }));
+    let (sent, result) = oneshot::channel();
+    assert!(handle.spawn_settlement(|_| async move {
+        sent.send(()).unwrap();
+    }));
+    drain_official_tasks(tasks.close()).await;
+    result.await.unwrap();
+}
+
+struct DropSignal(Option<oneshot::Sender<()>>);
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        if let Some(sent) = self.0.take() {
+            let _ = sent.send(());
+        }
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_task_owner_cancels_inflight_work_even_when_it_keeps_a_match_handle() {
+    let tasks = OfficialTasks::default();
+    let handle = ready(&tasks);
+    let (started, running) = oneshot::channel();
+    let (dropped, cancelled) = oneshot::channel();
+    assert!(handle.spawn_settlement(|handle| async move {
+        let _drop = DropSignal(Some(dropped));
+        let _handle = handle;
+        started.send(()).unwrap();
+        std::future::pending::<()>().await;
+    }));
+    running.await.unwrap();
+    drop(tasks);
+    tokio::time::timeout(Duration::from_secs(1), cancelled)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!handle.spawn_settlement(|_| async {}));
+}
+
+#[tokio::test]
+async fn cancelling_drain_cancels_its_remaining_tasks() {
+    let tasks = OfficialTasks::default();
+    let (started, running) = oneshot::channel();
+    let (dropped, cancelled) = oneshot::channel();
+    assert!(ready(&tasks).spawn_settlement(|_| async move {
+        let _drop = DropSignal(Some(dropped));
+        started.send(()).unwrap();
+        std::future::pending::<()>().await;
+    }));
+    running.await.unwrap();
+    let drain = tokio::spawn(drain_official_tasks(tasks.close()));
+    drain.abort();
+    assert!(drain.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(1), cancelled)
+        .await
+        .unwrap()
+        .unwrap();
+}

@@ -3,7 +3,13 @@
 //! 房间服务只维护成员、房主、配置和通用状态，不了解具体游戏规则；游戏
 //! handler 通过这里的快照、session 通道和广播接口实现自己的状态机。
 
+mod ai_allocation;
+mod cleanup;
+mod departure;
+mod failure;
+mod initialization;
 mod model;
+mod shutdown;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -21,6 +27,7 @@ use share_type_public::{
     ws::{WsMessageEvent, WsNameEvent},
 };
 
+pub(crate) use failure::GameRequestFailureToken;
 pub use model::{
     ClientRequest, Delivery, Dispatch, OutboundPayload, RequestResponse, SessionId,
     SettingsBuilderResult,
@@ -46,6 +53,7 @@ const MAX_CHAT_MESSAGE_BYTES: usize = 4 * 1024;
 /// `param_descriptions` — 参数描述（GameParam），创建时由游戏提供。
 /// `state` — 游戏状态，始终存在（首个 JOIN 时创建），玩家列表在 CommonGameState.players 里。
 struct RoomEntry {
+    identity: Arc<()>,
     game_id: GameId,
     configs: HashMap<String, i32>,
     param_descriptions: HashMap<String, GameParam>,
@@ -54,12 +62,16 @@ struct RoomEntry {
     state: Box<dyn crate::game_state::GameState>,
     official_match: Option<OfficialMatchHandle>,
     pending_cleanup_generation: Option<u64>,
+    cleanup_task: Option<tokio::task::AbortHandle>,
     membership_checked_positions: HashSet<usize>,
     official_user_ids_by_position: HashMap<usize, i32>,
 }
 
 impl Drop for RoomEntry {
     fn drop(&mut self) {
+        if let Some(task) = self.cleanup_task.take() {
+            task.abort();
+        }
         if let Some(official_match) = &self.official_match {
             official_match.finish();
         }
@@ -80,6 +92,7 @@ pub struct RoomService {
     next_ai_sequence: u64,
     next_cleanup_generation: u64,
     ai_players_enabled: bool,
+    official_tasks: crate::official::OfficialTasks,
 }
 
 #[derive(Debug, Default)]
@@ -115,24 +128,6 @@ impl RoomService {
         Self {
             ai_players_enabled,
             ..Self::default()
-        }
-    }
-
-    fn allocate_ai_session_id(&mut self) -> SessionId {
-        loop {
-            self.next_ai_sequence = self.next_ai_sequence.saturating_add(1);
-            let candidate = AI_SESSION_ID_BASE.saturating_add(self.next_ai_sequence);
-            let in_sessions = self.sessions.contains_key(&candidate);
-            let in_players = self.rooms.values().any(|entry| {
-                entry
-                    .state
-                    .players()
-                    .values()
-                    .any(|(sid, _)| *sid == candidate)
-            });
-            if !in_sessions && !in_players {
-                return candidate;
-            }
         }
     }
 
@@ -283,42 +278,6 @@ impl RoomService {
         }
     }
 
-    fn disband_room(&mut self, session_id: SessionId, dispatch: &mut Dispatch) {
-        let Some(room_key) = self.room_key_of(session_id) else {
-            return;
-        };
-        if let Some(entry) = self.rooms.get_mut(&room_key) {
-            entry.state.set_turn_countdown(0);
-            entry.state.request_stop();
-        }
-        let Some(entry) = self.rooms.remove(&room_key) else {
-            return;
-        };
-
-        let actor = self.session_name(session_id);
-        let event = CommonEvent {
-            code: WsCode::DISBAND as i32,
-            data: serde_json::to_value(WsNameEvent { name: actor }).unwrap_or(Value::Null),
-        };
-
-        // 从 state 获取所有成员
-        for (sid, _) in entry.state.players().values() {
-            if let Some(session) = self.sessions.get_mut(sid) {
-                session.room_key = None;
-                session.position = None;
-                session.official_session_id = None;
-                session.official_user_id = None;
-            }
-            if *sid == session_id {
-                continue;
-            }
-            dispatch.messages.push(Delivery {
-                recipient: *sid,
-                payload: OutboundPayload::Event(event.clone()),
-            });
-        }
-    }
-
     /// 移除断开的会话、更新房间成员状态，并返回需要发送的事件。
     pub fn disconnect(&mut self, session_id: SessionId) -> Dispatch {
         let (dispatch, cleanup) = self.disconnect_with_cleanup_grace(session_id);
@@ -329,21 +288,6 @@ impl RoomService {
             }
         }
         dispatch
-    }
-
-    /// 移除断开的会话，但为最后一名真人保留房间，交由运行时延迟清理。
-    pub(crate) fn disconnect_with_cleanup_grace(
-        &mut self,
-        session_id: SessionId,
-    ) -> (Dispatch, Option<RoomCleanupToken>) {
-        let mut dispatch = Dispatch::default();
-        let Some(mut session) = self.sessions.remove(&session_id) else {
-            return (dispatch, None);
-        };
-        let room_key = session.room_key.clone();
-        self.mark_disconnected(session_id, &mut session, &mut dispatch);
-        let cleanup = room_key.and_then(|room_key| self.begin_abandoned_room_cleanup(&room_key));
-        (dispatch, cleanup)
     }
 
     fn begin_abandoned_room_cleanup(&mut self, room_key: &str) -> Option<RoomCleanupToken> {
@@ -358,10 +302,14 @@ impl RoomService {
         }
         self.next_cleanup_generation = self.next_cleanup_generation.wrapping_add(1).max(1);
         let generation = self.next_cleanup_generation;
-        self.rooms
+        let entry = self
+            .rooms
             .get_mut(room_key)
-            .expect("room existence checked")
-            .pending_cleanup_generation = Some(generation);
+            .expect("room existence checked");
+        if let Some(task) = entry.cleanup_task.take() {
+            task.abort();
+        }
+        entry.pending_cleanup_generation = Some(generation);
         Some(RoomCleanupToken {
             room_key: room_key.to_owned(),
             generation,
@@ -369,61 +317,43 @@ impl RoomService {
         })
     }
 
+    /// 由房间持有清理任务；重连、替换令牌或移除房间时取消旧任务。
+    pub(crate) fn track_cleanup_task(
+        &mut self,
+        cleanup: &RoomCleanupToken,
+        task: tokio::task::AbortHandle,
+    ) {
+        let Some(entry) = self
+            .rooms
+            .get_mut(&cleanup.room_key)
+            .filter(|entry| entry.pending_cleanup_generation == Some(cleanup.generation))
+        else {
+            task.abort();
+            return;
+        };
+        if let Some(previous) = entry.cleanup_task.replace(task) {
+            previous.abort();
+        }
+    }
+
     /// 仅当令牌仍属于当前空房间时停止游戏并移除房间。
     pub(crate) fn cleanup_abandoned_room(&mut self, cleanup: RoomCleanupToken) -> bool {
         self.cleanup_abandoned_room_with_dispatch(cleanup).is_some()
     }
 
-    /// 清理断线房间，并在房主断线超时解散时通知仍在线的玩家。
-    pub(crate) fn cleanup_abandoned_room_with_dispatch(
+    /// 到期任务先释放自己的取消句柄，再清理房间并发送解散消息。
+    pub(crate) fn complete_scheduled_cleanup(
         &mut self,
         cleanup: RoomCleanupToken,
     ) -> Option<Dispatch> {
-        let token_matches = self
+        if let Some(entry) = self
             .rooms
-            .get(&cleanup.room_key)
-            .is_some_and(|entry| entry.pending_cleanup_generation == Some(cleanup.generation));
-        if !token_matches {
-            return None;
+            .get_mut(&cleanup.room_key)
+            .filter(|entry| entry.pending_cleanup_generation == Some(cleanup.generation))
+        {
+            entry.cleanup_task.take();
         }
-        if !cleanup.force && !self.connected_session_ids(&cleanup.room_key).is_empty() {
-            if let Some(entry) = self.rooms.get_mut(&cleanup.room_key) {
-                entry.pending_cleanup_generation = None;
-            }
-            return None;
-        }
-        let connected = self.connected_session_ids(&cleanup.room_key);
-        let Some(mut entry) = self.rooms.remove(&cleanup.room_key) else {
-            return None;
-        };
-        entry.state.set_turn_countdown(0);
-        entry.state.request_stop();
-        let owner_name = entry
-            .state
-            .players()
-            .get(&0)
-            .map(|(_, name)| name.clone())
-            .unwrap_or_default();
-        let event = CommonEvent {
-            code: WsCode::DISBAND as i32,
-            data: serde_json::to_value(WsNameEvent { name: owner_name }).unwrap_or(Value::Null),
-        };
-        let mut dispatch = Dispatch::default();
-        for (session_id, _) in entry.state.players().values() {
-            if let Some(session) = self.sessions.get_mut(session_id) {
-                session.room_key = None;
-                session.position = None;
-                session.official_session_id = None;
-                session.official_user_id = None;
-            }
-            if cleanup.force && connected.contains(session_id) {
-                dispatch.messages.push(Delivery {
-                    recipient: *session_id,
-                    payload: OutboundPayload::Event(event.clone()),
-                });
-            }
-        }
-        Some(dispatch)
+        self.cleanup_abandoned_room_with_dispatch(cleanup)
     }
 
     /// 构造只发给指定会话的一条通用错误响应。
@@ -503,6 +433,22 @@ impl RoomService {
             );
         }
 
+        // 先读取并预留整批 ID，再修改目标房间。其他房间读取失败只记录待清理项；
+        // 目标操作成功前不解绑它们，避免目标回调异常丢弃其解散通知。
+        let mut allocation = self.prepare_ai_session_allocation(&room_key);
+        let count = requested_count.min(max_players - existing_players.len());
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            let Some(id) = self.allocate_ai_session_id(&mut allocation) else {
+                return self.error_response(
+                    session_id,
+                    Routes::ADD_AI as i32,
+                    WsResponseCode::NO_PERMISSION,
+                );
+            };
+            ids.push(id);
+        }
+        let mut ids = ids.into_iter();
         let mut added = 0usize;
         for position in 0..max_players {
             if added >= requested_count {
@@ -517,7 +463,9 @@ impl RoomService {
                 continue;
             }
 
-            let ai_session_id = self.allocate_ai_session_id();
+            let Some(ai_session_id) = ids.next() else {
+                break;
+            };
             let ai_name = self.next_ai_name(&room_key, game_id, existing_ai_count + added + 1);
             {
                 let Some(entry) = self.rooms.get_mut(&room_key) else {
@@ -550,6 +498,7 @@ impl RoomService {
                 WsResponseCode::NO_PERMISSION,
             );
         }
+        self.finish_ai_session_allocation(allocation, &mut dispatch);
         self.push_ok_response(&mut dispatch, session_id, Routes::ADD_AI as i32);
         dispatch
     }
@@ -870,12 +819,11 @@ impl RoomService {
                 WsResponseCode::ERROR_FORMAT,
             );
         }
-        if let Some(user_id) = official_user_id {
+        let current_user_id = official_user_id.or_else(|| {
             self.sessions
-                .entry(session_id)
-                .or_default()
-                .official_user_id = Some(user_id);
-        }
+                .get(&session_id)
+                .and_then(|session| session.official_user_id)
+        });
         if let Some(current_room) = self.room_key_of(session_id) {
             let current_name = self.session_name(session_id);
             if current_room == password && current_name == name {
@@ -888,6 +836,13 @@ impl RoomService {
                     );
                 };
                 if let Some(entry) = self.rooms.get(&password) {
+                    if self.sessions[&session_id].official_user_id != current_user_id {
+                        return self.error_response(
+                            session_id,
+                            Routes::JOIN as i32,
+                            WsResponseCode::NO_PERMISSION,
+                        );
+                    }
                     let existing_members: Vec<share_type_public::WsMemberInfo> = entry
                         .state
                         .players()
@@ -943,6 +898,7 @@ impl RoomService {
             self.rooms.insert(
                 password.clone(),
                 RoomEntry {
+                    identity: Arc::new(()),
                     game_id: payload.game_id,
                     configs: settings.values,
                     param_descriptions,
@@ -951,6 +907,7 @@ impl RoomService {
                     state: Box::new(crate::game_state::SharedGameState::new()),
                     official_match: None,
                     pending_cleanup_generation: None,
+                    cleanup_task: None,
                     membership_checked_positions: HashSet::new(),
                     official_user_ids_by_position: HashMap::new(),
                 },
@@ -1014,10 +971,6 @@ impl RoomService {
                 .get(&password)
                 .and_then(|entry| entry.official_user_ids_by_position.get(&position))
                 .copied();
-            let current_user_id = self
-                .sessions
-                .get(&session_id)
-                .and_then(|session| session.official_user_id);
             if previous_user_id.is_some() && previous_user_id != current_user_id {
                 return self.error_response(
                     session_id,
@@ -1039,6 +992,9 @@ impl RoomService {
                 entry.membership_checked_positions.remove(&position);
                 if position == 0 {
                     entry.pending_cleanup_generation = None;
+                    if let Some(task) = entry.cleanup_task.take() {
+                        task.abort();
+                    }
                 }
             }
             {
@@ -1155,10 +1111,6 @@ impl RoomService {
             .get(&password)
             .and_then(|entry| entry.official_user_ids_by_position.get(&position))
             .copied();
-        let current_user_id = self
-            .sessions
-            .get(&session_id)
-            .and_then(|session| session.official_user_id);
         if existing_user_id.is_some() && existing_user_id != current_user_id {
             return self.error_response(
                 session_id,
@@ -1776,74 +1728,6 @@ impl RoomService {
         });
     }
 
-    fn quit_room(&mut self, session_id: SessionId, dispatch: &mut Dispatch) {
-        let Some(mut session) = self.sessions.remove(&session_id) else {
-            return;
-        };
-        self.remove_from_current_room(session_id, &mut session, dispatch);
-        self.sessions.insert(session_id, session);
-    }
-
-    fn remove_from_current_room(
-        &mut self,
-        session_id: SessionId,
-        session: &mut SessionState,
-        dispatch: &mut Dispatch,
-    ) {
-        let Some(room_key) = session.room_key.take() else {
-            return;
-        };
-        session.official_session_id = None;
-        session.official_user_id = None;
-        let mut leave_name = session.name.clone().unwrap_or_default();
-        // `quit_room` temporarily removes this session, so only other live
-        // human sessions remain in the room service lookup.
-        let has_other_connected_human = !self.connected_session_ids(&room_key).is_empty();
-
-        let mut recipients = Vec::new();
-        if let Some(entry) = self.rooms.get_mut(&room_key) {
-            let players = entry.state.players();
-            let mut position = session.position.take();
-            if position.is_none()
-                && let Some((pos, (_, name))) =
-                    players.iter().find(|(_, (sid, _))| *sid == session_id)
-            {
-                position = Some(*pos);
-                if leave_name.is_empty() {
-                    leave_name = name.clone();
-                }
-            }
-            if let Some(pos) = position {
-                entry.state.remove_player(pos);
-                entry.official_user_ids_by_position.remove(&pos);
-            }
-            recipients.extend(entry.state.players().values().map(|(sid, _)| *sid));
-            // `/quit` is a permanent departure and always terminates the
-            // current game loop. A normal disconnect follows the separate
-            // away/reconnect path in `mark_disconnected`.
-            entry.state.set_turn_countdown(0);
-            entry.state.request_stop();
-            if let Some(official_match) = &entry.official_match {
-                official_match.finish();
-            }
-            if !has_other_connected_human {
-                self.rooms.remove(&room_key);
-            }
-        }
-
-        let event = CommonEvent {
-            code: WsCode::QUIT as i32,
-            data: serde_json::to_value(WsNameEvent { name: leave_name }).unwrap_or(Value::Null),
-        };
-
-        for recipient in recipients {
-            dispatch.messages.push(Delivery {
-                recipient,
-                payload: OutboundPayload::Event(event.clone()),
-            });
-        }
-    }
-
     /// 校验会话是否已加入房间；未加入时写入 `NOT_LOGIN` 响应。
     pub fn require_room_membership(
         &self,
@@ -2089,13 +1973,14 @@ impl RoomService {
     }
 
     /// 在房间锁外查询缓存和创建数据库记录；每场只派发一次，包括创建尚未完成时。
+    /// 回调构造 Future 也在已接受的后台任务中执行；拒绝时不调用回调、不保存比赛句柄。
     pub fn spawn_room_official_match<F, Fut, End>(
         &mut self,
         room_key: &str,
         create: F,
         finish: impl FnOnce(i32) -> End + Send + 'static,
     ) where
-        F: FnOnce(Vec<OfficialPlayerSession>, String) -> Fut,
+        F: FnOnce(Vec<OfficialPlayerSession>, String) -> Fut + Send + 'static,
         End: std::future::Future<Output = ()> + Send + 'static,
         Fut: std::future::Future<Output = Option<(i32, HashMap<usize, i32>)>> + Send + 'static,
     {
@@ -2109,8 +1994,15 @@ impl RoomService {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let handle =
-            OfficialMatchHandle::spawn(&runtime, create(sessions, room_key.to_owned()), finish);
+        let password = room_key.to_owned();
+        let Some(handle) = OfficialMatchHandle::spawn(
+            &runtime,
+            self.official_tasks.clone(),
+            async move { create(sessions, password).await },
+            finish,
+        ) else {
+            return;
+        };
         if let Some(entry) = self.rooms.get_mut(room_key) {
             entry.official_match = Some(handle);
         }
@@ -2265,10 +2157,13 @@ impl RoomService {
         user_ids_by_position: HashMap<usize, i32>,
     ) {
         if let Some(entry) = self.rooms.get_mut(room_key) {
-            entry.official_match = Some(OfficialMatchHandle::ready(OfficialMatchInfo {
-                id: match_id,
-                user_ids_by_position,
-            }));
+            entry.official_match = Some(OfficialMatchHandle::ready(
+                OfficialMatchInfo {
+                    id: match_id,
+                    user_ids_by_position,
+                },
+                self.official_tasks.clone(),
+            ));
         }
     }
 
@@ -2277,7 +2172,9 @@ impl RoomService {
     /// 验证每个参数：
     ///   - Range：值在 [min, max] 内
     ///   - Enum：值在 options 索引范围内
-    ///     验证通过后同步更新 `configs` 和 `param_descriptions` 中的 `default`。
+    ///
+    /// 整包验证通过后统一更新 `configs` 和 `param_descriptions` 中的 `default`；
+    /// 任意参数无效时保留全部原配置。
     pub fn update_room_settings(
         &mut self,
         session_id: SessionId,
@@ -2317,6 +2214,8 @@ impl RoomService {
                     }
                 }
             }
+        }
+        for (key, val) in &payload.current_configs {
             entry.configs.insert(key.clone(), *val);
             // 同步更新 param_descriptions 中的 default
             if let Some(param) = entry.param_descriptions.get_mut(key) {

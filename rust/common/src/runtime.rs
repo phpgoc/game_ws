@@ -13,10 +13,11 @@ use std::{
 };
 
 use anyhow::Context;
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use futures_util::{FutureExt, StreamExt};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    task::JoinSet,
 };
 use tokio_tungstenite::{
     accept_async_with_config,
@@ -39,9 +40,25 @@ use crate::{
 
 const MAX_CONNECTIONS: usize = 4_096;
 const OUTBOUND_QUEUE_CAPACITY: usize = 256;
+const MAX_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
+const INBOUND_QUEUE_CAPACITY: usize = 32;
+const WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(10);
 const INBOUND_MESSAGES_PER_SECOND: f64 = 30.0;
 const INBOUND_MESSAGE_BURST: f64 = 60.0;
 const LAST_HUMAN_DISCONNECT_GRACE: Duration = Duration::from_secs(30);
+const ACCEPT_RETRY_MIN_DELAY: Duration = Duration::from_millis(100);
+const ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+mod lifecycle;
+mod listener;
+mod message_queue;
+mod outbound;
+mod shutdown;
+pub use listener::GameRegistryListener;
+use outbound::write_messages;
+pub use shutdown::RuntimeShutdownSignal;
 
 struct ConnectionContext {
     idle_timeout: Duration,
@@ -50,6 +67,20 @@ struct ConnectionContext {
     registry: Arc<GameRegistry>,
     stop_signal: StopSignal,
     connection_permit: OwnedSemaphorePermit,
+}
+
+struct ConnectionTasks {
+    reader: tokio::task::JoinHandle<()>,
+    writer: tokio::task::JoinHandle<()>,
+    heartbeat: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ConnectionTasks {
+    fn drop(&mut self) {
+        self.reader.abort();
+        self.writer.abort();
+        self.heartbeat.abort();
+    }
 }
 
 struct MessageRateLimiter {
@@ -251,8 +282,33 @@ impl GameRegistry {
 pub struct RuntimeConfig {
     pub service_name: &'static str,
     pub listen_addr: String,
+    /// Connection idle timeout. Must be positive and fit the monotonic clock.
     pub idle_timeout: Duration,
+    /// Heartbeat interval. Must be positive and fit the monotonic clock.
     pub heartbeat_interval: Duration,
+}
+
+impl RuntimeConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.idle_timeout.is_zero(),
+            "websocket idle_timeout must be greater than zero"
+        );
+        anyhow::ensure!(
+            !self.heartbeat_interval.is_zero(),
+            "websocket heartbeat_interval must be greater than zero"
+        );
+        let now = tokio::time::Instant::now();
+        anyhow::ensure!(
+            now.checked_add(self.idle_timeout).is_some(),
+            "websocket idle_timeout exceeds the monotonic clock range"
+        );
+        anyhow::ensure!(
+            now.checked_add(self.heartbeat_interval).is_some(),
+            "websocket heartbeat_interval exceeds the monotonic clock range"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -274,19 +330,33 @@ pub enum SessionSendError {
 
 #[derive(Clone)]
 pub struct SessionSender {
-    tx: mpsc::Sender<Message>,
+    tx: SessionQueue,
     disconnect: watch::Sender<bool>,
+}
+
+#[derive(Clone)]
+enum SessionQueue {
+    Direct(mpsc::Sender<Message>),
+    Budgeted(message_queue::Sender),
 }
 
 impl SessionSender {
     /// 用有界发送通道和断开通知通道创建单个会话的发送器。
+    /// 此适配器使用调用者的消息队列；实际网络连接另有包含在途消息的字节预算。
     pub fn new(tx: mpsc::Sender<Message>, disconnect: watch::Sender<bool>) -> Self {
-        Self { tx, disconnect }
+        Self {
+            tx: SessionQueue::Direct(tx),
+            disconnect,
+        }
     }
 
-    /// 尝试将帧写入会话发送队列；队列满时通知连接主动断开。
+    /// 尝试将帧写入会话发送队列；队列满或网络连接字节预算超限时通知主动断开。
     pub fn send(&self, frame: Message) -> Result<(), SessionSendError> {
-        match self.tx.try_send(frame) {
+        let tx = match &self.tx {
+            SessionQueue::Budgeted(sender) => return sender.send(frame),
+            SessionQueue::Direct(tx) => tx,
+        };
+        match tx.try_send(frame) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 let _ = self.disconnect.send(true);
@@ -309,7 +379,26 @@ pub fn session_sender_channel(
 ) {
     let (tx, rx) = mpsc::channel(capacity);
     let (disconnect, disconnected) = watch::channel(false);
-    (SessionSender { tx, disconnect }, rx, disconnected)
+    (SessionSender::new(tx, disconnect), rx, disconnected)
+}
+
+fn runtime_session_sender_channel(
+    capacity: usize,
+) -> (
+    SessionSender,
+    mpsc::Receiver<message_queue::QueuedMessage>,
+    watch::Receiver<bool>,
+) {
+    let (disconnect, disconnected) = watch::channel(false);
+    let (tx, rx) = message_queue::message_channel(capacity, MAX_OUTBOUND_BYTES, disconnect.clone());
+    (
+        SessionSender {
+            tx: SessionQueue::Budgeted(tx),
+            disconnect,
+        },
+        rx,
+        disconnected,
+    )
 }
 
 pub type SessionSenders = Arc<Mutex<HashMap<SessionId, SessionSender>>>;
@@ -343,15 +432,33 @@ async fn cleanup_abandoned_room_after(
     grace: Duration,
 ) {
     tokio::time::sleep(grace).await;
-    let dispatch = room_service
-        .lock()
-        .await
-        .cleanup_abandoned_room_with_dispatch(cleanup);
+    // 与请求和游戏循环保持相同的顺序：先变更房间，再在锁内把消息入队，
+    // 避免旧房间的 DISBAND 晚于同一连接重新入房的 JOINED。
+    let mut room = room_service.lock().await;
+    let dispatch = room.complete_scheduled_cleanup(cleanup);
     if let Some(dispatch) = dispatch
         && let Err(error) = deliver(dispatch, &senders).await
     {
         warn!(?error, "failed to deliver disconnected-room cleanup event");
     }
+    drop(room);
+}
+
+async fn schedule_abandoned_room_cleanup(
+    room_service: Arc<Mutex<RoomService>>,
+    senders: SessionSenders,
+    cleanup: RoomCleanupToken,
+    grace: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let mut room = room_service.lock().await;
+    let task = tokio::spawn(cleanup_abandoned_room_after(
+        Arc::clone(&room_service),
+        senders,
+        cleanup.clone(),
+        grace,
+    ));
+    room.track_cleanup_task(&cleanup, task.abort_handle());
+    task
 }
 
 async fn handle_connection(
@@ -371,23 +478,74 @@ async fn handle_connection(
     let mut websocket_config = WebSocketConfig::default();
     websocket_config.max_message_size = Some(64 * 1024);
     websocket_config.max_frame_size = Some(16 * 1024);
-    let ws = accept_async_with_config(stream, Some(websocket_config)).await?;
-    let (mut sink, mut source) = ws.split();
-    let (session_sender, mut rx, mut disconnect_rx) =
-        session_sender_channel(OUTBOUND_QUEUE_CAPACITY);
+    let ws = tokio::select! {
+        biased;
+        _ = stop_signal.stopped() => return Ok(()),
+        result = accept_websocket_with_timeout(
+            stream, websocket_config, WEBSOCKET_HANDSHAKE_TIMEOUT,
+        ) => result?,
+    };
+    let (sink, mut source) = ws.split();
+    let (session_sender, rx, mut disconnect_rx) =
+        runtime_session_sender_channel(OUTBOUND_QUEUE_CAPACITY);
     let heartbeat_tx = session_sender.clone();
+    let writer_disconnect = session_sender.disconnect.clone();
+    let reader_disconnect = session_sender.disconnect.clone();
+    let reader_sender = session_sender.clone();
+    let (incoming_tx, mut incoming) = mpsc::channel(INBOUND_QUEUE_CAPACITY);
 
     senders
         .lock()
         .await
         .insert(session_id, session_sender.clone());
 
-    let writer = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
-            if sink.send(frame).await.is_err() {
+    let writer = tokio::spawn(write_messages(sink, rx, writer_disconnect, WRITE_TIMEOUT));
+    // 持续读取传输层，避免异步鉴权期间漏掉 Close / EOF；应用请求仍由主循环
+    // 顺序执行，有界队列和读取侧限流防止等待上游时无限缓存请求。
+    let reader = tokio::spawn(async move {
+        let mut rate_limiter = MessageRateLimiter::new();
+        loop {
+            let frame = match tokio::time::timeout(idle_timeout, source.next()).await {
+                Ok(Some(Ok(frame))) => frame,
+                Ok(Some(Err(error))) => {
+                    debug!(session_id, peer = %peer, ?error, "connection reset, treating as disconnect");
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    debug!(session_id, peer = %peer, "idle timeout, closing connection");
+                    break;
+                }
+            };
+            if !rate_limiter.allow() {
+                warn!(
+                    target: "lan_game_security", session_id, peer = %peer,
+                    "inbound message rate limit exceeded"
+                );
+                let _ = reader_sender.send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: "message rate limit exceeded".into(),
+                })));
+                break;
+            }
+            match frame {
+                Message::Close(_) => break,
+                Message::Ping(_) | Message::Pong(_) => continue,
+                _ => {}
+            }
+            if let Err(error) = incoming_tx.try_send(frame) {
+                let reason = match error {
+                    mpsc::error::TrySendError::Full(_) => "full",
+                    mpsc::error::TrySendError::Closed(_) => "closed",
+                };
+                warn!(
+                    target: "lan_game_security", session_id, peer = %peer, reason,
+                    "inbound request queue rejected frame"
+                );
                 break;
             }
         }
+        let _ = reader_disconnect.send(true);
     });
     let heartbeat = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(heartbeat_interval);
@@ -398,349 +556,467 @@ async fn handle_connection(
             }
         }
     });
-    let mut rate_limiter = MessageRateLimiter::new();
-    let mut bound_slot = if registry.allow_unbound_single_game_requests {
-        let slot = registry
-            .first_slot()
-            .expect("game registry must contain at least one handler");
-        slot.room_service.lock().await.connect(session_id);
-        Some(slot)
-    } else {
-        None
+    let mut tasks = ConnectionTasks {
+        reader,
+        writer,
+        heartbeat,
     };
-    let mut bound_game_id: Option<share_type_public::GameId> = None;
+    let authorization_timeout = idle_timeout.min(AUTHORIZATION_TIMEOUT);
+    // 在调用游戏处理器前记录实际登记过会话的 slot，首次 JOIN 的回调 panic
+    // 也必须能断开临时会话；捕获范围内的锁会先随 future 释放，再执行清理。
+    let mut connected_slot = None;
+    let handle_requests = async {
+        let mut bound_slot = if registry.allow_unbound_single_game_requests {
+            let slot = registry
+                .first_slot()
+                .expect("game registry must contain at least one handler");
+            connected_slot = Some(Arc::clone(&slot));
+            let Some(mut room) = lifecycle::while_connected(
+                slot.room_service.lock(),
+                &mut stop_signal,
+                &mut disconnect_rx,
+            )
+            .await
+            else {
+                return Ok(());
+            };
+            room.connect(session_id);
+            drop(room);
+            Some(slot)
+        } else {
+            None
+        };
+        let mut bound_game_id: Option<share_type_public::GameId> = None;
 
-    loop {
-        let frame = tokio::select! {
-            _ = stop_signal.stopped() => break,
-            changed = disconnect_rx.changed() => {
-                if changed.is_ok() && *disconnect_rx.borrow() {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                _ = stop_signal.stopped() => break,
+                _ = disconnect_rx.changed() => {
+                    break;
+                },
+                frame = incoming.recv() => {
+                    let Some(frame) = frame else { break };
+                    frame
+                }
+            };
+            let mut request = match from_message::<ClientRequest>(frame) {
+                Ok(Some(request)) => request,
+                Ok(None) => continue,
+                Err(err) => {
                     warn!(
                         target: "lan_game_security",
                         session_id,
                         peer = %peer,
-                        "slow client exceeded outbound queue"
+                        ?err,
+                        "invalid ws frame, ignored"
                     );
+                    continue;
                 }
-                break;
-            },
-            result = tokio::time::timeout(idle_timeout, source.next()) => {
-                match result {
-                    Ok(Some(Ok(frame))) => frame,
-                    Ok(Some(Err(err))) => {
-                        debug!(session_id, peer = %peer, ?err, "connection reset, treating as disconnect");
-                        break;
-                    }
-                    Ok(None) => break,
-                    Err(_) => {
-                        debug!(session_id, peer = %peer, "idle timeout, closing connection");
-                        break;
-                    }
-                }
-            }
-        };
+            };
 
-        if !rate_limiter.allow() {
-            warn!(
-                target: "lan_game_security",
-                session_id,
-                peer = %peer,
-                "inbound message rate limit exceeded"
-            );
-            let _ = session_sender.send(Message::Close(Some(CloseFrame {
-                code: CloseCode::Policy,
-                reason: "message rate limit exceeded".into(),
-            })));
-            break;
-        }
+            let request_route = request.route;
+            let request_data = request.data.clone();
 
-        let mut request = match from_message::<ClientRequest>(frame) {
-            Ok(Some(request)) => request,
-            Ok(None) => continue,
-            Err(err) => {
-                warn!(
-                    target: "lan_game_security",
+            let parsed_join = (request.route == share_type_public::Routes::JOIN as i32)
+                .then(|| {
+                    serde_json::from_value::<share_type_public::WsJoinRequest>(request.data.clone())
+                        .ok()
+                })
+                .flatten();
+            let requested_game_id = request
+                .data
+                .get("game_id")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|value| i32::try_from(value).ok())
+                .and_then(|value| share_type_public::GameId::try_from(value).ok());
+            let selected_slot = if request.route == share_type_public::Routes::JOIN as i32 {
+                requested_game_id
+                    .and_then(|game_id| registry.slot_for_game_id(game_id))
+                    .or_else(|| bound_slot.clone())
+            } else {
+                bound_slot.clone().or_else(|| {
+                    registry
+                        .allow_unbound_single_game_requests
+                        .then(|| registry.first_slot())
+                        .flatten()
+                })
+            };
+
+            let Some(slot) = selected_slot else {
+                let fallback = registry
+                    .first_slot()
+                    .expect("game registry must contain at least one handler");
+                let code = if request.route == share_type_public::Routes::JOIN as i32 {
+                    if requested_game_id.is_some() {
+                        share_type_public::WsResponseCode::WRONG_GAME
+                    } else {
+                        share_type_public::WsResponseCode::ERROR_FORMAT
+                    }
+                } else {
+                    share_type_public::WsResponseCode::NOT_LOGIN
+                };
+                let Some(room) = lifecycle::while_connected(
+                    fallback.room_service.lock(),
+                    &mut stop_signal,
+                    &mut disconnect_rx,
+                )
+                .await
+                else {
+                    break;
+                };
+                let mut dispatch = room.error_response(session_id, request.route, code);
+                drop(room);
+                annotate_request_id(&mut dispatch, session_id, request_route, &request_data);
+                deliver(dispatch, &senders).await?;
+                continue;
+            };
+
+            if let Some(join) = parsed_join.as_ref()
+                && let Some(previous_game_id) = bound_game_id
+                && previous_game_id != join.game_id
+            {
+                let Some(room) = lifecycle::while_connected(
+                    slot.room_service.lock(),
+                    &mut stop_signal,
+                    &mut disconnect_rx,
+                )
+                .await
+                else {
+                    break;
+                };
+                let mut dispatch = room.error_response(
                     session_id,
-                    peer = %peer,
-                    ?err,
-                    "invalid ws frame, ignored"
+                    request.route,
+                    share_type_public::WsResponseCode::WRONG_GAME,
                 );
+                drop(room);
+                annotate_request_id(&mut dispatch, session_id, request_route, &request_data);
+                deliver(dispatch, &senders).await?;
                 continue;
             }
-        };
 
-        let request_route = request.route;
-        let request_data = request.data.clone();
-
-        let parsed_join = (request.route == share_type_public::Routes::JOIN as i32)
-            .then(|| {
-                serde_json::from_value::<share_type_public::WsJoinRequest>(request.data.clone())
-                    .ok()
-            })
-            .flatten();
-        let requested_game_id = request
-            .data
-            .get("game_id")
-            .and_then(serde_json::Value::as_i64)
-            .and_then(|value| i32::try_from(value).ok())
-            .and_then(|value| share_type_public::GameId::try_from(value).ok());
-        let selected_slot = if request.route == share_type_public::Routes::JOIN as i32 {
-            requested_game_id
-                .and_then(|game_id| registry.slot_for_game_id(game_id))
-                .or_else(|| bound_slot.clone())
-        } else {
-            bound_slot.clone().or_else(|| {
-                registry
-                    .allow_unbound_single_game_requests
-                    .then(|| registry.first_slot())
-                    .flatten()
-            })
-        };
-
-        let Some(slot) = selected_slot else {
-            let fallback = registry
-                .first_slot()
-                .expect("game registry must contain at least one handler");
-            let code = if request.route == share_type_public::Routes::JOIN as i32 {
-                if requested_game_id.is_some() {
-                    share_type_public::WsResponseCode::WRONG_GAME
+            let preparation = async {
+                slot.handler
+                    .lock()
+                    .await
+                    .normalize_common_request(&mut request);
+                let valid_join = if let Some(join) = parsed_join.as_ref() {
+                    let handler = slot.handler.lock().await;
+                    !join.name.is_empty()
+                        && !join.password.is_empty()
+                        && handler.accepts_game_id(join.game_id)
                 } else {
-                    share_type_public::WsResponseCode::ERROR_FORMAT
-                }
-            } else {
-                share_type_public::WsResponseCode::NOT_LOGIN
+                    false
+                };
+                let join_authorization = if valid_join {
+                    let join = parsed_join.as_ref().expect("membership join parsed");
+                    // 授权 future 不借用 handler；数据库/缓存查询期间释放全服处理器锁。
+                    let authorization = slot.handler.lock().await.authorize_join(join);
+                    Some(
+                        tokio::time::timeout(authorization_timeout, authorization)
+                            .await
+                            .context("JOIN authorization timed out")?,
+                    )
+                } else {
+                    None
+                };
+                let refresh_start_membership = if request.route
+                    == share_type_public::Routes::START as i32
+                    && slot
+                        .handler
+                        .lock()
+                        .await
+                        .requires_start_membership_refresh()
+                {
+                    let identity = slot
+                        .room_service
+                        .lock()
+                        .await
+                        .official_start_identity(session_id);
+                    Some(if let Some(identity) = identity {
+                        let authorization = slot
+                            .handler
+                            .lock()
+                            .await
+                            .refresh_start_membership(identity.clone());
+                        let authorized = tokio::time::timeout(authorization_timeout, authorization)
+                            .await
+                            .context("START authorization timed out")?;
+                        Some((identity, authorized))
+                    } else {
+                        None
+                    })
+                } else {
+                    None
+                };
+                Ok::<_, anyhow::Error>((join_authorization, refresh_start_membership))
             };
-            let dispatch =
-                fallback
-                    .room_service
-                    .lock()
-                    .await
-                    .error_response(session_id, request.route, code);
-            let mut dispatch = dispatch;
-            annotate_request_id(&mut dispatch, session_id, request_route, &request_data);
-            deliver(dispatch, &senders).await?;
-            continue;
-        };
+            let Some(prepared) =
+                lifecycle::while_connected(preparation, &mut stop_signal, &mut disconnect_rx).await
+            else {
+                break;
+            };
+            let (join_authorization, refresh_start_membership) = prepared?;
 
-        if let Some(join) = parsed_join.as_ref()
-            && let Some(previous_game_id) = bound_game_id
-            && previous_game_id != join.game_id
-        {
-            let mut dispatch = slot.room_service.lock().await.error_response(
-                session_id,
-                request.route,
-                share_type_public::WsResponseCode::WRONG_GAME,
-            );
-            annotate_request_id(&mut dispatch, session_id, request_route, &request_data);
-            deliver(dispatch, &senders).await?;
-            continue;
-        }
-
-        slot.handler
-            .lock()
-            .await
-            .normalize_common_request(&mut request);
-        let valid_join = if let Some(join) = parsed_join.as_ref() {
-            let handler = slot.handler.lock().await;
-            !join.name.is_empty()
-                && !join.password.is_empty()
-                && handler.accepts_game_id(join.game_id)
-        } else {
-            false
-        };
-        let join_authorization = if valid_join {
-            let join = parsed_join.as_ref().expect("membership join parsed");
-            // 授权 future 不借用 handler；数据库/缓存查询期间释放全服处理器锁。
-            let authorization = slot.handler.lock().await.authorize_join(join);
-            Some(authorization.await)
-        } else {
-            None
-        };
-        let refresh_start_membership = if request.route == share_type_public::Routes::START as i32
-            && slot
-                .handler
-                .lock()
+            let provisional_slot = if request.route == share_type_public::Routes::JOIN as i32
+                && bound_slot.is_none()
+            {
+                connected_slot = Some(Arc::clone(&slot));
+                let Some(mut room) = lifecycle::while_connected(
+                    slot.room_service.lock(),
+                    &mut stop_signal,
+                    &mut disconnect_rx,
+                )
                 .await
-                .requires_start_membership_refresh()
-        {
-            let identity = slot
-                .room_service
-                .lock()
-                .await
-                .official_start_identity(session_id);
-            Some(if let Some(identity) = identity {
-                let authorization = slot
-                    .handler
-                    .lock()
-                    .await
-                    .refresh_start_membership(identity.clone());
-                Some((identity, authorization.await))
-            } else {
-                None
-            })
-        } else {
-            None
-        };
-
-        let provisional_slot =
-            if request.route == share_type_public::Routes::JOIN as i32 && bound_slot.is_none() {
-                slot.room_service.lock().await.connect(session_id);
+                else {
+                    break;
+                };
+                room.connect(session_id);
+                drop(room);
                 Some(Arc::clone(&slot))
             } else {
                 None
             };
 
-        // 房间状态与由它生成的消息按同一顺序提交。这里只写有界发送队列，
-        // 不等待网络；后台游戏循环也须持有房间锁直到消息全部入队。
-        let mut room = slot.room_service.lock().await;
-        let dispatch = {
-            let mut handler = slot.handler.lock().await;
-            let creates_room_on_join = parsed_join
-                .as_ref()
-                .is_some_and(|join| !room.room_exists(&join.password));
-            let common_dispatch = if join_authorization.is_some_and(|authorization| {
-                !authorization.can_join_existing_room
-                    || (creates_room_on_join && !authorization.can_create_room)
-            }) {
-                Some(room.error_response(
-                    session_id,
-                    share_type_public::Routes::JOIN as i32,
-                    share_type_public::WsResponseCode::NO_PERMISSION,
-                ))
-            } else {
-                room.handle_common_request_with_game_identity(
-                    session_id,
-                    &request,
-                    |game_id| handler.accepts_game_id(game_id),
-                    join_authorization
-                        .as_ref()
-                        .and_then(|authorization| authorization.user_id),
-                    || handler.build_room_settings(),
-                )
+            // 房间状态与由它生成的消息按同一顺序提交。这里只写有界发送队列，
+            // 不等待网络；后台游戏循环也须持有房间锁直到消息全部入队。
+            let Some((mut room, mut handler)) = lifecycle::while_connected(
+                async {
+                    let room = slot.room_service.lock().await;
+                    let handler = slot.handler.lock().await;
+                    (room, handler)
+                },
+                &mut stop_signal,
+                &mut disconnect_rx,
+            )
+            .await
+            else {
+                break;
             };
-            if let Some(mut dispatch) = common_dispatch {
-                // 首个 JOIN 建房成功后，挂载游戏态，确保后续逻辑走具体游戏状态。
-                if creates_room_on_join
-                    && let Some(join) = parsed_join.as_ref()
-                    && room.room_key_of(session_id).as_deref() == Some(join.password.as_str())
-                {
-                    let room_key = join.password.clone();
-                    let mut gs = handler.build_game_state();
-                    for (sid, name, pos, avatar) in room.room_members(&room_key) {
-                        gs.add_player(pos, sid, &name);
-                        gs.set_avatar(pos, &avatar);
-                    }
-                    room.set_room_game_state(&room_key, gs);
-                }
-                if request.route == share_type_public::Routes::JOIN as i32
-                    && let (Some(join), Some(authorization)) =
-                        (parsed_join.as_ref(), join_authorization)
-                    && room.room_key_of(session_id).as_deref() == Some(join.password.as_str())
-                {
-                    room.set_session_active_membership(
-                        session_id,
-                        authorization.has_active_membership,
-                    );
-                }
-                handler.after_common_request(&mut room, session_id, &request, &mut dispatch);
-                dispatch
-            } else if let Some(refresh_result) = refresh_start_membership.as_ref() {
-                match refresh_result {
-                    Some((identity, has_active_membership))
-                        if room.is_same_official_start_identity(
+            let dispatch = {
+                let creates_room_on_join = parsed_join
+                    .as_ref()
+                    .is_some_and(|join| !room.room_exists(&join.password));
+                let common_failure_token = room.game_request_failure_token(session_id);
+                let common_dispatch = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    if join_authorization.is_some_and(|authorization| {
+                        !authorization.can_join_existing_room
+                            || (creates_room_on_join && !authorization.can_create_room)
+                    }) {
+                        Some(room.error_response(
                             session_id,
-                            &identity.room_key,
-                            identity.user_id,
-                        ) =>
-                    {
-                        if room.is_room_paused(&identity.room_key) {
-                            room.error_response(
-                                session_id,
-                                request.route,
-                                share_type_public::WsResponseCode::NO_PERMISSION,
-                            )
+                            share_type_public::Routes::JOIN as i32,
+                            share_type_public::WsResponseCode::NO_PERMISSION,
+                        ))
+                    } else {
+                        room.handle_common_request_with_game_identity(
+                            session_id,
+                            &request,
+                            |game_id| handler.accepts_game_id(game_id),
+                            join_authorization
+                                .as_ref()
+                                .and_then(|authorization| authorization.user_id),
+                            || handler.build_room_settings(),
+                        )
+                    }
+                }));
+                let common_dispatch = match common_dispatch {
+                    Ok(dispatch) => dispatch,
+                    Err(panic) => {
+                        drop(handler);
+                        if let Some(join) = parsed_join.as_ref() {
+                            lifecycle::retire_failed_join(&mut room, &senders, session_id, join)
+                                .await;
                         } else {
-                            room.set_session_active_membership(session_id, *has_active_membership);
-                            if *has_active_membership {
-                                handler.handle_game_request(&mut room, session_id, request)
-                            } else {
-                                room.error_response(
-                                    session_id,
-                                    request.route,
-                                    share_type_public::WsResponseCode::NO_PERMISSION,
+                            lifecycle::GameRequestFailure::new(common_failure_token, panic)
+                                .retire(&mut room, &senders, session_id)
+                                .await;
+                        }
+                        std::panic::resume_unwind(panic);
+                    }
+                };
+                if let Some(mut dispatch) = common_dispatch {
+                    // 通用路由的状态已提交。游戏扩展失败时，仍须把已提交的通知
+                    // 按顺序交给其他成员；扩展可能改写整批消息，先保留独立快照。
+                    let committed_dispatch = Dispatch {
+                        messages: dispatch
+                            .messages
+                            .iter()
+                            .filter(|message| message.recipient != session_id)
+                            .cloned()
+                            .collect(),
+                    };
+                    let mut initializing_room = false;
+                    let completion = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        let join_succeeded = request.route == share_type_public::Routes::JOIN as i32
+                        && dispatch.messages.iter().any(|delivery| {
+                            delivery.recipient == session_id
+                                && matches!(
+                                    &delivery.payload,
+                                    OutboundPayload::Response(RequestResponse::WithData(response))
+                                        if response.route == share_type_public::Routes::JOIN as i32
+                                            && response.code as i32
+                                                == share_type_public::WsResponseCode::JOINED as i32
                                 )
+                        });
+                        // 首个 JOIN 建房成功后，挂载游戏态，确保后续逻辑走具体游戏状态。
+                        if join_succeeded
+                            && creates_room_on_join
+                            && let Some(join) = parsed_join.as_ref()
+                            && room.room_key_of(session_id).as_deref()
+                                == Some(join.password.as_str())
+                        {
+                            let room_key = join.password.clone();
+                            initializing_room = true;
+                            room.initialize_room_game_state(&room_key, || {
+                                handler.build_game_state()
+                            });
+                            initializing_room = false;
+                        }
+                        if join_succeeded
+                            && let (Some(join), Some(authorization)) =
+                                (parsed_join.as_ref(), join_authorization)
+                            && room.room_key_of(session_id).as_deref()
+                                == Some(join.password.as_str())
+                        {
+                            room.set_session_active_membership(
+                                session_id,
+                                authorization.has_active_membership,
+                            );
+                        }
+                        handler.after_common_request(
+                            &mut room,
+                            session_id,
+                            &request,
+                            &mut dispatch,
+                        );
+                    }));
+                    if let Err(panic) = completion {
+                        // 请求者仍沿既有 panic 出口断开，不能确认其游戏扩展已完成。
+                        // 初始化未完成时移除房间，不能留下可跳过工厂的占位状态；
+                        // 其余扩展失败只保留已提交的通用通知，丢弃部分游戏扩展消息。
+                        drop(handler);
+                        if initializing_room {
+                            if let Some(join) = parsed_join.as_ref() {
+                                lifecycle::retire_failed_join(
+                                    &mut room, &senders, session_id, join,
+                                )
+                                .await;
                             }
+                        } else if let Err(error) = deliver(committed_dispatch, &senders).await {
+                            warn!(
+                                session_id,
+                                ?error,
+                                "failed to deliver committed common events after game callback panic"
+                            );
+                        }
+                        std::panic::resume_unwind(panic);
+                    }
+                    dispatch
+                } else {
+                    match lifecycle::handle_game_request(
+                        &mut room,
+                        handler.as_mut(),
+                        session_id,
+                        request,
+                        refresh_start_membership.as_ref(),
+                    ) {
+                        Ok(dispatch) => dispatch,
+                        Err(failure) => {
+                            drop(handler);
+                            failure.retire(&mut room, &senders, session_id).await
                         }
                     }
-                    _ => room.error_response(
-                        session_id,
-                        request.route,
-                        share_type_public::WsResponseCode::NO_PERMISSION,
-                    ),
                 }
-            } else if room
-                .room_key_of(session_id)
-                .is_some_and(|room_key| room.is_room_paused(&room_key))
-            {
-                room.error_response(
-                    session_id,
-                    request.route,
-                    share_type_public::WsResponseCode::NO_PERMISSION,
-                )
-            } else {
-                handler.handle_game_request(&mut room, session_id, request)
-            }
-        };
+            };
+            drop(handler);
 
-        let joined_room = request_route == share_type_public::Routes::JOIN as i32
-            && room.room_key_of(session_id).is_some();
-        let mut dispatch = dispatch;
-        annotate_request_id(&mut dispatch, session_id, request_route, &request_data);
-        deliver(dispatch, &senders).await?;
-        drop(room);
+            let joined_room = request_route == share_type_public::Routes::JOIN as i32
+                && room.room_key_of(session_id).is_some();
+            let mut dispatch = dispatch;
+            annotate_request_id(&mut dispatch, session_id, request_route, &request_data);
+            deliver(dispatch, &senders).await?;
+            drop(room);
 
-        if joined_room && bound_slot.is_none() {
-            bound_slot = Some(Arc::clone(&slot));
-            bound_game_id = parsed_join.as_ref().map(|join| join.game_id);
-        } else if provisional_slot.is_some() && !joined_room {
-            let provisional = provisional_slot.expect("checked above");
-            let (cleanup_dispatch, cleanup) = provisional
-                .room_service
-                .lock()
-                .await
-                .disconnect_with_cleanup_grace(session_id);
-            deliver(cleanup_dispatch, &senders).await?;
-            if let Some(cleanup) = cleanup {
-                tokio::spawn(cleanup_abandoned_room_after(
-                    Arc::clone(&provisional.room_service),
-                    Arc::clone(&senders),
-                    cleanup,
-                    LAST_HUMAN_DISCONNECT_GRACE,
-                ));
+            if joined_room && bound_slot.is_none() {
+                bound_slot = Some(Arc::clone(&slot));
+                bound_game_id = parsed_join.as_ref().map(|join| join.game_id);
+            } else if provisional_slot.is_some() && !joined_room {
+                let provisional = provisional_slot.expect("checked above");
+                let (cleanup_dispatch, cleanup) = provisional
+                    .room_service
+                    .lock()
+                    .await
+                    .disconnect_with_cleanup_grace(session_id);
+                connected_slot = None;
+                deliver(cleanup_dispatch, &senders).await?;
+                if let Some(cleanup) = cleanup {
+                    schedule_abandoned_room_cleanup(
+                        Arc::clone(&provisional.room_service),
+                        Arc::clone(&senders),
+                        cleanup,
+                        LAST_HUMAN_DISCONNECT_GRACE,
+                    )
+                    .await;
+                }
             }
         }
-    }
+        Ok::<(), anyhow::Error>(())
+    };
+    let outcome = AssertUnwindSafe(handle_requests).catch_unwind().await;
 
-    if let Some(slot) = bound_slot {
+    // 无论循环返回错误还是 panic，先关闭传输任务，避免已失效会话继续占用 socket。
+    tasks.reader.abort();
+    tasks.writer.abort();
+    tasks.heartbeat.abort();
+    let _ = tokio::join!(&mut tasks.reader, &mut tasks.writer, &mut tasks.heartbeat);
+    senders.lock().await.remove(&session_id);
+    let cleanup_result = if let Some(slot) = connected_slot {
         let mut room = slot.room_service.lock().await;
         let (disconnect_dispatch, cleanup) = room.disconnect_with_cleanup_grace(session_id);
-        senders.lock().await.remove(&session_id);
-        deliver(disconnect_dispatch, &senders).await?;
+        let result = deliver(disconnect_dispatch, &senders).await;
         drop(room);
         if let Some(cleanup) = cleanup {
-            tokio::spawn(cleanup_abandoned_room_after(
+            schedule_abandoned_room_cleanup(
                 Arc::clone(&slot.room_service),
                 Arc::clone(&senders),
                 cleanup,
                 LAST_HUMAN_DISCONNECT_GRACE,
-            ));
+            )
+            .await;
         }
+        result
     } else {
-        senders.lock().await.remove(&session_id);
+        Ok(())
+    };
+    match outcome {
+        Ok(result) => result.and(cleanup_result),
+        Err(panic) => {
+            if let Err(error) = cleanup_result {
+                warn!(
+                    session_id,
+                    ?error,
+                    "failed to deliver panicked connection cleanup"
+                );
+            }
+            std::panic::resume_unwind(panic)
+        }
     }
-    heartbeat.abort();
-    writer.abort();
-    Ok(())
+}
+
+async fn accept_websocket_with_timeout(
+    stream: TcpStream,
+    config: WebSocketConfig,
+    handshake_timeout: Duration,
+) -> anyhow::Result<tokio_tungstenite::WebSocketStream<TcpStream>> {
+    tokio::time::timeout(
+        handshake_timeout,
+        accept_async_with_config(stream, Some(config)),
+    )
+    .await
+    .context("websocket handshake timed out")?
+    .context("websocket handshake failed")
 }
 
 /// 将请求 payload 中的可选 request_id 回显到同一路由的私有响应，覆盖
@@ -843,30 +1119,45 @@ pub async fn run_game_registry_server_with_cli(
     idle_timeout: Duration,
     registry: GameRegistry,
 ) -> anyhow::Result<()> {
-    let cli = parse_bind_cli();
-    let host = resolve_host(cli.host)?;
-    let port = resolve_port(host, cli.port)?;
-    run_multi_game_runtime(
-        RuntimeConfig {
+    let (stop, stop_signal) = runtime_stop_channel();
+    shutdown::run_until_shutdown(
+        run_game_registry_server_with_cli_until_stopped(
             service_name,
-            listen_addr: format!("{host}:{port}"),
             idle_timeout,
-            heartbeat_interval: Duration::from_secs(20),
-        },
-        registry,
+            registry,
+            stop_signal,
+        ),
+        stop,
     )
     .await
 }
 
-/// 以给定配置启动房间运行时，并一直运行到进程终止。
+/// 解析命令行地址参数，由宿主提供停止信号；本接口不注册系统信号。
+pub async fn run_game_registry_server_with_cli_until_stopped(
+    service_name: &'static str,
+    idle_timeout: Duration,
+    registry: GameRegistry,
+    stop_signal: StopSignal,
+) -> anyhow::Result<()> {
+    GameRegistryListener::bind_with_cli(service_name, idle_timeout)
+        .await?
+        .run_until_stopped(registry, stop_signal)
+        .await
+        .map(|_| ())
+}
+
+/// 以给定配置启动房间运行时，SIGTERM 或 Ctrl+C 触发正常停服。
 pub async fn run_room_runtime<H>(config: RuntimeConfig, handler: H) -> anyhow::Result<()>
 where
     H: GameHandler,
 {
-    let (_stop_handle, stop_signal) = runtime_stop_channel();
-    run_room_runtime_until_stopped(config, handler, stop_signal)
-        .await
-        .map(|_| ())
+    let (stop, stop_signal) = runtime_stop_channel();
+    shutdown::run_until_shutdown(
+        run_room_runtime_until_stopped(config, handler, stop_signal),
+        stop,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// 以给定停止信号运行房间服务，并在停止后返回运行时统计信息。
@@ -881,7 +1172,7 @@ where
     let mut registry = GameRegistry::new();
     registry.register(handler)?;
     registry.allow_unbound_single_game_requests = true;
-    run_game_registry_runtime_until_stopped_inner(config, registry, stop_signal, None).await
+    run_game_registry_runtime_until_stopped_inner(config, registry, stop_signal, None, None).await
 }
 
 /// 运行注册表中的多个游戏，共用 WebSocket 监听端口。
@@ -889,10 +1180,13 @@ pub async fn run_multi_game_runtime(
     config: RuntimeConfig,
     registry: GameRegistry,
 ) -> anyhow::Result<()> {
-    let (_stop_handle, stop_signal) = runtime_stop_channel();
-    run_multi_game_runtime_until_stopped(config, registry, stop_signal)
-        .await
-        .map(|_| ())
+    let (stop, stop_signal) = runtime_stop_channel();
+    shutdown::run_until_shutdown(
+        run_multi_game_runtime_until_stopped(config, registry, stop_signal),
+        stop,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// 运行多游戏房间服务，并在停止后返回聚合统计。
@@ -901,7 +1195,7 @@ pub async fn run_multi_game_runtime_until_stopped(
     registry: GameRegistry,
     stop_signal: StopSignal,
 ) -> anyhow::Result<RuntimeStats> {
-    run_game_registry_runtime_until_stopped_inner(config, registry, stop_signal, None).await
+    run_game_registry_runtime_until_stopped_inner(config, registry, stop_signal, None, None).await
 }
 
 /// 多游戏运行时在监听就绪后报告统计句柄，供集成测试使用。
@@ -911,19 +1205,41 @@ pub async fn run_multi_game_runtime_until_stopped_with_ready(
     stop_signal: StopSignal,
     ready: SyncSender<RuntimeStats>,
 ) -> anyhow::Result<RuntimeStats> {
-    run_game_registry_runtime_until_stopped_inner(config, registry, stop_signal, Some(ready)).await
+    run_game_registry_runtime_until_stopped_inner(config, registry, stop_signal, Some(ready), None)
+        .await
 }
 
 async fn run_game_registry_runtime_until_stopped_inner(
     config: RuntimeConfig,
     registry: GameRegistry,
+    stop_signal: StopSignal,
+    ready: Option<SyncSender<RuntimeStats>>,
+    listener: Option<TcpListener>,
+) -> anyhow::Result<RuntimeStats> {
+    let (stop, signal) = runtime_stop_channel();
+    lifecycle::run_owned_runtime(
+        run_game_registry_runtime(config, registry, signal, ready, listener),
+        stop,
+        stop_signal,
+    )
+    .await
+}
+
+async fn run_game_registry_runtime(
+    config: RuntimeConfig,
+    registry: GameRegistry,
     mut stop_signal: StopSignal,
     ready: Option<SyncSender<RuntimeStats>>,
+    listener: Option<TcpListener>,
 ) -> anyhow::Result<RuntimeStats> {
     anyhow::ensure!(!registry.slots.is_empty(), "game registry is empty");
-    let listener = TcpListener::bind(&config.listen_addr)
-        .await
-        .with_context(|| format!("bind {} failed", config.listen_addr))?;
+    config.validate()?;
+    let listener = match listener {
+        Some(listener) => listener,
+        None => TcpListener::bind(&config.listen_addr)
+            .await
+            .with_context(|| format!("bind {} failed", config.listen_addr))?,
+    };
     let listen_addr = listener
         .local_addr()
         .context("read websocket listen address")?;
@@ -948,16 +1264,52 @@ async fn run_game_registry_runtime_until_stopped_inner(
     let registry = Arc::new(registry);
 
     if let Some(ready) = ready {
-        let _ = ready.send(stats.clone());
+        ready.try_send(stats.clone()).map_err(|error| match error {
+            std::sync::mpsc::TrySendError::Full(_) => {
+                anyhow::anyhow!("websocket ready channel is full")
+            }
+            std::sync::mpsc::TrySendError::Disconnected(_) => {
+                anyhow::anyhow!("websocket ready receiver is disconnected")
+            }
+        })?;
     }
 
     let next_session = Arc::new(AtomicU64::new(1));
     let connection_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut accept_retry_delay = ACCEPT_RETRY_MIN_DELAY;
+    let mut connections = JoinSet::new();
 
     loop {
-        let (stream, peer) = tokio::select! {
+        let accepted = tokio::select! {
+            biased;
             _ = stop_signal.stopped() => break,
-            result = listener.accept() => result?,
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = result {
+                    error!(?error, "connection task failed");
+                }
+                continue;
+            }
+            result = listener.accept() => result,
+        };
+        let (stream, peer) = match accepted {
+            Ok(connection) => {
+                accept_retry_delay = ACCEPT_RETRY_MIN_DELAY;
+                connection
+            }
+            Err(error) => {
+                warn!(
+                    service = config.service_name,
+                    %error,
+                    retry_in_ms = accept_retry_delay.as_millis() as u64,
+                    "listener accept failed; retrying"
+                );
+                tokio::select! {
+                    _ = stop_signal.stopped() => break,
+                    _ = tokio::time::sleep(accept_retry_delay) => {}
+                }
+                accept_retry_delay = next_accept_retry_delay(accept_retry_delay);
+                continue;
+            }
         };
         let Ok(connection_permit) = Arc::clone(&connection_slots).try_acquire_owned() else {
             warn!(
@@ -979,7 +1331,7 @@ async fn run_game_registry_runtime_until_stopped_inner(
             connection_permit,
         };
 
-        tokio::spawn(async move {
+        connections.spawn(async move {
             match AssertUnwindSafe(handle_connection(stream, peer, session_id, context))
                 .catch_unwind()
                 .await
@@ -995,7 +1347,23 @@ async fn run_game_registry_runtime_until_stopped_inner(
         });
     }
 
+    // 先停止接受连接，再等所有连接完成自己的异步会话清理；不能直接 abort，
+    // 否则已登记的房间成员和发送器会留在 RuntimeStats 中。
+    drop(listener);
+    while let Some(result) = connections.join_next().await {
+        if let Err(error) = result {
+            error!(?error, "connection task failed during shutdown");
+        }
+    }
+    // 连接退出后停止所有房间及清理计时器，再封闭官方任务登记；
+    // 包括房间已清理但结算仍在运行的旧对局。
+    // 等待期间不持有房间锁，允许已派发任务完成创建、结算及首次结束标记。
+    lifecycle::close_games(&registry).await?;
     Ok(stats)
+}
+
+fn next_accept_retry_delay(current: Duration) -> Duration {
+    current.saturating_mul(2).min(ACCEPT_RETRY_MAX_DELAY)
 }
 
 /// 运行房间服务，在监听就绪后经同步通道报告统计句柄，供集成测试使用。
@@ -1011,7 +1379,8 @@ where
     let mut registry = GameRegistry::new();
     registry.register(handler)?;
     registry.allow_unbound_single_game_requests = true;
-    run_game_registry_runtime_until_stopped_inner(config, registry, stop_signal, Some(ready)).await
+    run_game_registry_runtime_until_stopped_inner(config, registry, stop_signal, Some(ready), None)
+        .await
 }
 
 /// 创建一对运行时停止控制器和等待信号。
@@ -1056,7 +1425,7 @@ impl RuntimeStats {
 }
 
 impl RuntimeStopHandle {
-    /// 发出停止信号，使运行时停止接受新连接并退出主循环。
+    /// 发出停止信号；运行时停止接受新连接，等待已有连接清理后返回。
     pub fn stop(&self) {
         let _ = self.tx.send(true);
     }
@@ -1076,12 +1445,13 @@ impl StopSignal {
         Self { rx }
     }
 
-    /// 等待停止信号；若已停止则立即返回。
+    /// 等待 true 或控制端关闭；忽略 false 更新，若已停止则立即返回。
     pub async fn stopped(&mut self) {
-        if self.is_stopped() {
-            return;
+        while !self.is_stopped() {
+            if self.rx.changed().await.is_err() {
+                return;
+            }
         }
-        let _ = self.rx.changed().await;
     }
 }
 

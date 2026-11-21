@@ -1,5 +1,55 @@
-use std::{collections::HashMap, future::Future, sync::Arc};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{Arc, Weak},
+};
 use tokio::sync::watch;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OfficialTasks(Arc<std::sync::Mutex<OfficialTaskState>>);
+
+#[derive(Debug, Default)]
+struct OfficialTaskState {
+    closed: bool,
+    tasks: tokio::task::JoinSet<()>,
+}
+
+impl OfficialTasks {
+    pub(crate) fn spawn(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.closed {
+            tracing::error!("official task rejected after shutdown started");
+            return false;
+        }
+        while let Some(result) = state.tasks.try_join_next() {
+            log_task_result(result);
+        }
+        state.tasks.spawn_on(future, runtime);
+        true
+    }
+
+    pub(crate) fn close(&self) -> tokio::task::JoinSet<()> {
+        let mut state = self.0.lock().unwrap();
+        state.closed = true;
+        std::mem::take(&mut state.tasks)
+    }
+}
+
+fn log_task_result(result: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = result {
+        tracing::error!(%error, "official background task failed");
+    }
+}
+
+pub(crate) async fn drain_official_tasks(mut tasks: tokio::task::JoinSet<()>) {
+    while let Some(result) = tasks.join_next().await {
+        log_task_result(result);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfficialPlayerSession {
@@ -26,17 +76,19 @@ impl OfficialMatchInfo {
 pub struct OfficialMatchHandle {
     result: watch::Receiver<Option<Arc<OfficialMatchInfo>>>,
     finished: watch::Sender<bool>,
+    tasks: Weak<std::sync::Mutex<OfficialTaskState>>,
 }
 
 impl OfficialMatchHandle {
     pub(crate) fn spawn<End: Future<Output = ()> + Send + 'static>(
         runtime: &tokio::runtime::Handle,
+        tasks: OfficialTasks,
         create: impl Future<Output = Option<(i32, HashMap<usize, i32>)>> + Send + 'static,
         finish: impl FnOnce(i32) -> End + Send + 'static,
-    ) -> Self {
+    ) -> Option<Self> {
         let (complete, result) = watch::channel(None);
         let (finished, mut ending) = watch::channel(false);
-        runtime.spawn(async move {
+        if !tasks.spawn(runtime, async move {
             if let Some((id, user_ids_by_position)) = create.await {
                 complete.send_replace(Some(Arc::new(OfficialMatchInfo {
                     id,
@@ -50,14 +102,46 @@ impl OfficialMatchHandle {
                 }
                 finish(id).await;
             }
-        });
-        Self { result, finished }
+        }) {
+            return None;
+        }
+        Some(Self {
+            result,
+            finished,
+            tasks: Arc::downgrade(&tasks.0),
+        })
     }
 
-    pub(crate) fn ready(info: OfficialMatchInfo) -> Self {
+    pub(crate) fn ready(info: OfficialMatchInfo, tasks: OfficialTasks) -> Self {
         let (_, result) = watch::channel(Some(Arc::new(info)));
         let (finished, _) = watch::channel(false);
-        Self { result, finished }
+        Self {
+            result,
+            finished,
+            tasks: Arc::downgrade(&tasks.0),
+        }
+    }
+
+    /// 派发属于当前房间服务的结算任务，正常停服会等待已接受的任务完成。
+    /// 返回 false 表示停服已开始，或当前线程没有 Tokio 运行时，任务没有派发。
+    /// 回调在任务接受后由后台任务调用，构造 Future 时的 panic 也由任务边界隔离。
+    pub fn spawn_settlement<Fut>(
+        &self,
+        settlement: impl FnOnce(Self) -> Fut + Send + 'static,
+    ) -> bool
+    where
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::error!("official settlement requires a Tokio runtime");
+            return false;
+        };
+        let Some(tasks) = self.tasks.upgrade() else {
+            tracing::error!("official settlement owner has been dropped");
+            return false;
+        };
+        let handle = self.clone();
+        OfficialTasks(tasks).spawn(&runtime, async move { settlement(handle).await })
     }
 
     /// 结束信号属于这场比赛；重复清理、延迟创建和同名新房间都不会改写目标。
@@ -81,3 +165,6 @@ impl OfficialMatchHandle {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

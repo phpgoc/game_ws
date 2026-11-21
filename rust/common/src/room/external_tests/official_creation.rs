@@ -1,0 +1,217 @@
+use super::*;
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
+
+fn room(key: &str) -> RoomService {
+    let mut service = RoomService::default();
+    join_member(&mut service, 1, "owner", key, "fixture-session");
+    service
+}
+
+#[tokio::test]
+async fn creation_future_constructor_runs_on_the_worker_instead_of_inline() {
+    let service = Arc::new(tokio::sync::Mutex::new(room("deferred")));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handle = {
+        let mut service_guard = service.lock().await;
+        service_guard.spawn_room_official_match(
+            "deferred",
+            {
+                let service = service.clone();
+                let calls = calls.clone();
+                move |sessions, key| {
+                    assert!(
+                        service.try_lock().is_ok(),
+                        "constructor must not run inline on the request stack"
+                    );
+                    assert_eq!(key, "deferred");
+                    assert_eq!(sessions[0].session_id, "fixture-session");
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Some((101, HashMap::new())))
+                }
+            },
+            |_| async {},
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "constructor runs only after the task is scheduled"
+        );
+        service_guard.room_official_match("deferred").unwrap()
+    };
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), handle.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        101
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let (tasks, failures) = service.lock().await.close_runtime_tasks();
+    assert!(failures.is_empty());
+    crate::official::drain_official_tasks(tasks).await;
+}
+
+#[tokio::test]
+async fn creation_constructor_panic_is_isolated_and_wakes_waiters_without_breaking_other_matches() {
+    let mut service = room("panic");
+    let accepted = catch_unwind(AssertUnwindSafe(|| {
+        service.spawn_room_official_match(
+            "panic",
+            |_, _| -> std::future::Ready<Option<(i32, HashMap<usize, i32>)>> {
+                panic!("injected match creation constructor panic");
+            },
+            |_| async {
+                panic!("failed creation must not finalize a nonexistent match");
+            },
+        );
+    }));
+    assert!(
+        accepted.is_ok(),
+        "constructor panic must not unwind the request handler"
+    );
+    let handle = service.room_official_match("panic").unwrap();
+    let (settled, settlement) = tokio::sync::oneshot::channel();
+    assert!(handle.spawn_settlement(move |handle| async move {
+        assert!(handle.wait().await.is_none());
+        settled.send(()).unwrap();
+    }));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), handle.wait())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    join_member(&mut service, 2, "other", "healthy", "other-session");
+    let (finished, result) = tokio::sync::oneshot::channel();
+    service.spawn_room_official_match(
+        "healthy",
+        |_, _| async { Some((202, HashMap::new())) },
+        move |id| async move {
+            finished.send(id).unwrap();
+        },
+    );
+    let handle = service.room_official_match("healthy").unwrap();
+    assert_eq!(handle.wait().await.unwrap().id, 202);
+    let (tasks, failures) = service.close_runtime_tasks();
+    assert!(failures.is_empty());
+    crate::official::drain_official_tasks(tasks).await;
+    settlement
+        .await
+        .expect("creation panic must release waiting settlements");
+    assert_eq!(result.await.unwrap(), 202);
+}
+
+#[tokio::test]
+async fn repeated_creation_is_rejected_before_either_constructor_is_polled() {
+    let mut service = room("once");
+    let calls = Arc::new(AtomicUsize::new(0));
+    service.spawn_room_official_match(
+        "once",
+        {
+            let calls = calls.clone();
+            move |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Some((101, HashMap::new())))
+            }
+        },
+        |_| async {},
+    );
+    service.spawn_room_official_match(
+        "once",
+        |_, _| -> std::future::Ready<Option<(i32, HashMap<usize, i32>)>> {
+            panic!("duplicate constructor must not run");
+        },
+        |_| async {
+            panic!("duplicate finalizer must not run");
+        },
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let handle = service.room_official_match("once").unwrap();
+    assert_eq!(handle.wait().await.unwrap().id, 101);
+    let (tasks, _) = service.close_runtime_tasks();
+    crate::official::drain_official_tasks(tasks).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn accepted_creation_and_finalizer_survive_stop_before_constructor_is_polled() {
+    let mut service = room("accepted");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (finished, finalizer) = tokio::sync::oneshot::channel();
+    service.spawn_room_official_match(
+        "accepted",
+        {
+            let calls = calls.clone();
+            move |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Some((101, HashMap::new())))
+            }
+        },
+        move |id| async move {
+            finished.send(id).unwrap();
+        },
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let handle = service.room_official_match("accepted").unwrap();
+    let (tasks, failures) = service.close_runtime_tasks();
+    assert!(failures.is_empty());
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        crate::official::drain_official_tasks(tasks),
+    )
+    .await
+    .unwrap();
+    assert_eq!(handle.wait().await.unwrap().id, 101);
+    assert_eq!(finalizer.await.unwrap(), 101);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn closed_task_scope_neither_calls_creation_constructor_nor_installs_a_match_handle() {
+    let mut service = room("closed");
+    let (tasks, failures) = service.close_runtime_tasks();
+    assert!(failures.is_empty());
+    crate::official::drain_official_tasks(tasks).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    service.spawn_room_official_match(
+        "closed",
+        {
+            let calls = calls.clone();
+            move |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Some((101, HashMap::new())))
+            }
+        },
+        |_| async {},
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "rejected creation must not execute constructor side effects"
+    );
+    assert!(
+        service.room_official_match("closed").is_none(),
+        "rejected creation must not install an unstarted match handle"
+    );
+}
+
+#[tokio::test]
+async fn closed_task_scope_does_not_install_a_handle_even_for_a_pure_constructor() {
+    let mut service = room("closed");
+    let (tasks, _) = service.close_runtime_tasks();
+    crate::official::drain_official_tasks(tasks).await;
+    service.spawn_room_official_match(
+        "closed",
+        |_, _| async { Some((101, HashMap::new())) },
+        |_| async {},
+    );
+    assert!(
+        service.room_official_match("closed").is_none(),
+        "rejected creation must not appear accepted"
+    );
+}

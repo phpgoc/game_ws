@@ -40,9 +40,10 @@ pub use room::{
     RoomService, SessionId, SettingsBuilderResult,
 };
 pub use runtime::{
-    GameHandler, GameRegistry, JoinAuthorization, JoinAuthorizationFuture, RuntimeConfig,
-    RuntimeStats, RuntimeStopHandle, SessionSender, SessionSenders, StartAuthorizationFuture,
-    StopSignal, run_game_registry_server_with_cli, run_game_server_with_cli,
+    GameHandler, GameRegistry, GameRegistryListener, JoinAuthorization, JoinAuthorizationFuture,
+    RuntimeConfig, RuntimeShutdownSignal, RuntimeStats, RuntimeStopHandle, SessionSender,
+    SessionSenders, StartAuthorizationFuture, StopSignal, run_game_registry_server_with_cli,
+    run_game_registry_server_with_cli_until_stopped, run_game_server_with_cli,
     run_game_server_with_cli_default_port, run_multi_game_runtime,
     run_multi_game_runtime_until_stopped, run_multi_game_runtime_until_stopped_with_ready,
     run_room_runtime, run_room_runtime_until_stopped, run_room_runtime_until_stopped_with_ready,

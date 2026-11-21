@@ -26,6 +26,9 @@ use ws_common::{
 
 struct RuntimeHandler;
 
+#[path = "runtime_ws/join_atomicity.rs"]
+mod join_atomicity;
+
 struct FloodRuntimeHandler;
 
 impl GameHandler for RuntimeHandler {

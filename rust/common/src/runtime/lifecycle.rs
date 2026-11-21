@@ -1,0 +1,200 @@
+use std::future::Future;
+
+use anyhow::Context;
+use tokio::{sync::watch, task::JoinHandle};
+
+use super::{GameHandler, GameRegistry, RuntimeStopHandle, SessionSenders, StopSignal, deliver};
+use crate::room::GameRequestFailureToken;
+use crate::{ClientRequest, Dispatch, OfficialStartIdentity};
+use crate::{RoomService, SessionId};
+
+pub(super) struct GameRequestFailure {
+    token: Option<GameRequestFailureToken>,
+    panic: Box<dyn std::any::Any + Send>,
+}
+
+impl GameRequestFailure {
+    pub(super) fn new(
+        token: Option<GameRequestFailureToken>,
+        panic: Box<dyn std::any::Any + Send>,
+    ) -> Self {
+        Self { token, panic }
+    }
+
+    pub(super) async fn retire(
+        self,
+        room: &mut RoomService,
+        senders: &SessionSenders,
+        session_id: SessionId,
+    ) -> ! {
+        if let Some(token) = self.token
+            && let Some(dispatch) = room.retire_failed_game_request(token, session_id)
+            && let Err(error) = deliver(dispatch, senders).await
+        {
+            tracing::warn!(
+                session_id,
+                ?error,
+                "failed to deliver game request retirement"
+            );
+        }
+        std::panic::resume_unwind(self.panic)
+    }
+}
+
+/// 分派前的暂停/会员检查与游戏请求共用故障边界，不能留下已部分修改的状态。
+pub(super) fn handle_game_request(
+    room: &mut RoomService,
+    handler: &mut dyn GameHandler,
+    session_id: SessionId,
+    request: ClientRequest,
+    refresh_start_membership: Option<&Option<(OfficialStartIdentity, bool)>>,
+) -> Result<Dispatch, GameRequestFailure> {
+    let token = room.game_request_failure_token(session_id);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(refresh_result) = refresh_start_membership {
+            let Some((identity, has_active_membership)) =
+                refresh_result.as_ref().filter(|(identity, _)| {
+                    room.is_same_official_start_identity(
+                        session_id,
+                        &identity.room_key,
+                        identity.user_id,
+                    )
+                })
+            else {
+                return room.error_response(
+                    session_id,
+                    request.route,
+                    share_type_public::WsResponseCode::NO_PERMISSION,
+                );
+            };
+            if room.is_room_paused(&identity.room_key) {
+                return room.error_response(
+                    session_id,
+                    request.route,
+                    share_type_public::WsResponseCode::NO_PERMISSION,
+                );
+            }
+            room.set_session_active_membership(session_id, *has_active_membership);
+            if !*has_active_membership {
+                return room.error_response(
+                    session_id,
+                    request.route,
+                    share_type_public::WsResponseCode::NO_PERMISSION,
+                );
+            }
+        } else if room
+            .room_key_of(session_id)
+            .is_some_and(|key| room.is_room_paused(&key))
+        {
+            return room.error_response(
+                session_id,
+                request.route,
+                share_type_public::WsResponseCode::NO_PERMISSION,
+            );
+        }
+        handler.handle_game_request(room, session_id, request)
+    }))
+    .map_err(|panic| GameRequestFailure::new(token, panic))
+}
+
+/// JOIN 的游戏回调可能在会话绑定前修改名单，不能只靠会话反查异常房间。
+/// 调用方仍持有房间服务锁，移除目标房间并先把解散消息入队，再沿 panic 出口清理连接。
+pub(super) async fn retire_failed_join(
+    room: &mut RoomService,
+    senders: &SessionSenders,
+    session_id: SessionId,
+    join: &share_type_public::WsJoinRequest,
+) {
+    if room.room_game_id(&join.password) != Some(join.game_id)
+        || room
+            .room_key_of(session_id)
+            .is_some_and(|key| key != join.password)
+    {
+        return;
+    }
+    tracing::error!(session_id, room_key = %join.password, "game callback panicked during JOIN; retiring room");
+    if let Some(mut dispatch) = room.retire_room(&join.password, true, None) {
+        dispatch
+            .messages
+            .retain(|message| message.recipient != session_id);
+        if let Err(error) = deliver(dispatch, senders).await {
+            tracing::warn!(
+                session_id,
+                ?error,
+                "failed to deliver partially joined room retirement"
+            );
+        }
+    }
+}
+
+pub(super) async fn close_games(registry: &GameRegistry) -> anyhow::Result<()> {
+    let mut official_tasks = Vec::with_capacity(registry.slots.len());
+    let mut failures = Vec::new();
+    for slot in &registry.slots {
+        let (tasks, failed_rooms) = slot.room_service.lock().await.close_runtime_tasks();
+        official_tasks.push(tasks);
+        failures.extend(failed_rooms);
+    }
+    futures_util::future::join_all(
+        official_tasks
+            .into_iter()
+            .map(crate::official::drain_official_tasks),
+    )
+    .await;
+    anyhow::ensure!(
+        failures.is_empty(),
+        "game stop callback panicked in rooms: {}",
+        failures.join(", ")
+    );
+    Ok(())
+}
+
+/// 仅用于尚未修改业务状态的等待；已提交状态的消息必须继续按顺序入队。
+pub(super) async fn while_connected<T>(
+    work: impl Future<Output = T>,
+    stop: &mut StopSignal,
+    disconnect: &mut watch::Receiver<bool>,
+) -> Option<T> {
+    if *disconnect.borrow() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = stop.stopped() => None,
+        _ = disconnect.changed() => None,
+        result = work => Some(result),
+    }
+}
+
+struct OwnedRuntime<T> {
+    stop: RuntimeStopHandle,
+    task: JoinHandle<anyhow::Result<T>>,
+}
+
+impl<T> Drop for OwnedRuntime<T> {
+    fn drop(&mut self) {
+        // 宿主 Future 被取消时也走正常停止路径。任务保留所有权，完成连接清理及
+        // 官方任务排空；不能 abort，否则会跳过需要 await 的会话与结算清理。
+        self.stop.stop();
+    }
+}
+
+pub(super) async fn run_owned_runtime<T: Send + 'static>(
+    runtime: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+    stop: RuntimeStopHandle,
+    mut external_stop: StopSignal,
+) -> anyhow::Result<T> {
+    let mut owned = OwnedRuntime {
+        stop,
+        task: tokio::spawn(runtime),
+    };
+    let result = tokio::select! {
+        biased;
+        _ = external_stop.stopped() => {
+            owned.stop.stop();
+            (&mut owned.task).await
+        }
+        result = &mut owned.task => result,
+    };
+    result.context("websocket runtime task failed")?
+}
