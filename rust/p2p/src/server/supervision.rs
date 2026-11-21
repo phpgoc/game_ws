@@ -1,0 +1,62 @@
+use super::*;
+use crate::{
+    runtime::{run_p2p_listener_until_stopped_with_options, wait_for_stop},
+    turn_server::EmbeddedTurnServer,
+};
+
+pub(super) async fn run(
+    listener: TcpListener,
+    ice: IceServiceConfig,
+    options: P2pRuntimeOptions,
+    mut external_stop: watch::Receiver<bool>,
+    ready: Option<SyncSender<P2pRuntimeStats>>,
+    mut turn_server: EmbeddedTurnServer,
+) -> anyhow::Result<P2pRuntimeStats> {
+    let (stop, signal) = watch::channel(false);
+    let signaling = run_p2p_listener_until_stopped_with_options(
+        listener,
+        ice,
+        P2P_IDLE_TIMEOUT,
+        P2P_HEARTBEAT_INTERVAL,
+        signal,
+        ready,
+        options,
+    );
+    tokio::pin!(signaling);
+    let (result, unexpected_turn_exit) = tokio::select! {
+        biased;
+        _ = wait_for_stop(&mut external_stop) => {
+            stop.send_replace(true);
+            (signaling.await, false)
+        }
+        result = &mut signaling => (result, false),
+        _ = turn_server.wait_stopped() => {
+            // 中继失效后停止接收新连接，并等待现有连接退房。
+            stop.send_replace(true);
+            (signaling.await, true)
+        }
+    };
+    let close_result = turn_server.close().await;
+    match result {
+        Ok(stats) => {
+            close_result?;
+            anyhow::ensure!(
+                !unexpected_turn_exit,
+                "embedded TURN server stopped unexpectedly"
+            );
+            Ok(stats)
+        }
+        Err(error) => {
+            #[cfg(feature = "official")]
+            if let Err(close_error) = close_result {
+                tracing::warn!(
+                    error = %close_error,
+                    "failed to close embedded TURN server after P2P runtime failure"
+                );
+            }
+            #[cfg(not(feature = "official"))]
+            let _ = close_result;
+            Err(error)
+        }
+    }
+}

@@ -1,6 +1,7 @@
 use std::process;
 
-use p2p::server::run_p2p_server_with_cli;
+use p2p::server::{P2pServerListener, P2pShutdownSignal};
+use tokio::sync::watch;
 
 #[tokio::main]
 async fn main() {
@@ -15,7 +16,10 @@ async fn main() {
     #[cfg(feature = "official")]
     let _logging_scope = logging.enter();
 
-    if let Err(error) = run().await {
+    let result = run_with_shutdown().await;
+    #[cfg(feature = "official")]
+    data::shutdown().await;
+    if let Err(error) = result {
         #[cfg(feature = "official")]
         tracing::error!(error = %error, "p2p server stopped with an error");
         #[cfg(not(feature = "official"))]
@@ -24,14 +28,18 @@ async fn main() {
     }
 }
 
-async fn run() -> anyhow::Result<()> {
+async fn run_with_shutdown() -> anyhow::Result<()> {
+    let shutdown = P2pShutdownSignal::new()?;
+    let (stop, signal) = watch::channel(false);
+    shutdown
+        .run_until_shutdown(Box::pin(run(signal)), stop)
+        .await
+}
+
+async fn run(signal: watch::Receiver<bool>) -> anyhow::Result<()> {
+    let listener = P2pServerListener::bind_with_cli().await?;
     #[cfg(feature = "official")]
     data::init().await?;
 
-    let result = run_p2p_server_with_cli().await;
-
-    #[cfg(feature = "official")]
-    data::shutdown().await;
-
-    result
+    listener.run_until_stopped(signal).await.map(|_| ())
 }
