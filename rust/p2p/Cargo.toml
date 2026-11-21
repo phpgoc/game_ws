@@ -10,15 +10,18 @@ official = ["dep:data", "data/cache-redis", "dep:runtime_common", "dep:tracing"]
 
 [dependencies]
 anyhow = "1"
+async-trait = "0.1"
 base64 = "0.22"
 data = { path = "../../../data", optional = true }
 futures-util = "0.3"
 hmac = "0.12"
+rand = "0.9"
 serde = "1"
 serde_json = "1"
 sha1 = "0.10"
+stun = "0.17.1"
 share_type_public = { path = "../../share_type_public" }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = "0.29"
 runtime_common = { path = "../../../runtime_common", optional = true }
 tracing = { version = "0.1", optional = true }
@@ -27,3 +30,6 @@ util = { package = "webrtc-util", version = "0.17.1", default-features = false, 
 
 [target.'cfg(target_os = "android")'.dependencies]
 ws_common = { path = "../common" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

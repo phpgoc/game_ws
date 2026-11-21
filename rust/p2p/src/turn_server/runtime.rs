@@ -1,0 +1,147 @@
+use std::{collections::HashMap, sync::Arc};
+
+use anyhow::Context;
+use futures_util::FutureExt;
+use tokio::{
+    sync::{Mutex, watch},
+    task::JoinHandle,
+    time::{Instant, MissedTickBehavior},
+};
+use turn::{
+    allocation::allocation_manager::{Manager, ManagerConfig},
+    auth::AuthHandler,
+    proto::lifetime::DEFAULT_LIFETIME,
+    relay::RelayAddressGenerator,
+    server::request::Request,
+};
+use util::Conn;
+
+use super::nonces;
+
+// 与 turn::Server 的 UDP 接收边界相同；请求解码和响应均复用其 Request 实现。
+const INBOUND_MTU: usize = 1500;
+
+pub(super) struct TurnRuntime {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<anyhow::Result<()>>,
+    stopped: watch::Receiver<()>,
+    #[cfg(test)]
+    pub(super) nonces: Arc<Mutex<HashMap<String, Instant>>>,
+    #[cfg(test)]
+    pub(super) allocations: std::sync::Weak<Manager>,
+}
+
+impl TurnRuntime {
+    pub(super) fn start(
+        conn: Arc<dyn Conn + Send + Sync>,
+        relay: Box<dyn RelayAddressGenerator + Send + Sync>,
+        auth: Arc<dyn AuthHandler + Send + Sync>,
+        realm: String,
+    ) -> anyhow::Result<Self> {
+        relay.validate().context("validate embedded TURN relay")?;
+        let allocations = Arc::new(Manager::new(ManagerConfig {
+            relay_addr_generator: relay,
+            alloc_close_notify: None,
+        }));
+        let nonces = Arc::new(Mutex::new(HashMap::new()));
+        let (stop, signal) = watch::channel(false);
+        let (running, stopped) = watch::channel(());
+        let runtime_allocations = allocations.clone();
+        let runtime_nonces = nonces.clone();
+        let task = tokio::spawn(async move {
+            run(
+                conn,
+                runtime_allocations,
+                runtime_nonces,
+                auth,
+                realm,
+                signal,
+                running,
+            )
+            .await
+        });
+        Ok(Self {
+            stop,
+            task,
+            stopped,
+            #[cfg(test)]
+            nonces,
+            #[cfg(test)]
+            allocations: Arc::downgrade(&allocations),
+        })
+    }
+
+    pub(super) async fn wait_stopped(&mut self) {
+        let _ = self.stopped.changed().await;
+    }
+
+    pub(super) async fn close(&mut self) -> anyhow::Result<()> {
+        self.stop.send_replace(true);
+        (&mut self.task)
+            .await
+            .context("embedded TURN task failed")?
+    }
+}
+
+impl Drop for TurnRuntime {
+    fn drop(&mut self) {
+        // 丢弃或取消 close 仍通知同一个任务完成异步清理，不 abort 传输。
+        self.stop.send_replace(true);
+    }
+}
+
+async fn run(
+    conn: Arc<dyn Conn + Send + Sync>,
+    allocations: Arc<Manager>,
+    nonces: Arc<Mutex<HashMap<String, Instant>>>,
+    auth: Arc<dyn AuthHandler + Send + Sync>,
+    realm: String,
+    mut stop: watch::Receiver<bool>,
+    running: watch::Sender<()>,
+) -> anyhow::Result<()> {
+    // 请求或传输实现 panic 时仍先关闭 allocation，避免其后台任务保留 relay。
+    let result = std::panic::AssertUnwindSafe(async {
+        let mut sweep = tokio::time::interval(nonces::SWEEP_INTERVAL);
+        sweep.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut buffer = [0; INBOUND_MTU];
+        loop {
+            let (size, source) = tokio::select! {
+                biased;
+                _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => break Ok(()),
+                _ = sweep.tick() => {
+                    nonces::maintain(&nonces, Instant::now()).await;
+                    continue;
+                }
+                received = conn.recv_from(&mut buffer) => match received {
+                    Ok(received) => received,
+                    Err(error) => break Err(error).context("receive embedded TURN datagram"),
+                },
+            };
+            // 一个顺序请求最多创建一个 nonce，先留出容量，不依赖客户端再次提交旧挑战。
+            nonces::reserve_challenge(&nonces, Instant::now()).await;
+            let mut request = Request {
+                conn: conn.clone(),
+                src_addr: source,
+                buff: buffer[..size].to_vec(),
+                allocation_manager: allocations.clone(),
+                nonces: nonces.clone(),
+                auth_handler: auth.clone(),
+                realm: realm.clone(),
+                channel_bind_timeout: DEFAULT_LIFETIME,
+            };
+            // 无效报文不能结束监听；不输出请求内容、凭证或攻击者提供的错误文本。
+            let _ = request.handle_request().await;
+        }
+    })
+    .catch_unwind()
+    .await;
+    // 接收结束后立即通知信令停服，不等待下方可能受阻的传输清理。
+    // 通知不消费 JoinHandle；close 仍等待清理并返回同一个原始故障。
+    drop(running);
+    let close_allocations = allocations.close().await.context("close TURN allocations");
+    let close_control = conn.close().await.context("close TURN control socket");
+    match result {
+        Ok(result) => result.and(close_allocations).and(close_control),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
