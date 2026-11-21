@@ -51,6 +51,7 @@ const ACCEPT_RETRY_MIN_DELAY: Duration = Duration::from_millis(100);
 const ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+mod inbound_queue;
 mod lifecycle;
 mod listener;
 mod message_queue;
@@ -194,11 +195,22 @@ struct GameSlot {
 }
 
 /// 按 JOIN 中的 GameId 将连接分发到各自游戏运行时的注册表。
-#[derive(Default)]
 pub struct GameRegistry {
     slots_by_game_id: HashMap<i32, Arc<GameSlot>>,
     slots: Vec<Arc<GameSlot>>,
     allow_unbound_single_game_requests: bool,
+    inbound_budget: Arc<Semaphore>,
+}
+
+impl Default for GameRegistry {
+    fn default() -> Self {
+        Self {
+            slots_by_game_id: HashMap::new(),
+            slots: Vec::new(),
+            allow_unbound_single_game_requests: false,
+            inbound_budget: inbound_queue::runtime_budget(),
+        }
+    }
 }
 
 impl GameRegistry {
@@ -492,7 +504,8 @@ async fn handle_connection(
     let writer_disconnect = session_sender.disconnect.clone();
     let reader_disconnect = session_sender.disconnect.clone();
     let reader_sender = session_sender.clone();
-    let (incoming_tx, mut incoming) = mpsc::channel(INBOUND_QUEUE_CAPACITY);
+    let (incoming_tx, mut incoming) =
+        inbound_queue::channel(INBOUND_QUEUE_CAPACITY, Arc::clone(&registry.inbound_budget));
 
     senders
         .lock()
@@ -535,8 +548,8 @@ async fn handle_connection(
             }
             if let Err(error) = incoming_tx.try_send(frame) {
                 let reason = match error {
-                    mpsc::error::TrySendError::Full(_) => "full",
-                    mpsc::error::TrySendError::Closed(_) => "closed",
+                    inbound_queue::SendError::Full => "full",
+                    inbound_queue::SendError::Closed => "closed",
                 };
                 warn!(
                     target: "lan_game_security", session_id, peer = %peer, reason,
@@ -600,6 +613,11 @@ async fn handle_connection(
                     frame
                 }
             };
+            let inbound_queue::QueuedFrame {
+                message: frame,
+                _budget,
+            } = frame;
+
             let mut request = match from_message::<ClientRequest>(frame) {
                 Ok(Some(request)) => request,
                 Ok(None) => continue,
