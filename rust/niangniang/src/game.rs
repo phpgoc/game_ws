@@ -1,4 +1,5 @@
 use crate::core::Room;
+
 use share_type_public::games::niangniang::*;
 use share_type_public::{CommonEvent, GameId, Routes, WsCode, WsResponseCode};
 use std::collections::HashMap;
@@ -59,13 +60,61 @@ fn settle(service: &mut RoomService, key: &str, round: &mut Round) {
     }
 }
 impl NiangniangHandler {
+    fn state(&self, key: &str) -> Option<RoundHandle> {
+        self.states.lock().unwrap().get(key).cloned()
+    }
+
+    fn remove_state_if_same(&self, key: &str, expected: &RoundHandle) {
+        let mut states = self.states.lock().unwrap();
+        if states
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, expected))
+        {
+            states.remove(key);
+        }
+    }
+
     fn prune(&self, service: &RoomService) {
-        self.states.lock().unwrap().retain(|key, round| {
-            let round = round.lock().unwrap();
-            service.room_common_state(key).is_some_and(|base| {
-                Arc::ptr_eq(&base, &round.base) && !base.lock().unwrap().stop_requested
-            })
-        });
+        let states = self
+            .states
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, round)| (key.clone(), Arc::clone(round)))
+            .collect::<Vec<_>>();
+        for (key, round) in states {
+            // 先释放索引锁，再读取单房状态或调用游戏回调，避免异常扩散。
+            let common = round.lock().ok().map(|round| Arc::clone(&round.base));
+            if common.is_none() {
+                ws_common::tracing::error!(key, "discarding poisoned game state from registry");
+            }
+            let keep = common.is_some_and(|common| {
+                let running = match common.lock() {
+                    Ok(base) => !base.stop_requested(),
+                    Err(_) => {
+                        ws_common::tracing::error!(
+                            key,
+                            "discarding game with poisoned common state"
+                        );
+                        false
+                    }
+                };
+                running
+                    && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        service.room_common_state(&key)
+                    }))
+                    .map_or_else(
+                        |_| {
+                            ws_common::tracing::error!(key, "failed to inspect game room state");
+                            false
+                        },
+                        |base| base.is_some_and(|base| Arc::ptr_eq(&base, &common)),
+                    )
+            });
+            if !keep {
+                self.remove_state_if_same(&key, &round);
+            }
+        }
     }
     fn start(&mut self, service: &mut RoomService, session: SessionId) -> Dispatch {
         self.prune(service);
@@ -77,10 +126,7 @@ impl NiangniangHandler {
             return service.error_response(session, route, WsResponseCode::NOT_IN_RANGE);
         };
         if self
-            .states
-            .lock()
-            .unwrap()
-            .get(&key)
+            .state(&key)
             .is_some_and(|r| r.lock().unwrap().core.phase == NiangniangPhase::PLAY)
         {
             return service.error_response(session, route, WsResponseCode::NO_PERMISSION);
@@ -105,7 +151,7 @@ impl NiangniangHandler {
             return service.error_response(session, route, WsResponseCode::NO_PERMISSION);
         }
         // 连续局沿用同一场比赛、双方级数与下一局贡牌。
-        if let Some(round) = self.states.lock().unwrap().get(&key) {
+        if let Some(round) = self.state(&key) {
             let mut round = round.lock().unwrap();
             if round.core.next_round(&mut rand::rng()) {
                 round.core.sync_presence(&common.lock().unwrap());
@@ -234,8 +280,7 @@ impl GameHandler for NiangniangHandler {
         let Ok(action) = serde_json::from_value::<NiangniangActionRequest>(request.data) else {
             return service.error_response(session, request.route, WsResponseCode::ERROR_FORMAT);
         };
-        let states = self.states.lock().unwrap();
-        let Some(round) = states.get(&key) else {
+        let Some(round) = self.state(&key) else {
             return service.error_response(session, request.route, WsResponseCode::NOT_IN_RANGE);
         };
         let mut round = round.lock().unwrap();
@@ -270,31 +315,34 @@ impl GameHandler for NiangniangHandler {
         dispatch: &mut Dispatch,
     ) {
         // QUIT uses common stop_requested; clear the hand immediately so a new player can fill the room.
-        let stopped = self
+        let states = self
             .states
             .lock()
             .unwrap()
             .iter()
-            .filter_map(|(key, round)| {
-                let round = round.lock().unwrap();
-                round
-                    .base
-                    .lock()
-                    .unwrap()
-                    .stop_requested
-                    .then_some((key.clone(), Arc::clone(&round.base)))
-            })
+            .map(|(key, round)| (key.clone(), Arc::clone(round)))
             .collect::<Vec<_>>();
-        for (key, base) in stopped {
-            service.clear_room_game_state_if_same(&key, &base);
-            service.broadcast_connected(&key, WsCode::GAME_OVER as i32, (), dispatch);
+        for (key, round) in states {
+            let base = round.lock().ok().map(|round| Arc::clone(&round.base));
+            let Some(base) = base else {
+                continue;
+            };
+            let stopped = base.lock().is_ok_and(|base| base.stop_requested());
+            if stopped
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    service.clear_room_game_state_if_same(&key, &base);
+                    service.broadcast_connected(&key, WsCode::GAME_OVER as i32, (), dispatch);
+                }))
+                .is_err()
+            {
+                ws_common::tracing::error!(key, "failed to clear stopped game room state");
+            }
         }
         self.prune(service);
-        let mut states = self.states.lock().unwrap();
         let Some(key) = service.room_key_of(session) else {
             return;
         };
-        let Some(round) = states.get(&key) else {
+        let Some(round_handle) = self.state(&key) else {
             return;
         };
         if request.route == Routes::JOIN as i32 {
@@ -307,7 +355,7 @@ impl GameHandler for NiangniangHandler {
         let Some(base) = service.room_common_state(&key) else {
             return;
         };
-        let mut round = round.lock().unwrap();
+        let mut round = round_handle.lock().unwrap();
         // 结束后改变成员或设置即回到大厅，不向新玩家发送前任的手牌。
         if round.core.phase == NiangniangPhase::MATCH_OVER
             && [
@@ -321,7 +369,7 @@ impl GameHandler for NiangniangHandler {
             .any(|route| *route as i32 == request.route)
         {
             drop(round);
-            states.remove(&key);
+            self.remove_state_if_same(&key, &round_handle);
             service.broadcast_connected(&key, WsCode::GAME_OVER as i32, (), dispatch);
             return;
         }
@@ -401,3 +449,7 @@ async fn deliver(senders: &SessionSenders, dispatch: Dispatch) {
 #[cfg(test)]
 #[path = "game/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "game/pruning_tests.rs"]
+mod pruning_tests;
