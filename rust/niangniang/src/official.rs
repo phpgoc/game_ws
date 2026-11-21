@@ -105,7 +105,7 @@ pub fn settle_round(
         return;
     };
     let players = state.players.clone();
-    tokio::spawn(async move {
+    official_match.spawn_settlement(move |official_match| async move {
         let Some(info) = official_match.wait().await else {
             return;
         };

@@ -152,7 +152,7 @@ pub fn settle_round(
     let (from_position, is_reverse_win) =
         official_discard_context_for_settlement(state, settlement, has_winner);
 
-    tokio::spawn(async move {
+    official_match.spawn_settlement(move |official_match| async move {
         let Some(info) = official_match.wait().await else {
             return;
         };

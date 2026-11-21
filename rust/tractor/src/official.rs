@@ -115,7 +115,7 @@ pub fn settle_round(
     let winners = [winner_positions[0] as usize, winner_positions[1] as usize];
     let score = score.max(1);
 
-    tokio::spawn(async move {
+    official_match.spawn_settlement(move |official_match| async move {
         let Some(info) = official_match.wait().await else {
             return;
         };
