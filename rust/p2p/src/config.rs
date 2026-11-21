@@ -18,6 +18,13 @@ const DEFAULT_TTL_SECONDS: u64 = 3_600;
 const DEFAULT_TURN_PORT: u16 = 3478;
 const MAX_TTL_SECONDS: u64 = 86_400;
 
+#[cfg(test)]
+#[path = "config/tests.rs"]
+mod configuration_tests;
+#[cfg(all(test, unix))]
+#[path = "config/environment_tests.rs"]
+mod environment_tests;
+
 #[derive(Debug, Clone)]
 pub struct EmbeddedTurnConfig {
     pub listen_addr: SocketAddr,
@@ -53,9 +60,16 @@ fn detect_local_ip() -> Option<IpAddr> {
     (!ip.is_unspecified()).then_some(ip)
 }
 
+fn env_value(name: &str) -> anyhow::Result<Option<String>> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => bail!("{name} must contain valid Unicode"),
+    }
+}
+
 fn env_u16(name: &str, default: u16) -> anyhow::Result<u16> {
-    env::var(name)
-        .ok()
+    env_value(name)?
         .map(|value| value.parse::<u16>())
         .transpose()
         .with_context(|| format!("{name} must be an integer between 0 and 65535"))
@@ -105,22 +119,7 @@ impl EmbeddedTurnConfig {
         turn_secret: String,
         credential_ttl_seconds: u64,
     ) -> anyhow::Result<Self> {
-        validate_secret_and_ttl(&turn_secret, credential_ttl_seconds)?;
-        if public_ip.is_unspecified() || public_ip.is_multicast() {
-            bail!("TURN public IP must be a concrete unicast address");
-        }
-        if listen_addr.is_ipv4() != public_ip.is_ipv4()
-            || relay_bind_ip.is_ipv4() != public_ip.is_ipv4()
-        {
-            bail!("TURN listen, relay bind, and public IP addresses must use one IP family");
-        }
-        if relay_min_port == 0 || relay_max_port < relay_min_port {
-            bail!("TURN relay port range is invalid");
-        }
-        if realm.trim().is_empty() || realm.len() > 128 || realm.chars().any(char::is_control) {
-            bail!("TURN realm must be a non-empty printable value up to 128 bytes");
-        }
-        Ok(Self {
+        let config = Self {
             listen_addr,
             public_ip,
             relay_bind_ip,
@@ -129,7 +128,31 @@ impl EmbeddedTurnConfig {
             realm,
             turn_secret,
             credential_ttl_seconds,
-        })
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        validate_secret_and_ttl(&self.turn_secret, self.credential_ttl_seconds)?;
+        if self.public_ip.is_unspecified() || self.public_ip.is_multicast() {
+            bail!("TURN public IP must be a concrete unicast address");
+        }
+        if self.listen_addr.is_ipv4() != self.public_ip.is_ipv4()
+            || self.relay_bind_ip.is_ipv4() != self.public_ip.is_ipv4()
+        {
+            bail!("TURN listen, relay bind, and public IP addresses must use one IP family");
+        }
+        if self.relay_min_port == 0 || self.relay_max_port < self.relay_min_port {
+            bail!("TURN relay port range is invalid");
+        }
+        if self.realm.trim().is_empty()
+            || self.realm.len() > 128
+            || self.realm.chars().any(char::is_control)
+        {
+            bail!("TURN realm must be a non-empty printable value up to 128 bytes");
+        }
+        Ok(())
     }
 }
 
@@ -229,9 +252,21 @@ impl IceServiceConfig {
 }
 
 impl P2pServiceConfig {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        self.turn.validate()?;
+        anyhow::ensure!(
+            self.ice.turn_secret == self.turn.turn_secret,
+            "signaling ICE and embedded TURN must use the same secret"
+        );
+        anyhow::ensure!(
+            self.ice.credential_ttl_seconds == self.turn.credential_ttl_seconds,
+            "signaling ICE and embedded TURN must use the same credential TTL"
+        );
+        Ok(())
+    }
+
     pub fn from_env() -> anyhow::Result<Self> {
-        let public_ip = env::var("P2P_TURN_PUBLIC_IP")
-            .ok()
+        let public_ip = env_value("P2P_TURN_PUBLIC_IP")?
             .map(|value| value.parse::<IpAddr>())
             .transpose()
             .context("P2P_TURN_PUBLIC_IP must be an IPv4 or IPv6 address")?
@@ -242,14 +277,12 @@ impl P2pServiceConfig {
         } else {
             IpAddr::V6(Ipv6Addr::UNSPECIFIED)
         };
-        let bind_ip = env::var("P2P_TURN_BIND_IP")
-            .ok()
+        let bind_ip = env_value("P2P_TURN_BIND_IP")?
             .map(|value| value.parse::<IpAddr>())
             .transpose()
             .context("P2P_TURN_BIND_IP must be an IPv4 or IPv6 address")?
             .unwrap_or(default_bind_ip);
-        let relay_bind_ip = env::var("P2P_TURN_RELAY_BIND_IP")
-            .ok()
+        let relay_bind_ip = env_value("P2P_TURN_RELAY_BIND_IP")?
             .map(|value| value.parse::<IpAddr>())
             .transpose()
             .context("P2P_TURN_RELAY_BIND_IP must be an IPv4 or IPv6 address")?
@@ -257,11 +290,10 @@ impl P2pServiceConfig {
         let port = env_u16("P2P_TURN_PORT", DEFAULT_TURN_PORT)?;
         let relay_min_port = env_u16("P2P_TURN_RELAY_MIN_PORT", DEFAULT_RELAY_MIN_PORT)?;
         let relay_max_port = env_u16("P2P_TURN_RELAY_MAX_PORT", DEFAULT_RELAY_MAX_PORT)?;
-        let realm = env::var("P2P_TURN_REALM").unwrap_or_else(|_| DEFAULT_REALM.to_owned());
-        let turn_secret = env::var("P2P_TURN_SECRET")
+        let realm = env_value("P2P_TURN_REALM")?.unwrap_or_else(|| DEFAULT_REALM.to_owned());
+        let turn_secret = env_value("P2P_TURN_SECRET")?
             .context("P2P_TURN_SECRET is required for embedded TURN authentication")?;
-        let credential_ttl_seconds = env::var("P2P_TURN_TTL_SECONDS")
-            .ok()
+        let credential_ttl_seconds = env_value("P2P_TURN_TTL_SECONDS")?
             .map(|value| value.parse::<u64>())
             .transpose()
             .context("P2P_TURN_TTL_SECONDS must be an integer")?
@@ -309,6 +341,7 @@ impl P2pServiceConfig {
     }
 
     pub fn ice_for_bound_turn(&self, listen_addr: SocketAddr) -> anyhow::Result<IceServiceConfig> {
+        self.validate()?;
         if self.turn.listen_addr.port() == 0 {
             embedded_ice_config(&self.turn, listen_addr.port())
         } else {
