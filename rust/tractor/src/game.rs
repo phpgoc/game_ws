@@ -547,12 +547,35 @@ impl TractorGameHandler {
             .map(|(room_key, state)| (room_key.clone(), Arc::clone(state)))
             .collect::<Vec<_>>();
         for (room_key, state) in states {
-            let common = Arc::clone(&state.lock().unwrap().base);
-            if !common.lock().unwrap().stop_requested() {
+            let common = state.lock().ok().map(|state| Arc::clone(&state.base));
+            let Some(common) = common else {
+                ws_common::tracing::error!(
+                    room_key,
+                    "discarding poisoned tractor state from registry"
+                );
+                self.remove_state_if_same(&room_key, &state);
+                continue;
+            };
+            let stopping = common.lock().map(|common| common.stop_requested());
+            let Ok(stopping) = stopping else {
+                ws_common::tracing::error!(
+                    room_key,
+                    "discarding tractor state with poisoned common state"
+                );
+                self.remove_state_if_same(&room_key, &state);
+                continue;
+            };
+            if !stopping {
                 continue;
             }
             self.remove_state_if_same(&room_key, &state);
-            room_service.clear_room_game_state_if_same(&room_key, &common);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                room_service.clear_room_game_state_if_same(&room_key, &common);
+            }))
+            .is_err()
+            {
+                ws_common::tracing::error!(room_key, "failed to clear stopped tractor room state");
+            }
         }
     }
 
@@ -862,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_player_can_rejoin_or_be_replaced_during_play() {
+    fn disconnected_player_can_rejoin_but_its_hand_is_not_reassigned_during_play() {
         let mut handler = TractorGameHandler::default();
         let mut room = RoomService::default();
         for session_id in 1..=4 {
@@ -906,18 +929,36 @@ mod tests {
         room.disconnect(5);
         let replaced = join_with_hook(&mut handler, &mut room, 6, "replacement");
 
+        assert_eq!(room.session_position(6), None);
+        assert!(replaced.messages.iter().any(|message| matches!(
+            &message.payload,
+            OutboundPayload::Response(RequestResponse::WithoutData(response))
+                if response.route == Routes::JOIN as i32
+                    && response.code as i32 == WsResponseCode::NO_PERMISSION as i32
+        )));
+        assert_eq!(state.lock().unwrap().player_name(1), "u2");
+        assert_eq!(state.lock().unwrap().hands[&1], expected_hand);
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .base
+                .lock()
+                .unwrap()
+                .is_disconnected(1)
+        );
+        let returned = join_with_hook(&mut handler, &mut room, 6, "u2");
         assert_eq!(room.session_position(6), Some(1));
-        assert_eq!(private_hand(&replaced, 6).cards, vec![4, 5, 6]);
-        assert_eq!(state.lock().unwrap().player_name(1), "replacement");
+        assert_eq!(private_hand(&returned, 6).cards, expected_hand);
         assert!(
             room.room_members("room")
                 .iter()
-                .all(|(_, name, _, _)| name != "u2")
+                .all(|(_, name, _, _)| name != "replacement")
         );
 
         state.lock().unwrap().phase = share_type_public::TractorPhase::Settlement;
         room.disconnect(6);
-        let settlement_rejoin = join_with_hook(&mut handler, &mut room, 7, "replacement");
+        let settlement_rejoin = join_with_hook(&mut handler, &mut room, 7, "u2");
         assert!(settlement_rejoin.messages.iter().any(|message| {
             message.recipient == 7
                 && matches!(
@@ -1289,3 +1330,7 @@ mod tests {
 #[cfg(test)]
 #[path = "game/coverage_tests.rs"]
 mod coverage_tests;
+
+#[cfg(test)]
+#[path = "game/pruning_tests.rs"]
+mod pruning_tests;
