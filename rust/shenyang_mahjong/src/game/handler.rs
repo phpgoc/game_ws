@@ -1,4 +1,5 @@
 use super::*;
+
 use share_type_public::games::shenyang_mahjong::{
     ShenyangMahjongRoutes, WsShenyangMahjongRequestAck, WsShenyangMahjongStartEvent,
     WsShenyangMahjongStartRequest,
@@ -517,22 +518,45 @@ impl ShenyangMahjongGameHandler {
     }
 
     pub(super) fn prune_stopped_loop_states(&self, room_service: &mut RoomService) {
-        let stopped = {
-            let mut states = self.loop_states.lock().unwrap();
-            let mut stopped = Vec::new();
-            states.retain(|room_key, state| {
-                let state = state.lock().unwrap();
-                if state.stop_requested() {
-                    stopped.push((room_key.clone(), Arc::clone(&state.base)));
-                    false
-                } else {
-                    true
+        let states = self
+            .loop_states
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, state)| (key.clone(), Arc::clone(state)))
+            .collect::<Vec<_>>();
+        for (room_key, state) in states {
+            let common = state.lock().ok().map(|state| Arc::clone(&state.base));
+            let stopping = common
+                .as_ref()
+                .and_then(|common| common.lock().ok().map(|common| common.stop_requested()));
+            if stopping == Some(false) {
+                continue;
+            }
+            {
+                let mut states = self.loop_states.lock().unwrap();
+                if states
+                    .get(&room_key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &state))
+                {
+                    states.remove(&room_key);
                 }
-            });
-            stopped
-        };
-        for (room_key, common) in stopped {
-            room_service.clear_room_game_state_if_same(&room_key, &common);
+            }
+            if stopping.is_none() {
+                ws_common::tracing::error!(
+                    room_key,
+                    "discarding poisoned mahjong state from registry"
+                );
+                continue;
+            }
+            if let Some(common) = common
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    room_service.clear_room_game_state_if_same(&room_key, &common);
+                }))
+                .is_err()
+            {
+                ws_common::tracing::error!(room_key, "failed to clear stopped mahjong room state");
+            }
         }
     }
 }
@@ -636,3 +660,7 @@ impl GameHandler for ShenyangMahjongGameHandler {
 #[cfg(test)]
 #[path = "handler/coverage_tests.rs"]
 mod coverage_tests;
+
+#[cfg(test)]
+#[path = "handler/pruning_tests.rs"]
+mod pruning_tests;
