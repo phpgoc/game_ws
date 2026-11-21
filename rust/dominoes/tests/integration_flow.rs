@@ -23,6 +23,10 @@ mod match_rejoin;
 #[path = "integration_flow/lifecycle.rs"]
 mod lifecycle;
 
+#[cfg(not(feature = "official"))]
+#[path = "integration_flow/settings.rs"]
+mod settings;
+
 #[cfg(feature = "official")]
 #[path = "integration_flow/membership.rs"]
 mod membership;
