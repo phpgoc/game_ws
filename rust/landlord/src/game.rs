@@ -27,6 +27,10 @@ pub struct LandlordGameHandler {
 type LoopStateHandle = Arc<std::sync::Mutex<LandlordLoopState>>;
 type LoopStateRegistry = Arc<std::sync::Mutex<HashMap<String, LoopStateHandle>>>;
 
+#[cfg(test)]
+#[path = "game/pruning_tests.rs"]
+mod pruning_tests;
+
 fn loop_state_matches_common(
     loop_state: &LoopStateHandle,
     common: &Arc<std::sync::Mutex<ws_common::CommonGameState>>,
@@ -220,10 +224,39 @@ impl LandlordGameHandler {
     }
 
     fn prune_stopped_loop_states(&self) {
-        self.loop_states.lock().unwrap().retain(|_, state| {
-            let state = state.lock().unwrap();
-            !state.stop_requested()
-        });
+        let states = self
+            .loop_states
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, state)| (key.clone(), Arc::clone(state)))
+            .collect::<Vec<_>>();
+        for (room_key, state) in states {
+            // 这里只决定索引是否保留，不恢复损坏的游戏状态。不能让单房间的
+            // 中毒锁经 unwrap 扩散到整个索引，否则其他房间也无法再开局。
+            let common = state.lock().ok().map(|state| Arc::clone(&state.base));
+            let Some(common) = common else {
+                ws_common::tracing::error!(
+                    room_key,
+                    "discarding poisoned landlord loop from registry"
+                );
+                self.remove_loop_state_if_same(&room_key, &state);
+                continue;
+            };
+            let keep = match common.lock() {
+                Ok(common) => !common.stop_requested(),
+                Err(_) => {
+                    ws_common::tracing::error!(
+                        room_key,
+                        "discarding landlord loop with poisoned common state"
+                    );
+                    false
+                }
+            };
+            if !keep {
+                self.remove_loop_state_if_same(&room_key, &state);
+            }
+        }
     }
 }
 
