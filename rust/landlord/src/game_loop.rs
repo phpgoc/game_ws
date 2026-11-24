@@ -17,7 +17,9 @@ use crate::core::play::{classify, hand_has_bomb_response};
 use crate::game_state::{LandlordLoopState, LandlordPlayRecord};
 
 mod ai_decision;
+mod automatic;
 use ai_decision::prepare_ai_action;
+use automatic::{Context as AutomaticContext, Step as AutomaticStep, WaitingTurn};
 
 const AI_ACTION_DELAY: Duration = Duration::from_millis(300);
 const AI_BOMB_SIGNAL_DELAY: Duration = Duration::from_millis(1_200);
@@ -771,17 +773,6 @@ async fn send_dispatch(dispatch: Vec<Delivery>, senders: &SessionSenders) {
     }
 }
 
-async fn position_has_active_membership(
-    room_service: &Arc<Mutex<RoomService>>,
-    room_key: &str,
-    position: usize,
-) -> bool {
-    room_service
-        .lock()
-        .await
-        .room_position_has_active_membership(room_key, position)
-}
-
 fn settlement_should_stop(state: &Arc<std::sync::Mutex<LandlordLoopState>>) -> bool {
     let s = state.lock().unwrap();
     s.stop_requested() || s.players_snapshot().len() != 3
@@ -934,16 +925,21 @@ pub(crate) fn start_game_loop(
                     }
                 }
                 LandlordPhase::CallLandlord | LandlordPhase::Play => {
-                    let mut away_position: Option<usize> = None;
-                    let mut auto_event: Option<AutoBroadcastEvent> = None;
                     let pending_turn = {
                         let s = state.lock().unwrap();
                         (!s.action_received()).then(|| {
-                            let waiting_for_ai = s.is_ai_controlled_position(s.current_position);
-                            (s.phase, s.current_position, waiting_for_ai)
+                            (
+                                s.phase,
+                                s.current_position,
+                                s.is_ai_controlled_position(s.current_position),
+                            )
                         })
                     };
                     if let Some((waiting_phase, waiting_position, waiting_for_ai)) = pending_turn {
+                        let turn = WaitingTurn {
+                            phase: waiting_phase,
+                            position: waiting_position,
+                        };
                         let mut ai_plan = if waiting_for_ai {
                             let Some(plan) = prepare_ai_action(&state).await else {
                                 continue;
@@ -959,46 +955,23 @@ pub(crate) fn start_game_loop(
                         if sleep_or_stop(&state, wait_duration).await {
                             break;
                         }
-                        if state.lock().unwrap().is_paused() {
-                            continue;
+                        let automatic = AutomaticContext::new(
+                            &room_key,
+                            &state,
+                            &room_service,
+                            &senders,
+                            &expected_common,
+                        );
+                        match automatic.prepare(turn).await {
+                            AutomaticStep::Stop => break,
+                            AutomaticStep::Retry => continue,
+                            AutomaticStep::Continue => {}
                         }
-                        let member_timeout_authorized = if waiting_for_ai {
-                            false
-                        } else {
-                            let timed_out = {
-                                let s = state.lock().unwrap();
-                                s.phase == waiting_phase
-                                    && s.current_position == waiting_position
-                                    && !s.action_received()
-                                    && s.turn_countdown() == 0
-                                    && !s.is_ai_controlled_position(waiting_position)
-                            };
-                            timed_out
-                                && position_has_active_membership(
-                                    &room_service,
-                                    &room_key,
-                                    waiting_position,
-                                )
-                                .await
-                        };
-                        // A manual AWAY request changes the shared common state while the
-                        // one-second human tick is sleeping.  Re-read the control mode here;
-                        // otherwise this tick would keep the stale human snapshot, decrement
-                        // the countdown, and delay the first automatic action until another
-                        // full turn tick.
+                        // 手动离开或超时接管可能改变控制方式；只在锁外重新准备策略。
                         let prepare_now = {
                             let s = state.lock().unwrap();
                             if s.phase != waiting_phase || s.current_position != waiting_position {
                                 continue;
-                            }
-                            if !s.action_received()
-                                && s.turn_countdown() == 0
-                                && member_timeout_authorized
-                            {
-                                s.base
-                                    .lock()
-                                    .unwrap()
-                                    .mark_ai_takeover_position(waiting_position);
                             }
                             !s.action_received()
                                 && s.is_ai_controlled_position(waiting_position)
@@ -1012,93 +985,11 @@ pub(crate) fn start_game_loop(
                                 continue;
                             }
                         }
-                        // 推理或延迟期间房间可能已被替换；旧牌局不得应用计算结果。
-                        let room_guard = room_service.lock().await;
-                        if !room_matches_common(&room_guard, &room_key, &expected_common) {
-                            break;
+                        match automatic.commit(turn, ai_plan).await {
+                            AutomaticStep::Stop => break,
+                            AutomaticStep::Retry => continue,
+                            AutomaticStep::Continue => {}
                         }
-                        let mut s = state.lock().unwrap();
-                        if s.phase != waiting_phase || s.current_position != waiting_position {
-                            continue;
-                        }
-                        if s.stop_requested() || s.is_paused() || s.players_snapshot().len() != 3 {
-                            continue;
-                        }
-                        let ai_controlled_now = s.is_ai_controlled_position(waiting_position);
-                        if s.action_received() {
-                            // Action received while waiting this tick.
-                        } else if ai_controlled_now {
-                            let Some(prepared) = ai_plan.filter(|prepared| prepared.is_current(&s))
-                            else {
-                                continue;
-                            };
-                            if prepared.plan.bomb_signal {
-                                activate_ai_bomb_signal(&mut s, waiting_position);
-                            }
-                            let reason = if s.is_ai_takeover_position(waiting_position)
-                                && !s.is_ai_position(waiting_position)
-                                && !s.is_away(waiting_position)
-                            {
-                                AutoActionReason::MemberTimeout
-                            } else {
-                                AutoActionReason::Ai
-                            };
-                            (away_position, auto_event) = handle_automatic_action_with_plan(
-                                &mut s,
-                                reason,
-                                prepared.plan.play,
-                                prepared.bid,
-                            );
-                        } else if s.turn_countdown() > 0 {
-                            let next_countdown = s.turn_countdown() - 1;
-                            s.set_turn_countdown(next_countdown);
-                            continue;
-                        } else {
-                            (away_position, auto_event) =
-                                handle_automatic_action(&mut s, AutoActionReason::Timeout);
-                        }
-                    }
-                    if away_position.is_some() || auto_event.is_some() {
-                        let rs = room_service.lock().await;
-                        if !room_matches_common(&rs, &room_key, &expected_common) {
-                            break;
-                        }
-                        let mut dispatch = Vec::new();
-                        if let Some(position) = away_position {
-                            dispatch.extend(dispatch_all(
-                                &room_key,
-                                WsCode::AWAY as i32,
-                                serde_json::to_value(WsPositionEvent {
-                                    position: position as i32,
-                                    is_ai_takeover: rs
-                                        .room_position_is_ai_takeover(&room_key, position),
-                                })
-                                .unwrap_or_default(),
-                                &rs,
-                            ));
-                        }
-                        if let Some(event) = auto_event {
-                            match event {
-                                AutoBroadcastEvent::Call(payload) => {
-                                    dispatch.extend(dispatch_all(
-                                        &room_key,
-                                        WsCode::CALL_LANDLORD as i32,
-                                        serde_json::to_value(payload).unwrap_or_default(),
-                                        &rs,
-                                    ));
-                                }
-                                AutoBroadcastEvent::Play(payload) => {
-                                    dispatch.extend(dispatch_all(
-                                        &room_key,
-                                        WsCode::PLAY as i32,
-                                        serde_json::to_value(payload).unwrap_or_default(),
-                                        &rs,
-                                    ));
-                                }
-                            }
-                        }
-                        drop(rs);
-                        send_dispatch(dispatch, &senders).await;
                     }
 
                     if loop_should_stop(&state) {
@@ -1200,6 +1091,10 @@ mod phase_ordering_tests;
 #[cfg(test)]
 #[path = "game_loop/play_ordering_tests.rs"]
 mod play_ordering_tests;
+
+#[cfg(test)]
+#[path = "game_loop/automatic_ordering_tests.rs"]
+mod automatic_ordering_tests;
 
 #[cfg(test)]
 mod tests {

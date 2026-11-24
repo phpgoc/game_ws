@@ -92,6 +92,44 @@ async fn calculation_releases_both_game_locks_and_keeps_the_runtime_responsive()
     assert!(prepared.is_current(&state.lock().unwrap()));
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn calculation_after_timeout_promotion_keeps_service_available() {
+    use crate::game_loop::automatic::{Context, Step, WaitingTurn};
+    let (room, state, _) = crate::game_loop::coverage_tests::loop_room();
+    room.lock().await.set_session_active_membership(1, true);
+    let common = state.lock().unwrap().base.clone();
+    {
+        let mut game = state.lock().unwrap();
+        game.generate_card_with_seed(708_301);
+        game.phase = LandlordPhase::Play;
+        game.landlord_position = Some(0);
+        game.score = 1;
+        let hidden = game.hidden_cards.clone();
+        game.hands.get_mut(&0).unwrap().extend(hidden);
+        game.set_turn_countdown(0);
+    }
+    let senders = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let context = Context::new("room", &state, &room, &senders, &common);
+    let turn = WaitingTurn {
+        phase: LandlordPhase::Play,
+        position: 0,
+    };
+    assert_eq!(context.prepare(turn).await, Step::Continue);
+    let release = Release::new();
+    let task =
+        controlled_calculation(&state, Arc::new(tokio::sync::Semaphore::new(1)), &release).await;
+    assert!(
+        room.try_lock().is_ok(),
+        "strategy calculation holds the room service"
+    );
+    assert!(state.try_lock().is_ok());
+    assert!(common.try_lock().is_ok());
+    release.unblock();
+    let prepared = task.await.unwrap().unwrap();
+    assert_eq!(context.commit(turn, Some(prepared)).await, Step::Continue);
+    assert!(state.lock().unwrap().action_received());
+}
+
 #[tokio::test]
 async fn cancelling_a_room_discards_work_but_retains_the_cpu_permit_until_it_finishes() {
     let state = ai_state();
