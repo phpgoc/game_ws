@@ -23,7 +23,7 @@ use crate::game_setting::{
 };
 use crate::game_state::TractorRules;
 
-const ROOM_KEY: &str = "loop-coverage";
+pub(super) const ROOM_KEY: &str = "loop-coverage";
 
 fn join_request(name: &str) -> ClientRequest {
     ClientRequest {
@@ -40,7 +40,7 @@ fn join_request(name: &str) -> ClientRequest {
     }
 }
 
-fn room_with_players() -> (RoomService, Arc<Mutex<CommonGameState>>) {
+pub(super) fn room_with_players() -> (RoomService, Arc<Mutex<CommonGameState>>) {
     let mut room = RoomService::default();
     for session_id in 1..=4 {
         room.handle_common_request(
@@ -68,7 +68,10 @@ fn rules(bottom_card_count: usize) -> TractorRules {
     }
 }
 
-fn state_handle(common: Arc<Mutex<CommonGameState>>, phase: TractorPhase) -> TractorStateHandle {
+pub(super) fn state_handle(
+    common: Arc<Mutex<CommonGameState>>,
+    phase: TractorPhase,
+) -> TractorStateHandle {
     let mut state = TractorGameState::from_common(common);
     state.phase = phase;
     state.rules = rules(2);
@@ -340,15 +343,16 @@ fn later_round_final_deal_waits_for_selection_in_the_bottom_window() {
 #[tokio::test]
 async fn loop_helpers_handle_membership_timeout_cleanup_and_stop_requests() {
     let (room, _) = room_with_players();
-    assert!(
-        !position_has_active_membership(&Arc::new(tokio::sync::Mutex::new(room)), ROOM_KEY, 0)
-            .await
-    );
+    assert!(!position_has_active_membership(&room, ROOM_KEY, 0));
 
     let (mut room, common) = room_with_players();
     assert!(room.set_session_active_membership(1, true));
     let room = Arc::new(tokio::sync::Mutex::new(room));
-    assert!(position_has_active_membership(&room, ROOM_KEY, 0).await);
+    assert!(position_has_active_membership(
+        &*room.lock().await,
+        ROOM_KEY,
+        0
+    ));
 
     let state = state_handle(common, TractorPhase::Play);
     {

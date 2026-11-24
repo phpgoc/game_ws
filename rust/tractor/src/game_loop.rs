@@ -394,6 +394,9 @@ fn deal_step_delay(configs: &HashMap<String, i32>, state: &TractorGameState) -> 
 }
 
 async fn deliver(dispatch: Dispatch, senders: &SessionSenders) {
+    if dispatch.messages.is_empty() {
+        return;
+    }
     let mut frames = Vec::with_capacity(dispatch.messages.len());
     for message in dispatch.messages {
         if let Ok(frame) = ws_common::to_text_message(&message.payload) {
@@ -408,15 +411,12 @@ async fn deliver(dispatch: Dispatch, senders: &SessionSenders) {
     }
 }
 
-async fn position_has_active_membership(
-    room_service: &Arc<Mutex<RoomService>>,
+fn position_has_active_membership(
+    room_service: &RoomService,
     room_key: &str,
     position: usize,
 ) -> bool {
-    room_service
-        .lock()
-        .await
-        .room_position_has_active_membership(room_key, position)
+    room_service.room_position_has_active_membership(room_key, position)
 }
 
 fn timed_out_human_position(state: &TractorGameState, phase: TractorPhase) -> Option<usize> {
@@ -511,6 +511,8 @@ async fn sleep_or_stop(state: &TractorStateHandle, duration: Duration) -> bool {
     stop_requested(state)
 }
 
+mod runtime;
+
 pub(crate) fn start_game_loop(
     room_key: String,
     state: TractorStateHandle,
@@ -518,215 +520,7 @@ pub(crate) fn start_game_loop(
     senders: SessionSenders,
     states: StateRegistry,
 ) {
-    tokio::spawn(async move {
-        let common = { Arc::clone(&state.lock().unwrap().base) };
-        let configs = {
-            let room = room_service.lock().await;
-            if !room_uses_common_state(&room, &room_key, &common) {
-                drop(room);
-                remove_registered_state_if_same(&states, &room_key, &state);
-                return;
-            }
-            room.room_configs(&room_key).unwrap_or_default()
-        };
-
-        loop {
-            let (stop_requested, paused) = {
-                let guard = state.lock().unwrap();
-                let base = guard.base.lock().unwrap();
-                (base.stop_requested(), base.paused)
-            };
-            if stop_requested {
-                break;
-            }
-            if paused {
-                if sleep_or_stop(&state, Duration::from_secs(1)).await {
-                    break;
-                }
-                continue;
-            }
-
-            let phase = { state.lock().unwrap().phase };
-            match phase {
-                TractorPhase::Deal => {
-                    let delay = {
-                        let guard = state.lock().unwrap();
-                        deal_step_delay(&configs, &guard)
-                    };
-                    let dispatch = {
-                        let room = room_service.lock().await;
-                        if !room_uses_common_state(&room, &room_key, &common) {
-                            break;
-                        }
-                        build_deal_dispatch(&room_key, &room, &state, &configs)
-                    };
-                    if !dispatch.messages.is_empty() {
-                        deliver(dispatch, &senders).await;
-                    }
-                    if sleep_or_stop(&state, delay).await {
-                        break;
-                    }
-                }
-                TractorPhase::Bury => {
-                    let timed_out_position = {
-                        let guard = state.lock().unwrap();
-                        timed_out_human_position(&guard, TractorPhase::Bury)
-                    };
-                    let member_timeout_position = if let Some(position) = timed_out_position
-                        && position_has_active_membership(&room_service, &room_key, position).await
-                    {
-                        Some(position)
-                    } else {
-                        None
-                    };
-                    let dispatch = {
-                        let room = room_service.lock().await;
-                        if !room_uses_common_state(&room, &room_key, &common) {
-                            break;
-                        }
-                        build_auto_bury_dispatch(
-                            &room_key,
-                            &room,
-                            &state,
-                            &configs,
-                            member_timeout_position,
-                        )
-                    };
-                    if !dispatch.messages.is_empty() {
-                        deliver(dispatch, &senders).await;
-                    }
-                    let delay = {
-                        let guard = state.lock().unwrap();
-                        action_loop_delay(&configs, &guard)
-                    };
-                    if sleep_or_stop(&state, delay).await {
-                        break;
-                    }
-                }
-                TractorPhase::Play => {
-                    let timed_out_position = {
-                        let guard = state.lock().unwrap();
-                        timed_out_human_position(&guard, TractorPhase::Play)
-                    };
-                    let member_timeout_position = if let Some(position) = timed_out_position
-                        && position_has_active_membership(&room_service, &room_key, position).await
-                    {
-                        Some(position)
-                    } else {
-                        None
-                    };
-                    let dispatch = {
-                        let room = room_service.lock().await;
-                        if !room_uses_common_state(&room, &room_key, &common) {
-                            break;
-                        }
-                        build_auto_dispatch(
-                            &room_key,
-                            &room,
-                            &state,
-                            &configs,
-                            member_timeout_position,
-                        )
-                    };
-                    if !dispatch.messages.is_empty() {
-                        deliver(dispatch, &senders).await;
-                    }
-                    let delay = {
-                        let guard = state.lock().unwrap();
-                        action_loop_delay(&configs, &guard)
-                    };
-                    if sleep_or_stop(&state, delay).await {
-                        break;
-                    }
-                }
-                TractorPhase::Settlement => {
-                    if sleep_or_stop(&state, Duration::from_secs(settlement_time(&configs))).await {
-                        break;
-                    }
-                    let (advanced, snapshot, lobby_snapshot) = {
-                        let mut guard = state.lock().unwrap();
-                        if guard.phase != TractorPhase::Settlement {
-                            continue;
-                        }
-                        if guard.match_finished() {
-                            guard.reset_to_lobby();
-                            (false, guard.snapshot(), true)
-                        } else {
-                            match guard.advance_after_settlement() {
-                                Ok(true) => {
-                                    guard.set_turn_countdown(0);
-                                    (true, guard.snapshot(), false)
-                                }
-                                _ => (false, guard.snapshot(), false),
-                            }
-                        }
-                    };
-                    if lobby_snapshot {
-                        let mut dispatch = Dispatch::default();
-                        {
-                            let room = room_service.lock().await;
-                            if !room_uses_common_state(&room, &room_key, &common) {
-                                break;
-                            }
-                            let members = room.room_members(&room_key);
-                            for (session_id, _, position, _) in members {
-                                push_direct_event(
-                                    &mut dispatch,
-                                    session_id,
-                                    TractorWsCode::HAND_UPDATED as i32,
-                                    WsTractorHandEvent {
-                                        position: position as i32,
-                                        cards: Vec::new(),
-                                        round_index: None,
-                                    },
-                                );
-                            }
-                            push_table_snapshot(&room_key, &room, snapshot, &mut dispatch);
-                        }
-                        // Release the running game before delivering the lobby
-                        // snapshot. A fast owner can press START as soon as that
-                        // snapshot arrives; keeping the old state registered here
-                        // would create a race and reject the new match.
-                        room_service
-                            .lock()
-                            .await
-                            .clear_room_game_state_if_same(&room_key, &common);
-                        remove_registered_state_if_same(&states, &room_key, &state);
-                        deliver(dispatch, &senders).await;
-                        break;
-                    }
-                    if advanced {
-                        let mut dispatch = Dispatch::default();
-                        {
-                            let room = room_service.lock().await;
-                            if !room_uses_common_state(&room, &room_key, &common) {
-                                break;
-                            }
-                            room.broadcast(
-                                &room_key,
-                                WsCode::START as i32,
-                                serde_json::json!({}),
-                                &mut dispatch,
-                            );
-                            push_table_snapshot(&room_key, &room, snapshot, &mut dispatch);
-                        }
-                        deliver(dispatch, &senders).await;
-                    }
-                }
-                _ => {
-                    if sleep_or_stop(&state, Duration::from_secs(1)).await {
-                        break;
-                    }
-                }
-            }
-        }
-
-        room_service
-            .lock()
-            .await
-            .clear_room_game_state_if_same(&room_key, &common);
-        remove_registered_state_if_same(&states, &room_key, &state);
-    });
+    runtime::start(room_key, state, room_service, senders, states);
 }
 
 fn stop_requested(state: &TractorStateHandle) -> bool {
@@ -997,3 +791,7 @@ mod tests {
 #[cfg(test)]
 #[path = "game_loop/coverage_tests.rs"]
 mod coverage_tests;
+
+#[cfg(test)]
+#[path = "game_loop/ordering_tests.rs"]
+mod ordering_tests;
