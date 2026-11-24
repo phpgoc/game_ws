@@ -205,6 +205,103 @@ fn pass_twice_returns_lead_and_invalid_turn_does_not_mutate() {
     assert_eq!(room.current_position, 0);
     assert!(room.last_play.is_none());
 }
+
+fn assert_rejected_play_preserves_room(room: &mut Room, position: usize, cards: Vec<i32>) {
+    let states = (0..3)
+        .map(|seat| serde_json::to_value(room.state_for(seat)).unwrap())
+        .collect::<Vec<_>>();
+    let revision = room.revision;
+    let passes = room.consecutive_passes;
+    #[cfg(feature = "official")]
+    let history = room.history.clone();
+    assert!(!room.apply(position, WhoIsLandlordAction::Play { cards }));
+    for (seat, state) in states.into_iter().enumerate() {
+        assert_eq!(serde_json::to_value(room.state_for(seat)).unwrap(), state);
+    }
+    assert_eq!(room.revision, revision);
+    assert_eq!(room.consecutive_passes, passes);
+    #[cfg(feature = "official")]
+    assert_eq!(room.history, history);
+}
+
+#[test]
+fn malformed_play_is_rejected_instead_of_becoming_a_different_legal_move() {
+    let mut room = room();
+    let position = room.current_position;
+    let card = room.players[position].hand[0];
+    for cards in [
+        vec![card, card],
+        vec![card, 0],
+        vec![card, -1],
+        vec![card, 55],
+        vec![card, i32::MIN],
+        vec![card, i32::MAX],
+        vec![card; 19],
+        vec![card; 4096],
+        Vec::new(),
+    ] {
+        assert_rejected_play_preserves_room(&mut room, position, cards);
+    }
+    assert!(room.apply(position, WhoIsLandlordAction::Play { cards: vec![card] }));
+    assert_eq!(room.players[position].hand.len(), 17);
+}
+
+#[test]
+fn malformed_bomb_cannot_raise_the_multiplier_or_finish_the_hand() {
+    let mut room = room();
+    room.landlord_position = 0;
+    room.current_position = 0;
+    let bomb = vec![1, 14, 27, 40];
+    room.players[0].hand = bomb.clone();
+    for extra in [0, 55, 1] {
+        let mut cards = bomb.clone();
+        cards.push(extra);
+        assert_rejected_play_preserves_room(&mut room, 0, cards);
+    }
+    assert!(room.apply(
+        0,
+        WhoIsLandlordAction::Play {
+            cards: vec![40, 27, 14, 1]
+        }
+    ));
+    assert_eq!(room.phase, WhoIsLandlordPhase::SETTLEMENT);
+    assert_eq!(room.scores, [4, -2, -2]);
+}
+
+#[test]
+fn malformed_response_does_not_reset_the_pass_sequence() {
+    let mut room = room();
+    room.current_position = 0;
+    let lead = room.players[0].hand[0];
+    assert!(room.apply(0, WhoIsLandlordAction::Play { cards: vec![lead] }));
+    assert!(room.apply(1, WhoIsLandlordAction::Pass));
+    let card = room.players[2]
+        .hand
+        .iter()
+        .copied()
+        .max_by_key(|card| card_rank(*card))
+        .unwrap();
+    assert_rejected_play_preserves_room(&mut room, 2, vec![card, card]);
+    assert!(room.apply(2, WhoIsLandlordAction::Pass));
+    assert_eq!(room.current_position, 0);
+    assert!(room.last_play.is_none());
+}
+
+#[test]
+fn an_unordered_eighteen_card_plane_remains_a_legal_whole_hand_finish() {
+    let mut room = room();
+    room.current_position = 0;
+    let mut cards = (1..=6)
+        .flat_map(|card| [card, card + 13, card + 26])
+        .collect::<Vec<_>>();
+    cards.reverse();
+    assert_eq!(cards.len(), 18);
+    room.players[0].hand = cards.clone();
+    assert!(room.apply(0, WhoIsLandlordAction::Play { cards }));
+    assert_eq!(room.phase, WhoIsLandlordPhase::SETTLEMENT);
+    assert!(room.players[0].hand.is_empty());
+    assert_eq!(room.scores.iter().sum::<i32>(), 0);
+}
 #[test]
 /// 验证 AI 会用更大的顺子压制而不是错误过牌。
 fn brain_plays_a_higher_straight_instead_of_passing() {

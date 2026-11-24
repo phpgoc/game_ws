@@ -198,3 +198,70 @@ fn quit_aborts_hand_and_a_replacement_can_join_and_restart() {
         WsResponseCode::OK
     ));
 }
+
+#[test]
+fn malformed_play_returns_an_error_without_broadcasting_or_consuming_the_turn() {
+    let mut handler = WhoIsLandlordHandler::default();
+    let mut service = RoomService::default();
+    for session in 1..=3 {
+        join(&mut handler, &mut service, session, &format!("p{session}"));
+    }
+    let started = request(
+        &mut handler,
+        &mut service,
+        1,
+        Routes::START as i32,
+        json!({}),
+    );
+    assert!(response(&started, Routes::START as i32, WsResponseCode::OK));
+    let round = handler.state("test-room").unwrap();
+    let position = round.lock().unwrap().core.state_for(0).current_position as usize;
+    let initial = serde_json::to_value(round.lock().unwrap().core.state_for(position)).unwrap();
+    let card = initial["hand"][0].as_i64().unwrap();
+    for cards in [
+        json!([card, card]),
+        json!([card, 0]),
+        json!([card, 55]),
+        json!(vec![card; 19]),
+    ] {
+        let rejected = request(
+            &mut handler,
+            &mut service,
+            position as u64 + 1,
+            WhoIsLandlordRoutes::ACTION as i32,
+            json!({"action":{"type":"Play","data":{"cards":cards}}}),
+        );
+        assert!(response(
+            &rejected,
+            WhoIsLandlordRoutes::ACTION as i32,
+            WsResponseCode::NOT_IN_RANGE
+        ));
+        assert!(
+            rejected
+                .messages
+                .iter()
+                .all(|message| message.recipient == position as u64 + 1
+                    && matches!(message.payload, OutboundPayload::Response(_)))
+        );
+        assert_eq!(
+            serde_json::to_value(round.lock().unwrap().core.state_for(position)).unwrap(),
+            initial
+        );
+    }
+    let accepted = request(
+        &mut handler,
+        &mut service,
+        position as u64 + 1,
+        WhoIsLandlordRoutes::ACTION as i32,
+        json!({"action":{"type":"Play","data":{"cards":[card]}}}),
+    );
+    assert!(response(
+        &accepted,
+        WhoIsLandlordRoutes::ACTION as i32,
+        WsResponseCode::OK
+    ));
+    assert_eq!(
+        round.lock().unwrap().core.state_for(position).hand.len(),
+        17
+    );
+}

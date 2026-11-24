@@ -335,7 +335,9 @@ impl Room {
     }
     /// 验证牌型和压制关系后执行一次出牌。
     fn play_cards(room: &mut Room, position: usize, cards: Vec<i32>) -> bool {
-        let cards = normalize_cards(cards);
+        let Some(cards) = normalize_cards(cards) else {
+            return false;
+        };
         let Some(combo) = classify(&cards) else {
             return false;
         };
@@ -522,15 +524,21 @@ fn brain_action(hand: &[i32], last_play: &[i32]) -> WhoIsLandlordAction {
         .unwrap_or(WhoIsLandlordAction::Pass)
 }
 
-/// 过滤无效和重复牌后按固定顺序整理牌列表。
-fn normalize_cards(cards: Vec<i32>) -> Vec<i32> {
-    let mut cards = cards;
+/// 验证完整请求后整理牌序，不能删掉错误牌而执行另一种合法动作。
+fn normalize_cards(mut cards: Vec<i32>) -> Option<Vec<i32>> {
+    if cards.is_empty()
+        || cards.len() > HAND_SIZE
+        || cards
+            .iter()
+            .any(|card| !(1..=DECK_SIZE as i32).contains(card))
+    {
+        return None;
+    }
     cards.sort_unstable();
-    cards.dedup();
-    cards
-        .into_iter()
-        .filter(|card| (1..=54).contains(card))
-        .collect()
+    if cards.windows(2).any(|pair| pair[0] == pair[1]) {
+        return None;
+    }
+    Some(cards)
 }
 
 /// 将手牌按斗地主牌力顺序排列。

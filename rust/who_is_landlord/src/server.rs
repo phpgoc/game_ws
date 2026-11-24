@@ -60,3 +60,6 @@ pub async fn run_who_is_landlord_server_with_cli() -> anyhow::Result<()> {
     )
     .await
 }
+
+#[cfg(all(test, not(feature = "official")))]
+mod tests;
