@@ -35,6 +35,8 @@ async fn sleep_or_stop(state: &UpgradeStateHandle, duration: Duration) -> bool {
     stop_requested(state)
 }
 
+mod runtime;
+
 pub fn start_upgrade_game_loop(
     room_key: String,
     state: UpgradeStateHandle,
@@ -42,146 +44,7 @@ pub fn start_upgrade_game_loop(
     senders: SessionSenders,
     states: StateRegistry,
 ) {
-    tokio::spawn(async move {
-        let common = { Arc::clone(&state.lock().unwrap().base) };
-        let configs = {
-            let room = room_service.lock().await;
-            if !room_uses_common_state(&room, &room_key, &common) {
-                drop(room);
-                remove_registered_state_if_same(&states, &room_key, &state);
-                return;
-            }
-            room.room_configs(&room_key).unwrap_or_default()
-        };
-        let play_time = configs.get(KEY_PLAY_TIME).copied().unwrap_or(30).max(1) as u32;
-        let away_time = configs.get(KEY_AWAY_TIME).copied().unwrap_or(5).max(1) as u32;
-        let settlement_time = configs
-            .get(KEY_SETTLEMENT_TIME)
-            .copied()
-            .unwrap_or(3)
-            .max(1) as u64;
-        loop {
-            let (stop_requested, paused, phase) = {
-                let guard = state.lock().unwrap();
-                let base = guard.base.lock().unwrap();
-                (base.stop_requested(), base.paused, guard.phase)
-            };
-            if stop_requested {
-                break;
-            }
-            if paused {
-                if sleep_or_stop(&state, Duration::from_secs(1)).await {
-                    break;
-                }
-                continue;
-            }
-            let room_is_current = {
-                let room = room_service.lock().await;
-                room_uses_common_state(&room, &room_key, &common)
-            };
-            if !room_is_current {
-                break;
-            }
-            match phase {
-                UpgradePhase::Deal => {
-                    let delay = {
-                        let guard = state.lock().unwrap();
-                        deal_step_delay(&configs, guard.round_index, guard.total_deal_count)
-                    };
-                    let dispatch = {
-                        let room = room_service.lock().await;
-                        build_deal_dispatch(&room_key, &state, &room, &configs)
-                    };
-                    deliver(dispatch, &senders).await;
-                    if sleep_or_stop(&state, delay).await {
-                        break;
-                    }
-                    continue;
-                }
-                UpgradePhase::Bury => {
-                    let dispatch =
-                        timeout_bury_dispatch(&room_key, &state, &room_service, play_time).await;
-                    deliver(dispatch, &senders).await;
-                }
-                UpgradePhase::Play => {
-                    let dispatch = timeout_play_dispatch(
-                        &room_key,
-                        &state,
-                        &room_service,
-                        play_time,
-                        away_time,
-                    )
-                    .await;
-                    deliver(dispatch, &senders).await;
-                }
-                UpgradePhase::Settlement => {
-                    if sleep_or_stop(&state, Duration::from_secs(settlement_time)).await {
-                        break;
-                    }
-                    let (advanced, lobby_snapshot) = {
-                        let mut guard = state.lock().unwrap();
-                        if guard.stop_requested() {
-                            break;
-                        }
-                        if guard.phase != UpgradePhase::Settlement {
-                            continue;
-                        }
-                        if guard.advance_after_settlement().unwrap_or(false) {
-                            (true, None)
-                        } else {
-                            guard.reset_to_lobby();
-                            (false, Some(guard.snapshot()))
-                        }
-                    };
-                    let mut dispatch = Dispatch::default();
-                    if let Some(snapshot) = lobby_snapshot {
-                        let room = room_service.lock().await;
-                        if !room_uses_common_state(&room, &room_key, &common) {
-                            break;
-                        }
-                        build_lobby_dispatch(&room_key, &room, snapshot, &mut dispatch);
-                        drop(room);
-                        room_service
-                            .lock()
-                            .await
-                            .clear_room_game_state_if_same(&room_key, &common);
-                        remove_registered_state_if_same(&states, &room_key, &state);
-                        deliver(dispatch, &senders).await;
-                        break;
-                    }
-                    if advanced {
-                        let snapshot = state.lock().unwrap().snapshot();
-                        let room = room_service.lock().await;
-                        room.broadcast(
-                            &room_key,
-                            WsCode::START as i32,
-                            serde_json::json!({}),
-                            &mut dispatch,
-                        );
-                        room.broadcast(
-                            &room_key,
-                            WsCode::TABLE_SNAPSHOT as i32,
-                            snapshot,
-                            &mut dispatch,
-                        );
-                    } else {
-                        break;
-                    }
-                    deliver(dispatch, &senders).await;
-                }
-                UpgradePhase::Start => break,
-            }
-            if sleep_or_stop(&state, Duration::from_secs(1)).await {
-                break;
-            }
-        }
-
-        room_service
-            .lock()
-            .await
-            .clear_room_game_state_if_same(&room_key, &common);
-        remove_registered_state_if_same(&states, &room_key, &state);
-    });
+    runtime::start(room_key, state, room_service, senders, states);
 }
 
 fn room_uses_common_state(
@@ -362,10 +225,10 @@ fn timed_out_human_position(
         .then_some(position)
 }
 
-async fn timed_out_member_position(
+fn timed_out_member_position(
     room_key: &str,
     state: &UpgradeStateHandle,
-    room_service: &Arc<Mutex<RoomService>>,
+    room_service: &RoomService,
     phase: UpgradePhase,
 ) -> Option<usize> {
     let position = {
@@ -373,8 +236,6 @@ async fn timed_out_member_position(
         timed_out_human_position(&guard, phase)
     }?;
     room_service
-        .lock()
-        .await
         .room_position_has_active_membership(room_key, position)
         .then_some(position)
 }
@@ -394,18 +255,24 @@ fn mark_timed_out_human(
     })
 }
 
-async fn timeout_bury_dispatch(
+fn timeout_bury_dispatch(
     room_key: &str,
     state: &UpgradeStateHandle,
-    room_service: &Arc<Mutex<RoomService>>,
+    room: &RoomService,
     play_time: u32,
 ) -> Dispatch {
     let mut dispatch = Dispatch::default();
     let member_timeout_position =
-        timed_out_member_position(room_key, state, room_service, UpgradePhase::Bury).await;
+        timed_out_member_position(room_key, state, room, UpgradePhase::Bury);
     let mut away_event = None;
     let result = {
         let mut guard = state.lock().unwrap();
+        if guard.phase != UpgradePhase::Bury
+            || guard.stop_requested()
+            || guard.base.lock().unwrap().paused
+        {
+            return dispatch;
+        }
         let position = guard.dealer_position;
         let controlled = is_ai_controlled_position(&guard, position);
         if !controlled && guard.base.lock().unwrap().turn_countdown > 0 {
@@ -430,7 +297,6 @@ async fn timeout_bury_dispatch(
             }
         }
     };
-    let room = room_service.lock().await;
     if let Some(event) = away_event {
         room.broadcast(room_key, WsCode::AWAY as i32, event, &mut dispatch);
     }
@@ -448,7 +314,7 @@ async fn timeout_bury_dispatch(
         &mut dispatch,
     );
     send_private(
-        &room,
+        room,
         room_key,
         position,
         UpgradeWsCode::HAND_UPDATED as i32,
@@ -468,19 +334,25 @@ async fn timeout_bury_dispatch(
     dispatch
 }
 
-async fn timeout_play_dispatch(
+fn timeout_play_dispatch(
     room_key: &str,
     state: &UpgradeStateHandle,
-    room_service: &Arc<Mutex<RoomService>>,
+    room: &RoomService,
     play_time: u32,
     away_time: u32,
 ) -> Dispatch {
     let mut dispatch = Dispatch::default();
     let member_timeout_position =
-        timed_out_member_position(room_key, state, room_service, UpgradePhase::Play).await;
+        timed_out_member_position(room_key, state, room, UpgradePhase::Play);
     let mut away_event = None;
     let result = {
         let mut guard = state.lock().unwrap();
+        if guard.phase != UpgradePhase::Play
+            || guard.stop_requested()
+            || guard.base.lock().unwrap().paused
+        {
+            return dispatch;
+        }
         let position = guard.current_position;
         let controlled = is_ai_controlled_position(&guard, position);
         if !controlled && guard.base.lock().unwrap().turn_countdown > 0 {
@@ -527,7 +399,6 @@ async fn timeout_play_dispatch(
             }
         }
     };
-    let room = room_service.lock().await;
     if let Some(event) = away_event {
         room.broadcast(room_key, WsCode::AWAY as i32, event, &mut dispatch);
     }
@@ -613,6 +484,9 @@ fn push_private<T: serde::Serialize>(
 }
 
 async fn deliver(dispatch: Dispatch, senders: &SessionSenders) {
+    if dispatch.messages.is_empty() {
+        return;
+    }
     let senders = senders.lock().await;
     for delivery in dispatch.messages {
         let Some(sender) = senders.get(&delivery.recipient) else {
@@ -631,3 +505,7 @@ mod tests;
 #[cfg(test)]
 #[path = "game_loop/coverage_tests.rs"]
 mod coverage_tests;
+
+#[cfg(test)]
+#[path = "game_loop/ordering_tests.rs"]
+mod ordering_tests;
