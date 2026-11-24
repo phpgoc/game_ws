@@ -43,6 +43,14 @@ async fn with_current_round<T>(
     visit: impl FnOnce(&mut RoomService, &mut Round, Status) -> T,
 ) -> Option<T> {
     let mut service = active.service.lock().await;
+    inspect_current_round(active, &mut service, visit)
+}
+
+fn inspect_current_round<T>(
+    active: &ActiveRoom,
+    service: &mut RoomService,
+    visit: impl FnOnce(&mut RoomService, &mut Round, Status) -> T,
+) -> Option<T> {
     let base = catch_unwind(AssertUnwindSafe(|| service.room_common_state(&active.key)))
         .ok()
         .flatten()?;
@@ -60,7 +68,20 @@ async fn with_current_round<T>(
         }
     };
     // 回调可能再读取 common，因此此处不携带成员状态锁。
-    Some(visit(&mut service, &mut round, status))
+    Some(visit(service, &mut round, status))
+}
+
+async fn commit_with_current_round<T>(
+    active: &ActiveRoom,
+    senders: &SessionSenders,
+    visit: impl FnOnce(&mut RoomService, &mut Round, Status) -> (T, Dispatch),
+) -> Option<T> {
+    let mut service = active.service.lock().await;
+    let (result, dispatch) = inspect_current_round(active, &mut service, visit)?;
+    // 同步牌局锁已释放；服务锁仍串行化状态提交和有界消息入队。
+    deliver(senders, dispatch).await;
+    drop(service);
+    Some(result)
 }
 
 async fn is_current(active: &ActiveRoom, turn: &AutomaticTurn) -> bool {
@@ -119,8 +140,12 @@ async fn prepare_with(
     }
 }
 
-async fn apply_prepared(active: &ActiveRoom, prepared: &PreparedAction) -> (bool, Dispatch) {
-    with_current_round(active, |service, round, status| {
+async fn apply_prepared(
+    active: &ActiveRoom,
+    prepared: &PreparedAction,
+    senders: &SessionSenders,
+) -> bool {
+    commit_with_current_round(active, senders, |service, round, status| {
         let mut dispatch = Dispatch::default();
         let acted = !status.stopped
             && !status.paused
@@ -136,10 +161,13 @@ async fn apply_prepared(active: &ActiveRoom, prepared: &PreparedAction) -> (bool
         (acted, dispatch)
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or(false)
 }
 
 async fn deliver(senders: &SessionSenders, dispatch: Dispatch) {
+    if dispatch.messages.is_empty() {
+        return;
+    }
     let senders = senders.lock().await;
     for delivery in dispatch.messages {
         if let Some(sender) = senders.get(&delivery.recipient)
@@ -181,7 +209,7 @@ async fn run_loop(
 ) {
     loop {
         tokio::time::sleep(TICK).await;
-        let tick = with_current_round(&active, |service, round, status| {
+        let tick = commit_with_current_round(&active, &senders, |service, round, status| {
             let mut dispatch = Dispatch::default();
             if status.stopped {
                 service.clear_room_game_state_if_same(&active.key, &active.common);
@@ -199,13 +227,12 @@ async fn run_loop(
             } else {
                 round.core.prepare_automatic_turn()
             };
-            (status.stopped, turn, dispatch)
+            ((status.stopped, turn), dispatch)
         })
         .await;
-        let Some((stopped, turn, dispatch)) = tick else {
+        let Some((stopped, turn)) = tick else {
             break;
         };
-        deliver(&senders, dispatch).await;
         if stopped {
             break;
         }
@@ -213,8 +240,7 @@ async fn run_loop(
             && let Some(prepared) =
                 prepare_with(&active, turn, Arc::clone(&slots), calculate.clone()).await
         {
-            let (_, dispatch) = apply_prepared(&active, &prepared).await;
-            deliver(&senders, dispatch).await;
+            apply_prepared(&active, &prepared, &senders).await;
         }
     }
     if let Ok(mut states) = states.lock()

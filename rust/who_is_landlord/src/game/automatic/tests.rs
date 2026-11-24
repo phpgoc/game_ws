@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, oneshot};
 struct Fixture {
     active: ActiveRoom,
     handler: WhoIsLandlordHandler,
+    senders: SessionSenders,
 }
 
 impl Fixture {
@@ -50,6 +51,7 @@ impl Fixture {
                 service: Arc::new(AsyncMutex::new(service)),
             },
             handler,
+            senders: Arc::default(),
         }
     }
 
@@ -61,6 +63,10 @@ impl Fixture {
             .core
             .prepare_automatic_turn()
             .unwrap()
+    }
+
+    async fn apply(&self, prepared: &PreparedAction) -> bool {
+        apply_prepared(&self.active, prepared, &self.senders).await
     }
 
     async fn common_request(&mut self, session: u64, route: Routes) {
@@ -226,7 +232,7 @@ async fn human_reclaims_control_and_old_work_cannot_be_applied() {
         turn,
         action: old_action,
     };
-    assert!(!apply_prepared(&fixture.active, &prepared).await.0);
+    assert!(!fixture.apply(&prepared).await);
     assert!(
         fixture
             .active
@@ -259,7 +265,7 @@ async fn application_rechecks_pause_epoch_after_calculation_has_completed() {
         .state_for(prepared.turn.position);
     fixture.common_request(1, Routes::PAUSE).await;
     fixture.common_request(1, Routes::RESUME).await;
-    assert!(!apply_prepared(&fixture.active, &prepared).await.0);
+    assert!(!fixture.apply(&prepared).await);
     let after = fixture
         .active
         .round
@@ -284,19 +290,19 @@ async fn observing_a_disconnect_does_not_consume_the_pending_state_broadcast() {
         .disconnect(victim as u64 + 1);
     assert!(!is_current(&fixture.active, &turn).await);
     assert!(fixture.active.round.lock().unwrap().snapshot_pending);
+    let (sender, mut messages, _) = ws_common::session_sender_channel(16);
+    fixture
+        .senders
+        .lock()
+        .await
+        .insert(turn.position as u64 + 1, sender);
     let action = turn.basic_action();
-    let (acted, dispatch) = apply_prepared(&fixture.active, &PreparedAction { turn, action }).await;
+    let acted = fixture.apply(&PreparedAction { turn, action }).await;
     assert!(!acted);
-    let state = dispatch
-        .messages
-        .iter()
-        .find_map(|message| match &message.payload {
-            OutboundPayload::Event(event) if event.code == WhoIsLandlordWsCode::STATE as i32 => {
-                Some(serde_json::from_value::<WhoIsLandlordStateEvent>(event.data.clone()).unwrap())
-            }
-            _ => None,
-        })
-        .unwrap();
+    let frame = messages.try_recv().unwrap();
+    let event: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(event["code"], WhoIsLandlordWsCode::STATE as i32);
+    let state: WhoIsLandlordStateEvent = serde_json::from_value(event["data"].clone()).unwrap();
     assert!(!state.players[victim].connected);
     assert!(!fixture.active.round.lock().unwrap().snapshot_pending);
 }
@@ -478,8 +484,8 @@ async fn panics_and_invalid_actions_fall_back_without_poisoning_shared_state() {
         .await
         .unwrap();
         assert_eq!(prepared.action, expected);
-        assert!(apply_prepared(&fixture.active, &prepared).await.0);
-        assert!(!apply_prepared(&fixture.active, &prepared).await.0);
+        assert!(fixture.apply(&prepared).await);
+        assert!(!fixture.apply(&prepared).await);
         assert!(!fixture.active.round.is_poisoned());
         assert!(!fixture.active.common.is_poisoned());
         assert!(fixture.active.service.try_lock().is_ok());
@@ -522,4 +528,120 @@ async fn actual_loop_delivers_presence_then_a_legal_state_and_stops_cleanly() {
         .unwrap()
         .unwrap();
     assert!(fixture.handler.state("primary").is_none());
+}
+
+#[tokio::test]
+async fn background_action_keeps_service_locked_until_its_state_is_queued() {
+    let fixture = Fixture::new();
+    fixture.active.round.lock().unwrap().snapshot_pending = false;
+    let turn = fixture.turn();
+    let (sender, mut messages, _) = ws_common::session_sender_channel(16);
+    let senders: SessionSenders =
+        Arc::new(AsyncMutex::new([(turn.position as u64 + 1, sender)].into()));
+    let (calculate, mut started, mut release, exited) = blocked_calculator();
+    let task = tokio::spawn(run_loop(
+        fixture.active.clone(),
+        senders.clone(),
+        fixture.handler.states.clone(),
+        Arc::new(Semaphore::new(1)),
+        calculate,
+    ));
+    entered(&mut started).await;
+    let sending = senders.lock().await;
+    assert!(
+        fixture.active.service.try_lock().is_ok(),
+        "calculation must remain outside the service lock"
+    );
+    release.now();
+    exited.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if fixture
+                .active
+                .round
+                .lock()
+                .unwrap()
+                .core
+                .state_for(turn.position)
+                .hand
+                .len()
+                == 17
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        fixture.active.round.try_lock().is_ok(),
+        "no synchronous guard may cross queue waiting"
+    );
+    let locked = tokio::time::timeout(Duration::from_millis(40), fixture.active.service.lock())
+        .await
+        .is_err();
+    drop(sending);
+    let frame = tokio::time::timeout(Duration::from_secs(2), messages.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let state: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(state["data"]["hand"].as_array().unwrap().len(), 17);
+    fixture.active.common.lock().unwrap().stop_requested = true;
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        locked,
+        "a newer request must wait until the older AI snapshot is queued"
+    );
+}
+
+#[tokio::test]
+async fn background_presence_keeps_service_locked_until_its_state_is_queued() {
+    let fixture = Fixture::new();
+    fixture.active.common.lock().unwrap().paused = true;
+    let turn = fixture.turn();
+    let (sender, mut messages, _) = ws_common::session_sender_channel(16);
+    let senders: SessionSenders =
+        Arc::new(AsyncMutex::new([(turn.position as u64 + 1, sender)].into()));
+    let sending = senders.lock().await;
+    let task = tokio::spawn(run_loop(
+        fixture.active.clone(),
+        senders.clone(),
+        fixture.handler.states.clone(),
+        Arc::new(Semaphore::new(1)),
+        AutomaticTurn::calculate,
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !fixture.active.round.lock().unwrap().snapshot_pending {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let locked = tokio::time::timeout(Duration::from_millis(40), fixture.active.service.lock())
+        .await
+        .is_err();
+    drop(sending);
+    let frame = tokio::time::timeout(Duration::from_secs(2), messages.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let state: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(state["data"]["hand"].as_array().unwrap().len(), 18);
+    fixture.active.common.lock().unwrap().stop_requested = true;
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        locked,
+        "a newer request must wait until the older presence snapshot is queued"
+    );
 }

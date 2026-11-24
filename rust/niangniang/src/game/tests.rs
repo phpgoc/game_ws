@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-fn request(
+pub(super) fn request(
     handler: &mut NiangniangHandler,
     service: &mut RoomService,
     session: u64,

@@ -422,8 +422,8 @@ fn start_loop(
                     snapshot(&service, &key, &round, &mut dispatch);
                 }
             }
-            drop(service);
             deliver(&senders, dispatch).await;
+            drop(service);
             if stop {
                 break;
             }
@@ -436,6 +436,9 @@ fn start_loop(
 }
 
 async fn deliver(senders: &SessionSenders, dispatch: Dispatch) {
+    if dispatch.messages.is_empty() {
+        return;
+    }
     let senders = senders.lock().await;
     for delivery in dispatch.messages {
         if let Some(sender) = senders.get(&delivery.recipient)
@@ -453,3 +456,7 @@ mod tests;
 #[cfg(test)]
 #[path = "game/pruning_tests.rs"]
 mod pruning_tests;
+
+#[cfg(test)]
+#[path = "game/ordering_tests.rs"]
+mod ordering_tests;
