@@ -297,6 +297,7 @@ async fn play_phase_records_passes_cards_and_a_new_round_leader() {
         state.last_play = vec![2];
         state.current_play.clear();
         state.hands = HashMap::from([(0, vec![3, 4]), (1, vec![5]), (2, vec![2])]);
+        state.set_action_received(true);
     }
     assert!(
         !handle_play_phase(
@@ -324,6 +325,7 @@ async fn play_phase_records_passes_cards_and_a_new_round_leader() {
         state.last_play.clear();
         state.last_play_position = 1;
         state.hands.insert(1, vec![5, 6]);
+        state.set_action_received(true);
     }
     assert!(
         !handle_play_phase(
@@ -350,6 +352,7 @@ async fn play_phase_records_passes_cards_and_a_new_round_leader() {
         state.current_play.clear();
         state.last_play_position = 2;
         state.last_play = vec![5];
+        state.set_action_received(true);
     }
     assert!(
         !handle_play_phase(

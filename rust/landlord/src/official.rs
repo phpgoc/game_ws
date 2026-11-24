@@ -96,8 +96,8 @@ pub fn create_match(room_service: &mut RoomService, room_key: &str) {
 pub fn create_match(_room_service: &mut RoomService, _room_key: &str) {}
 
 #[cfg(feature = "official")]
-pub async fn settle_round(
-    room_service: &tokio::sync::Mutex<RoomService>,
+pub fn settle_round(
+    room_service: &RoomService,
     room_key: &str,
     expected_common: &std::sync::Arc<std::sync::Mutex<ws_common::CommonGameState>>,
     landlord_position: Option<usize>,
@@ -105,19 +105,57 @@ pub async fn settle_round(
     score: u32,
     round: i32,
 ) {
-    let official_match = {
-        let room = room_service.lock().await;
-        let Some(current_common) = room.room_common_state(room_key) else {
-            return;
-        };
-        if !std::sync::Arc::ptr_eq(&current_common, expected_common) {
-            return;
-        }
-        room.room_official_match(room_key)
+    settle_with(
+        room_service,
+        room_key,
+        expected_common,
+        RoundSettlement {
+            landlord_position,
+            landlord_win,
+            score,
+            round,
+        },
+        |input| async move {
+            if let Err(err) = data::service::game_round::landlord_settlement(input).await {
+                ws_common::dlog!(
+                    ws_common::tracing::Level::ERROR,
+                    "[landlord][official] round stats failed: {}",
+                    err
+                );
+            }
+        },
+    );
+}
+
+#[cfg(feature = "official")]
+struct RoundSettlement {
+    landlord_position: Option<usize>,
+    landlord_win: bool,
+    score: u32,
+    round: i32,
+}
+
+#[cfg(feature = "official")]
+fn settle_with<Fut>(
+    room: &RoomService,
+    room_key: &str,
+    expected_common: &std::sync::Arc<std::sync::Mutex<ws_common::CommonGameState>>,
+    result: RoundSettlement,
+    persist: impl FnOnce(data::input::GameRoundLandlordSettleInput) -> Fut + Send + 'static,
+) -> bool
+where
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let Some(current_common) = room.room_common_state(room_key) else {
+        return false;
     };
-    let (Some(official_match), Some(landlord_position)) = (official_match, landlord_position)
+    if !std::sync::Arc::ptr_eq(&current_common, expected_common) {
+        return false;
+    }
+    let (Some(official_match), Some(landlord_position)) =
+        (room.room_official_match(room_key), result.landlord_position)
     else {
-        return;
+        return false;
     };
 
     official_match.spawn_settlement(move |official_match| async move {
@@ -126,29 +164,20 @@ pub async fn settle_round(
         };
         let game_match_id = info.id;
         let landlord_user_id = info.user_id(landlord_position).unwrap_or(0);
-        if let Err(err) = data::service::game_round::landlord_settlement(
-            data::input::GameRoundLandlordSettleInput {
-                round,
-                game_match_id,
-                landlord_user_id,
-                landlord_win,
-                score: i64::from(score.max(1)),
-            },
-        )
-        .await
-        {
-            ws_common::dlog!(
-                ws_common::tracing::Level::ERROR,
-                "[landlord][official] round stats failed: {}",
-                err
-            );
-        }
-    });
+        persist(data::input::GameRoundLandlordSettleInput {
+            round: result.round,
+            game_match_id,
+            landlord_user_id,
+            landlord_win: result.landlord_win,
+            score: i64::from(result.score.max(1)),
+        })
+        .await;
+    })
 }
 
 #[cfg(not(feature = "official"))]
-pub async fn settle_round(
-    _room_service: &tokio::sync::Mutex<RoomService>,
+pub fn settle_round(
+    _room_service: &RoomService,
     _room_key: &str,
     _expected_common: &std::sync::Arc<std::sync::Mutex<ws_common::CommonGameState>>,
     _landlord_position: Option<usize>,
@@ -157,3 +186,7 @@ pub async fn settle_round(
     _round: i32,
 ) {
 }
+
+#[cfg(all(test, feature = "official"))]
+#[path = "official/settlement_tests.rs"]
+mod settlement_tests;

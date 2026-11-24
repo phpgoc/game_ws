@@ -250,7 +250,8 @@ async fn handle_play_phase(
     senders: &SessionSenders,
     expected_common: &Arc<std::sync::Mutex<ws_common::CommonGameState>>,
 ) -> bool {
-    if loop_should_stop(state) {
+    let rs = room_service.lock().await;
+    if !room_matches_common(&rs, room_key, expected_common) {
         return true;
     }
     let mut game_over = false;
@@ -259,8 +260,15 @@ async fn handle_play_phase(
 
     {
         let mut s = state.lock().unwrap();
+        if s.stop_requested() || s.players_snapshot().len() != 3 || sorted_positions.len() != 3 {
+            return true;
+        }
+        if s.phase != LandlordPhase::Play || s.is_paused() || !s.action_received() {
+            return false;
+        }
         let pos = s.current_position;
         let played = std::mem::take(&mut s.current_play);
+        s.set_action_received(false);
         let benchmark = if s.last_play.is_empty() || s.last_play_position == pos {
             Vec::new()
         } else {
@@ -317,10 +325,6 @@ async fn handle_play_phase(
     }
 
     if let Some(position) = next_turn_position {
-        let rs = room_service.lock().await;
-        if !room_matches_common(&rs, room_key, expected_common) {
-            return true;
-        }
         let countdown = state.lock().unwrap().turn_countdown();
         let dispatch = dispatch_all(
             room_key,
@@ -331,15 +335,10 @@ async fn handle_play_phase(
             }),
             &rs,
         );
-        drop(rs);
         send_dispatch(dispatch, senders).await;
     }
 
     if game_over {
-        let rs = room_service.lock().await;
-        if !room_matches_common(&rs, room_key, expected_common) {
-            return true;
-        }
         let mut dispatch = Vec::new();
         {
             let s = state.lock().unwrap();
@@ -429,17 +428,15 @@ async fn handle_play_phase(
             .unwrap_or_default(),
             &rs,
         ));
-        drop(rs);
         crate::official::settle_round(
-            room_service,
+            &rs,
             room_key,
             expected_common,
             landlord_position,
             is_landlord_win,
             settlement.round_score,
             round,
-        )
-        .await;
+        );
         send_dispatch(dispatch, senders).await;
         return true;
     }
@@ -473,21 +470,21 @@ async fn handle_settlement_phase(
     {
         return true;
     }
-    let (phase, position) = {
-        let mut s = state.lock().unwrap();
-        if s.phase != LandlordPhase::Settlement {
-            return false;
-        }
-        if s.stop_requested() || s.players_snapshot().len() != 3 {
-            return true;
-        }
-        s.redeal();
-        (s.phase as i32, s.current_position as i32)
-    };
     let rs = room_service.lock().await;
     if !room_matches_common(&rs, room_key, expected_common) {
         return true;
     }
+    let (phase, position) = {
+        let mut s = state.lock().unwrap();
+        if s.stop_requested() || s.players_snapshot().len() != 3 {
+            return true;
+        }
+        if s.phase != LandlordPhase::Settlement || s.is_paused() {
+            return false;
+        }
+        s.redeal();
+        (s.phase as i32, s.current_position as i32)
+    };
     let dispatch = dispatch_all(
         room_key,
         WsCode::CHANGE_PHASE as i32,
@@ -497,7 +494,6 @@ async fn handle_settlement_phase(
         }),
         &rs,
     );
-    drop(rs);
     send_dispatch(dispatch, senders).await;
     false
 }
@@ -1202,6 +1198,10 @@ mod ordering_tests;
 mod phase_ordering_tests;
 
 #[cfg(test)]
+#[path = "game_loop/play_ordering_tests.rs"]
+mod play_ordering_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
@@ -1597,6 +1597,7 @@ mod tests {
         state.current_play = vec![1, 14, 27, 40];
         state.hands = HashMap::from([(0, vec![1, 14, 27, 40]), (1, vec![3, 4]), (2, vec![5, 6])]);
         state.hidden_cards = vec![7, 8, 9];
+        state.set_action_received(true);
         state.play_history = vec![
             LandlordPlayRecord {
                 position: 0,
