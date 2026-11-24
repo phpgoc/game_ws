@@ -209,6 +209,7 @@ async fn call_landlord_phase_redeals_advances_and_assigns_the_highest_bidder() {
         state.current_position = 2;
         state.score = 0;
         state.call_history = vec![(0, 0), (1, 0), (2, 0)];
+        state.set_action_received(true);
     }
     handle_call_landlord_phase(
         "room",
@@ -234,6 +235,7 @@ async fn call_landlord_phase_redeals_advances_and_assigns_the_highest_bidder() {
         state.current_position = 0;
         state.score = 1;
         state.call_history = vec![(0, 1)];
+        state.set_action_received(true);
     }
     handle_call_landlord_phase(
         "room",
@@ -261,6 +263,7 @@ async fn call_landlord_phase_redeals_advances_and_assigns_the_highest_bidder() {
         state.call_history = vec![(0, 1), (1, 2), (2, 0)];
         state.hidden_cards = vec![52, 53, 54];
         state.hands = HashMap::from([(0, vec![1]), (1, vec![2]), (2, vec![3])]);
+        state.set_action_received(true);
     }
     handle_call_landlord_phase(
         "room",

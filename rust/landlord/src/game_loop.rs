@@ -127,11 +127,21 @@ async fn handle_call_landlord_phase(
     senders: &SessionSenders,
     expected_common: &Arc<std::sync::Mutex<ws_common::CommonGameState>>,
 ) {
-    if loop_should_stop(state) {
+    let rs = room_service.lock().await;
+    if !room_matches_common(&rs, room_key, expected_common) {
         return;
     }
     let (open_hidden_event, next_turn_position, phase_changed): CallLandlordTransition = {
         let mut s = state.lock().unwrap();
+        if s.stop_requested()
+            || s.players_snapshot().len() != 3
+            || sorted_positions.len() != 3
+            || s.is_paused()
+            || s.phase != LandlordPhase::CallLandlord
+            || !s.action_received()
+        {
+            return;
+        }
         let current_idx = sorted_positions
             .iter()
             .position(|&p| p == s.current_position)
@@ -193,10 +203,6 @@ async fn handle_call_landlord_phase(
         return;
     }
 
-    let rs = room_service.lock().await;
-    if !room_matches_common(&rs, room_key, expected_common) {
-        return;
-    }
     let mut dispatch = Vec::new();
     if phase_changed {
         let s = state.lock().unwrap();
@@ -222,8 +228,8 @@ async fn handle_call_landlord_phase(
             &rs,
         ));
     }
-    drop(rs);
     send_dispatch(dispatch, senders).await;
+    drop(rs);
 }
 
 /// Process a play tick: apply the current play (pass or cards), advance turns.
@@ -508,32 +514,38 @@ async fn handle_start_phase(
     configs: &std::collections::HashMap<String, i32>,
     expected_common: &Arc<std::sync::Mutex<ws_common::CommonGameState>>,
 ) -> bool {
-    // 1. Deal cards inside lock
-    let deal_data: Vec<(usize, Vec<i32>, String)>;
-
-    {
+    let rs = room_service.lock().await;
+    if !room_matches_common(&rs, room_key, expected_common) {
+        return true;
+    }
+    // 发牌与进入叫分阶段一次提交，重连只会观察到完整的转场。
+    let (deal_data, first_call_position, phase_payload, countdown) = {
         let mut s = state.lock().unwrap();
-        if s.stop_requested() || s.players_snapshot().len() != sorted_positions.len() {
+        if s.stop_requested() || s.players_snapshot().len() != 3 || sorted_positions.len() != 3 {
             return true;
         }
-        if s.phase != LandlordPhase::Start {
+        if s.phase != LandlordPhase::Start || s.is_paused() {
             return false;
         }
         s.generate_card();
-        deal_data = sorted_positions
+        let deal_data = sorted_positions
             .iter()
             .filter_map(|&pos| {
                 let hand = s.hands.get(&pos)?.clone();
                 Some((pos, hand, player_name(&s, pos)))
             })
-            .collect();
+            .collect::<Vec<_>>();
+        s.next_phase(); // Start → CallLandlord
+        s.set_action_received(false);
+        s.set_turn_countdown(turn_timeout(&s, configs));
+        (
+            deal_data,
+            s.current_position,
+            (s.phase as i32, s.current_position as i32),
+            s.turn_countdown(),
+        )
     };
 
-    // 2. Send events (outside lock)
-    let rs = room_service.lock().await;
-    if !room_matches_common(&rs, room_key, expected_common) {
-        return true;
-    }
     let mut dispatch = Vec::new();
     for (pos, hand, name) in &deal_data {
         dispatch.extend(dispatch_to_position(
@@ -548,30 +560,7 @@ async fn handle_start_phase(
             &rs,
         ));
     }
-    drop(rs);
-    send_dispatch(dispatch, senders).await;
-
-    let (first_call_position, phase_payload) = {
-        let mut s = state.lock().unwrap();
-        if s.stop_requested() || s.players_snapshot().len() != sorted_positions.len() {
-            return true;
-        }
-        if s.phase != LandlordPhase::Start {
-            return false;
-        }
-        s.next_phase(); // Start → CallLandlord
-        s.set_action_received(false);
-        s.set_turn_countdown(turn_timeout(&s, configs));
-        (
-            s.current_position,
-            (s.phase as i32, s.current_position as i32),
-        )
-    };
-    let rs = room_service.lock().await;
-    if !room_matches_common(&rs, room_key, expected_common) {
-        return true;
-    }
-    let mut dispatch = dispatch_all(
+    dispatch.extend(dispatch_all(
         room_key,
         WsCode::CHANGE_PHASE as i32,
         serde_json::json!({
@@ -579,18 +568,18 @@ async fn handle_start_phase(
             "position": phase_payload.1,
         }),
         &rs,
-    );
+    ));
     dispatch.extend(dispatch_all(
         room_key,
         WsCode::CHANGE_DEAL as i32,
         serde_json::json!({
             "position": first_call_position as i32,
-            "turn_countdown": state.lock().unwrap().turn_countdown() as i32,
+            "turn_countdown": countdown as i32,
         }),
         &rs,
     ));
-    drop(rs);
     send_dispatch(dispatch, senders).await;
+    drop(rs);
     false
 }
 
@@ -1207,6 +1196,10 @@ mod coverage_tests;
 #[cfg(test)]
 #[path = "game_loop/ordering_tests.rs"]
 mod ordering_tests;
+
+#[cfg(test)]
+#[path = "game_loop/phase_ordering_tests.rs"]
+mod phase_ordering_tests;
 
 #[cfg(test)]
 mod tests {
