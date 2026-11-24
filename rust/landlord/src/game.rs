@@ -304,7 +304,7 @@ impl LandlordGameHandler {
         let name;
         {
             let mut s = loop_state.lock().unwrap();
-            if s.phase != LandlordPhase::CallLandlord {
+            if s.phase != LandlordPhase::CallLandlord || s.action_received() {
                 return room_service.error_response(
                     session_id,
                     LandlordRoutes::CALL_LANDLORD as i32,
@@ -404,7 +404,7 @@ impl LandlordGameHandler {
         let name;
         {
             let mut s = loop_state.lock().unwrap();
-            if !validate_play_request_inner(&s, pos, &cards) {
+            if s.action_received() || !validate_play_request_inner(&s, pos, &cards) {
                 return room_service.error_response(
                     session_id,
                     Routes::PLAY as i32,
@@ -620,6 +620,14 @@ impl GameHandler for LandlordGameHandler {
 #[cfg(test)]
 #[path = "game/coverage_tests.rs"]
 mod coverage_tests;
+
+#[cfg(test)]
+#[path = "game/duplicate_request_tests.rs"]
+mod duplicate_request_tests;
+
+#[cfg(test)]
+#[path = "game/duplicate_ws_tests.rs"]
+mod duplicate_ws_tests;
 
 #[cfg(test)]
 mod tests {
