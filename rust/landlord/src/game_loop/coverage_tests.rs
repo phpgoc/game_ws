@@ -36,7 +36,7 @@ fn join_request(name: &str) -> ClientRequest {
     }
 }
 
-fn loop_room() -> LoopRoom {
+pub(super) fn loop_room() -> LoopRoom {
     let mut room = RoomService::default();
     for session_id in 1..=3 {
         room.connect(session_id);

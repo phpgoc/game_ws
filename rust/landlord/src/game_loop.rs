@@ -401,7 +401,13 @@ async fn handle_play_phase(
                 .iter()
                 .map(|(position, score)| (*position as i32, *score))
                 .collect();
-            (is_win, landlord_position, settlement, player_scores, s.settlement_round)
+            (
+                is_win,
+                landlord_position,
+                settlement,
+                player_scores,
+                s.settlement_round,
+            )
         };
         dispatch.extend(dispatch_all(
             room_key,
@@ -880,23 +886,20 @@ pub(crate) fn start_game_loop(
             if state.lock().unwrap().stop_requested() {
                 break;
             }
-            let room_is_current = {
-                let room_service = room_service.lock().await;
-                room_matches_common(&room_service, &room_key, &expected_common)
-            };
-            if !room_is_current {
+            // 断线状态与 AWAY 入队在同一段服务锁内提交，避免重连通知先行。
+            let room_guard = room_service.lock().await;
+            if !room_matches_common(&room_guard, &room_key, &expected_common) {
                 break;
             }
 
             let disconnected_away_positions = {
                 let mut state = state.lock().unwrap();
+                if state.stop_requested() || state.players_snapshot().len() != 3 {
+                    break;
+                }
                 synchronize_disconnected_players(&mut state, &configs)
             };
             if !disconnected_away_positions.is_empty() {
-                let room_service = room_service.lock().await;
-                if !room_matches_common(&room_service, &room_key, &expected_common) {
-                    break;
-                }
                 let mut dispatch = Vec::new();
                 for position in disconnected_away_positions {
                     dispatch.extend(dispatch_all(
@@ -904,16 +907,16 @@ pub(crate) fn start_game_loop(
                         WsCode::AWAY as i32,
                         serde_json::to_value(WsPositionEvent {
                             position: position as i32,
-                            is_ai_takeover: room_service
+                            is_ai_takeover: room_guard
                                 .room_position_is_ai_takeover(&room_key, position),
                         })
                         .unwrap_or_default(),
-                        &room_service,
+                        &room_guard,
                     ));
                 }
-                drop(room_service);
                 send_dispatch(dispatch, &senders).await;
             }
+            drop(room_guard);
 
             let paused = { state.lock().unwrap().is_paused() };
             if paused {
@@ -1200,6 +1203,10 @@ fn turn_timeout(
 #[cfg(test)]
 #[path = "game_loop/coverage_tests.rs"]
 mod coverage_tests;
+
+#[cfg(test)]
+#[path = "game_loop/ordering_tests.rs"]
+mod ordering_tests;
 
 #[cfg(test)]
 mod tests {
