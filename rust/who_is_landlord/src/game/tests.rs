@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-fn request(
+pub(super) fn request(
     handler: &mut WhoIsLandlordHandler,
     service: &mut RoomService,
     session: u64,
@@ -19,7 +19,7 @@ fn request(
         handler.handle_game_request(service, session, request)
     }
 }
-fn response(dispatch: &Dispatch, route: i32, code: WsResponseCode) -> bool {
+pub(super) fn response(dispatch: &Dispatch, route: i32, code: WsResponseCode) -> bool {
     dispatch.messages.iter().any(|m| match &m.payload {
         OutboundPayload::Response(RequestResponse::WithData(r)) => {
             r.route == route && r.code as i32 == code as i32

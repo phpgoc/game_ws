@@ -38,17 +38,15 @@ struct Play {
 }
 
 #[cfg(feature = "official")]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PublicPlay {
     pub position: usize,
     pub cards: Vec<i32>,
     pub benchmark: Vec<i32>,
 }
 
-#[cfg(feature = "official")]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AutomaticTurn {
-    #[allow(dead_code)]
     pub revision: u64,
     pub position: usize,
     pub hand: Vec<i32>,
@@ -56,11 +54,11 @@ pub(crate) struct AutomaticTurn {
     pub self_is_landlord: bool,
     pub last_play_position: Option<usize>,
     pub last_play: Vec<i32>,
+    #[cfg(feature = "official")]
     pub play_history: Vec<PublicPlay>,
     pub intelligent: bool,
 }
 
-#[cfg(feature = "official")]
 impl AutomaticTurn {
     pub(crate) fn legal_play(&self, cards: &[i32]) -> bool {
         if cards.is_empty()
@@ -76,6 +74,7 @@ impl AutomaticTurn {
             || classify(&self.last_play).is_some_and(|previous| can_beat(combo, previous))
     }
 
+    #[cfg(feature = "official")]
     pub(crate) fn decide(&self) -> WhoIsLandlordAction {
         let mut ordered = self.hand.clone();
         ordered.sort_by_key(|card| (card_rank(*card), *card));
@@ -84,6 +83,26 @@ impl AutomaticTurn {
             .find(|card| self.legal_play(&[*card]))
             .map(|card| WhoIsLandlordAction::Play { cards: vec![card] })
             .unwrap_or(WhoIsLandlordAction::Pass)
+    }
+
+    pub(crate) fn calculate(&self) -> WhoIsLandlordAction {
+        #[cfg(feature = "official")]
+        if self.intelligent {
+            return crate::ai::choose_action(self);
+        }
+        self.basic_action()
+    }
+
+    pub(crate) fn basic_action(&self) -> WhoIsLandlordAction {
+        brain_action(&self.hand, &self.last_play)
+    }
+
+    pub(crate) fn accepts(&self, action: &WhoIsLandlordAction) -> bool {
+        match action {
+            WhoIsLandlordAction::Play { cards } => self.legal_play(cards),
+            WhoIsLandlordAction::Pass => !self.last_play.is_empty(),
+            WhoIsLandlordAction::SetAuto { .. } => false,
+        }
     }
 }
 
@@ -101,6 +120,7 @@ struct PlayerSlot {
 
 #[derive(Debug)]
 pub(crate) struct Room {
+    revision: u64,
     match_id: String,
     players: [PlayerSlot; PLAYER_COUNT],
     landlord_position: usize,
@@ -135,6 +155,7 @@ impl Room {
             }
         });
         Self {
+            revision: 0,
             match_id: id,
             players,
             landlord_position,
@@ -170,6 +191,9 @@ impl Room {
             player.automated = automated;
             player.intelligent = intelligent;
         }
+        if changed {
+            self.invalidate_automatic_turn();
+        }
         changed
     }
     pub(crate) fn apply(&mut self, position: usize, action: WhoIsLandlordAction) -> bool {
@@ -180,7 +204,10 @@ impl Room {
             if !cfg!(feature = "official") {
                 return false;
             }
-            self.players[position].prefer_ai = intelligent;
+            if self.players[position].prefer_ai != intelligent {
+                self.players[position].prefer_ai = intelligent;
+                self.invalidate_automatic_turn();
+            }
             return true;
         }
         if self.players[position].away
@@ -203,33 +230,76 @@ impl Room {
             _ => false,
         };
         if valid {
+            self.invalidate_automatic_turn();
             self.advance();
         }
         valid
     }
-    pub(crate) fn automatic_step(&mut self) -> bool {
+    pub(crate) fn invalidate_automatic_turn(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(crate) fn prepare_automatic_turn(&self) -> Option<AutomaticTurn> {
         if self.phase != WhoIsLandlordPhase::PLAY
             || (!self.players[self.current_position].away
                 && !self.players[self.current_position].automated)
         {
+            return None;
+        }
+        Some(self.automatic_turn(self.current_position))
+    }
+
+    pub(crate) fn is_current_automatic_turn(&self, turn: &AutomaticTurn) -> bool {
+        #[cfg(feature = "official")]
+        if self.history != turn.play_history {
             return false;
         }
-        let position = self.current_position;
-        let action = if self.players[position].intelligent {
-            smart_brain_action(self, position)
-        } else {
-            brain_action(self, position)
-        };
-        match action {
-            BrainAction::Play(cards) => {
-                Self::play_cards(self, position, cards);
-            }
-            BrainAction::Pass => {
-                Self::pass(self, position);
-            }
+        self.phase == WhoIsLandlordPhase::PLAY
+            && self.revision == turn.revision
+            && self.current_position == turn.position
+            && (self.players[turn.position].away || self.players[turn.position].automated)
+            && self.players[turn.position].intelligent == turn.intelligent
+            && self.players[turn.position].hand == turn.hand
+            && self
+                .players
+                .iter()
+                .map(|player| player.hand.len())
+                .eq(turn.hand_sizes)
+            && (self.landlord_position == turn.position) == turn.self_is_landlord
+            && self.last_play.as_ref().map(|play| play.position) == turn.last_play_position
+            && self
+                .last_play
+                .as_ref()
+                .map_or(&[][..], |play| play.cards.as_slice())
+                == turn.last_play
+    }
+
+    pub(crate) fn apply_automatic_action(
+        &mut self,
+        turn: &AutomaticTurn,
+        action: WhoIsLandlordAction,
+    ) -> bool {
+        if !self.is_current_automatic_turn(turn) || !turn.accepts(&action) {
+            return false;
         }
-        self.advance();
-        true
+        let applied = match action {
+            WhoIsLandlordAction::Play { cards } => Self::play_cards(self, turn.position, cards),
+            WhoIsLandlordAction::Pass => Self::pass(self, turn.position),
+            WhoIsLandlordAction::SetAuto { .. } => false,
+        };
+        if applied {
+            self.invalidate_automatic_turn();
+            self.advance();
+        }
+        applied
+    }
+
+    #[cfg(test)]
+    pub(crate) fn automatic_step(&mut self) -> bool {
+        let Some(turn) = self.prepare_automatic_turn() else {
+            return false;
+        };
+        self.apply_automatic_action(&turn, turn.calculate())
     }
     fn advance(&mut self) {
         if let Some(play) = &self.last_play
@@ -373,10 +443,9 @@ impl Room {
         }
     }
 
-    #[cfg(feature = "official")]
-    fn automatic_turn(&self, position: usize, intelligent: bool) -> AutomaticTurn {
+    fn automatic_turn(&self, position: usize) -> AutomaticTurn {
         AutomaticTurn {
-            revision: self.play_history_revision(),
+            revision: self.revision,
             position,
             hand: self.players[position].hand.clone(),
             hand_sizes: std::array::from_fn(|seat| self.players[seat].hand.len()),
@@ -387,61 +456,36 @@ impl Room {
                 .as_ref()
                 .map(|play| play.cards.clone())
                 .unwrap_or_default(),
+            #[cfg(feature = "official")]
             play_history: self.history.clone(),
-            intelligent,
+            intelligent: self.players[position].intelligent,
         }
     }
-
-    #[cfg(feature = "official")]
-    fn play_history_revision(&self) -> u64 {
-        self.history.len() as u64
-    }
-}
-
-#[derive(Debug)]
-enum BrainAction {
-    Play(Vec<i32>),
-    Pass,
 }
 
 type BrainCandidate = ((u8, i32, usize, Vec<i32>), Vec<i32>);
 
-/// 智能托管先尝试一次出完或直接接管当前牌权，再回退到规则正确的普通托管。
-/// 该策略只使用本座位手牌和已经公开的上一手牌，保持谁是地主的身份信息隔离。
-#[cfg(feature = "official")]
-fn smart_brain_action(room: &Room, position: usize) -> BrainAction {
-    match crate::ai::choose_action(&room.automatic_turn(position, true)) {
-        WhoIsLandlordAction::Play { cards } => BrainAction::Play(cards),
-        WhoIsLandlordAction::Pass => BrainAction::Pass,
-        WhoIsLandlordAction::SetAuto { .. } => brain_action(room, position),
-    }
-}
-
-#[cfg(not(feature = "official"))]
-fn smart_brain_action(room: &Room, position: usize) -> BrainAction {
-    brain_action(room, position)
-}
-
 /// 为托管座位选择当前阶段可执行的基础 AI 动作。
-fn brain_action(room: &Room, position: usize) -> BrainAction {
-    let hand = &room.players[position].hand;
-    if room.last_play.is_none() {
+fn brain_action(hand: &[i32], last_play: &[i32]) -> WhoIsLandlordAction {
+    if last_play.is_empty() {
         return hand
             .iter()
             .min_by_key(|card| (card_rank(**card), **card))
             .copied()
-            .map(|card| BrainAction::Play(vec![card]))
-            .unwrap_or(BrainAction::Pass);
+            .map(|card| WhoIsLandlordAction::Play { cards: vec![card] })
+            .unwrap_or(WhoIsLandlordAction::Pass);
     }
-    let previous_play = room.last_play.as_ref().expect("checked above");
-    if previous_play.combo.kind == ComboKind::Rocket {
-        return BrainAction::Pass;
+    let Some(previous) = classify(last_play) else {
+        return WhoIsLandlordAction::Pass;
+    };
+    if previous.kind == ComboKind::Rocket {
+        return WhoIsLandlordAction::Pass;
     }
 
-    let mut sizes = vec![previous_play.cards.len(), 4, 2];
+    let mut sizes = vec![last_play.len(), 4, 2];
     sizes.sort_unstable();
     sizes.dedup();
-    let mut ordered_hand = hand.clone();
+    let mut ordered_hand = hand.to_vec();
     ordered_hand.sort_by_key(|card| (card_rank(*card), *card));
     let upper_mask = 1_u32 << ordered_hand.len();
     let mut best: Option<BrainCandidate> = None;
@@ -459,12 +503,12 @@ fn brain_action(room: &Room, position: usize) -> BrainAction {
             let Some(combo) = classify(&cards) else {
                 continue;
             };
-            if !can_beat(combo, previous_play.combo) {
+            if !can_beat(combo, previous) {
                 continue;
             }
             let fallback_tier = match combo.kind {
                 ComboKind::Rocket => 2,
-                ComboKind::Bomb if previous_play.combo.kind != ComboKind::Bomb => 1,
+                ComboKind::Bomb if previous.kind != ComboKind::Bomb => 1,
                 _ => 0,
             };
             let key = (fallback_tier, combo.main_rank, cards.len(), cards.clone());
@@ -474,8 +518,8 @@ fn brain_action(room: &Room, position: usize) -> BrainAction {
         }
     }
 
-    best.map(|(_, cards)| BrainAction::Play(cards))
-        .unwrap_or(BrainAction::Pass)
+    best.map(|(_, cards)| WhoIsLandlordAction::Play { cards })
+        .unwrap_or(WhoIsLandlordAction::Pass)
 }
 
 /// 过滤无效和重复牌后按固定顺序整理牌列表。

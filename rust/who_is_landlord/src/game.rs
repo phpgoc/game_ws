@@ -4,12 +4,14 @@ use share_type_public::games::who_is_landlord::*;
 use share_type_public::{CommonEvent, GameId, Routes, WsCode, WsResponseCode};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use ws_common::{
     ClientRequest, CommonGameState, Delivery, Dispatch, GameHandler, GameSettings, GameState,
     OutboundPayload, RequestResponse, RoomService, SessionId, SessionSenders, SharedGameState,
 };
+
+mod automatic;
+use automatic::start_loop;
 
 type RoundHandle = Arc<Mutex<Round>>;
 type Registry = Arc<Mutex<HashMap<String, RoundHandle>>>;
@@ -17,6 +19,19 @@ struct Round {
     core: Room,
     settled: bool,
     base: Arc<Mutex<CommonGameState>>,
+    observed_paused: bool,
+    snapshot_pending: bool,
+}
+impl Round {
+    fn sync_presence(&mut self, common: &CommonGameState) -> bool {
+        if self.observed_paused != common.paused {
+            self.observed_paused = common.paused;
+            self.core.invalidate_automatic_turn();
+        }
+        let changed = self.core.sync_presence(common);
+        self.snapshot_pending |= changed;
+        changed
+    }
 }
 struct RunningState {
     common: Arc<Mutex<CommonGameState>>,
@@ -44,7 +59,7 @@ fn event<T: serde::Serialize>(dispatch: &mut Dispatch, recipient: SessionId, cod
         }),
     });
 }
-fn snapshot(service: &RoomService, key: &str, round: &Round, dispatch: &mut Dispatch) {
+fn snapshot(service: &RoomService, key: &str, round: &mut Round, dispatch: &mut Dispatch) {
     for position in 0..3 {
         let state = round.core.state_for(position);
         for recipient in service.connected_session_ids_for_position(key, position) {
@@ -56,6 +71,7 @@ fn snapshot(service: &RoomService, key: &str, round: &Round, dispatch: &mut Disp
             );
         }
     }
+    round.snapshot_pending = false;
 }
 fn settle(service: &RoomService, key: &str, round: &mut Round) {
     if round.core.phase == WhoIsLandlordPhase::SETTLEMENT && !round.settled {
@@ -168,6 +184,8 @@ impl WhoIsLandlordHandler {
             core,
             settled: false,
             base: Arc::clone(&common),
+            observed_paused: common.lock().unwrap().paused,
+            snapshot_pending: false,
         }));
         service.set_room_game_state(
             &key,
@@ -185,8 +203,8 @@ impl WhoIsLandlordHandler {
         service.broadcast_connected(&key, WsCode::START as i32, (), &mut dispatch);
         {
             let mut round = round.lock().unwrap();
-            round.core.sync_presence(&common.lock().unwrap());
-            snapshot(service, &key, &round, &mut dispatch);
+            round.sync_presence(&common.lock().unwrap());
+            snapshot(service, &key, &mut round, &mut dispatch);
         }
         if let (Some(service), Some(senders)) = (&self.service, &self.senders) {
             start_loop(
@@ -270,7 +288,7 @@ impl GameHandler for WhoIsLandlordHandler {
                     WsResponseCode::NO_PERMISSION,
                 );
             }
-            round.core.sync_presence(&base);
+            round.sync_presence(&base);
         }
         if !round.core.apply(position, action.action) {
             return service.error_response(session, request.route, WsResponseCode::NOT_IN_RANGE);
@@ -278,7 +296,7 @@ impl GameHandler for WhoIsLandlordHandler {
         let mut dispatch = Dispatch::default();
         service.push_ok_response(&mut dispatch, session, request.route);
         settle(service, &key, &mut round);
-        snapshot(service, &key, &round, &mut dispatch);
+        snapshot(service, &key, &mut round, &mut dispatch);
         dispatch
     }
     fn after_common_request(
@@ -330,67 +348,10 @@ impl GameHandler for WhoIsLandlordHandler {
             return;
         };
         let mut round = round_handle.lock().unwrap();
-        round.core.sync_presence(&base.lock().unwrap());
-        snapshot(service, &key, &round, dispatch);
+        round.sync_presence(&base.lock().unwrap());
+        snapshot(service, &key, &mut round, dispatch);
     }
 }
-fn start_loop(
-    key: String,
-    common: Arc<Mutex<CommonGameState>>,
-    round: RoundHandle,
-    service: Arc<AsyncMutex<RoomService>>,
-    senders: SessionSenders,
-    states: Registry,
-) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            let mut service = service.lock().await;
-            let same = service
-                .room_common_state(&key)
-                .is_some_and(|b| Arc::ptr_eq(&b, &common));
-            if !same {
-                break;
-            }
-            let (stop, paused) = {
-                let base = common.lock().unwrap();
-                (base.stop_requested, base.paused)
-            };
-            let mut dispatch = Dispatch::default();
-            if stop {
-                service.clear_room_game_state_if_same(&key, &common);
-                service.broadcast_connected(&key, WsCode::GAME_OVER as i32, (), &mut dispatch);
-            } else if !paused {
-                let mut round = round.lock().unwrap();
-                let presence = round.core.sync_presence(&common.lock().unwrap());
-                let acted = round.core.automatic_step();
-                settle(&service, &key, &mut round);
-                if presence || acted {
-                    snapshot(&service, &key, &round, &mut dispatch);
-                }
-            }
-            drop(service);
-            {
-                let senders = senders.lock().await;
-                for delivery in dispatch.messages {
-                    if let Some(sender) = senders.get(&delivery.recipient)
-                        && let Ok(frame) = ws_common::to_text_message(&delivery.payload)
-                    {
-                        let _ = sender.send(frame);
-                    }
-                }
-            }
-            if stop {
-                break;
-            }
-        }
-        let mut states = states.lock().unwrap();
-        if states.get(&key).is_some_and(|r| Arc::ptr_eq(r, &round)) {
-            states.remove(&key);
-        }
-    });
-}
-
 #[cfg(test)]
 #[path = "game/tests.rs"]
 mod tests;

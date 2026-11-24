@@ -100,6 +100,81 @@ fn full_takeover_finishes_and_settlement_is_zero_sum() {
             .all(|p| p.role != WhoIsLandlordRole::UNKNOWN)
     );
 }
+
+#[test]
+fn automatic_results_are_validated_and_applied_at_most_once() {
+    let mut room = room();
+    let position = room.current_position;
+    room.players[position].away = true;
+    let turn = room.prepare_automatic_turn().unwrap();
+    let missing = (1..=54).find(|card| !turn.hand.contains(card)).unwrap();
+    for action in [
+        WhoIsLandlordAction::Pass,
+        WhoIsLandlordAction::SetAuto { intelligent: true },
+        WhoIsLandlordAction::Play {
+            cards: vec![missing],
+        },
+        WhoIsLandlordAction::Play {
+            cards: vec![turn.hand[0], turn.hand[0]],
+        },
+    ] {
+        assert!(!room.apply_automatic_action(&turn, action));
+        assert!(room.is_current_automatic_turn(&turn));
+        assert_eq!(room.players[position].hand, turn.hand);
+    }
+    let action = turn.basic_action();
+    assert!(room.apply_automatic_action(&turn, action.clone()));
+    assert!(!room.apply_automatic_action(&turn, action));
+    assert_eq!(room.players[position].hand.len(), 17);
+}
+
+#[test]
+fn returning_to_the_same_presence_still_invalidates_the_old_turn() {
+    let mut room = room();
+    let position = room.current_position;
+    let mut common = ws_common::CommonGameState::new();
+    for seat in 0..3 {
+        common
+            .players
+            .insert(seat, (seat as u64 + 1, format!("p{seat}")));
+    }
+    common.away_positions.insert(position);
+    room.sync_presence(&common);
+    let turn = room.prepare_automatic_turn().unwrap();
+    common.away_positions.remove(&position);
+    room.sync_presence(&common);
+    common.away_positions.insert(position);
+    room.sync_presence(&common);
+    let current = room.prepare_automatic_turn().unwrap();
+    assert_eq!(current.hand, turn.hand);
+    assert_eq!(current.position, turn.position);
+    assert_ne!(current.revision, turn.revision);
+    assert!(!room.is_current_automatic_turn(&turn));
+}
+
+#[cfg(feature = "official")]
+#[test]
+fn full_intelligent_takeover_finishes_with_eighteen_card_rules() {
+    for seed in 0..4 {
+        let mut room = Room::new(
+            "smart".into(),
+            ["A".into(), "B".into(), "C".into()],
+            &mut StdRng::seed_from_u64(seed),
+        );
+        for player in &mut room.players {
+            player.automated = true;
+            player.intelligent = true;
+            assert_eq!(player.hand.len(), 18);
+        }
+        let mut steps = 0;
+        while room.automatic_step() {
+            steps += 1;
+            assert!(steps <= 216);
+        }
+        assert_eq!(room.phase, WhoIsLandlordPhase::SETTLEMENT);
+        assert_eq!(room.scores.iter().sum::<i32>(), 0);
+    }
+}
 #[test]
 fn bombs_and_rockets_double_scores_for_both_sides() {
     for (cards, winner, scores) in [
@@ -145,7 +220,10 @@ fn brain_plays_a_higher_straight_instead_of_passing() {
         combo: classify(&[1, 2, 3, 4, 5]).unwrap(),
     });
 
-    let BrainAction::Play(cards) = brain_action(room, 1) else {
+    let WhoIsLandlordAction::Play { cards } = brain_action(
+        &room.players[1].hand,
+        &room.last_play.as_ref().unwrap().cards,
+    ) else {
         panic!("brain should answer a beatable straight");
     };
     let combo = classify(&cards).expect("legal brain cards");
