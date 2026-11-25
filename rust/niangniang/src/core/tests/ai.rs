@@ -2,6 +2,29 @@ use super::*;
 use crate::ai_input::PublicTurn;
 use std::time::Instant;
 
+impl Clone for Room {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            players: self.players.clone(),
+            phase: self.phase,
+            decks: self.decks,
+            round: self.round,
+            dealer: self.dealer,
+            levels: self.levels,
+            level: self.level,
+            current: self.current,
+            last: self.last.clone(),
+            passed: self.passed.clone(),
+            finished: self.finished.clone(),
+            tributes: self.tributes.clone(),
+            result: self.result.clone(),
+            winner: self.winner,
+            history: self.history.clone(),
+        }
+    }
+}
+
 // 2026-10-23 改进前的策略副本，不调用被评估的新智能入口。
 fn legacy(r: &Room, p: usize) -> NiangniangAction {
     let mut groups = BTreeMap::<i32, Vec<i32>>::new();
@@ -351,8 +374,16 @@ enum Opponent {
 #[test]
 #[ignore = "开发诊断：查看配对退步的首个分歧，只打印当事人可见信息"]
 fn audit_first_changed_losing_prefixes() {
+    let first: u64 = std::env::var("NIANGNIANG_AUDIT_FIRST_SEED")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(10000);
+    let count: u64 = std::env::var("NIANGNIANG_AUDIT_SEEDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(128);
     let mut shown = 0;
-    for seed in 10000..10128 {
+    for seed in first..first.saturating_add(count) {
         let (old, _) = round(seed, 1, 0, seed as usize % 4, Opponent::Basic, false, false);
         let (new, _) = round(seed, 1, 0, seed as usize % 4, Opponent::Basic, false, true);
         if old.winning_team != 0 || new.winning_team == 0 {
@@ -382,8 +413,12 @@ fn audit_first_changed_losing_prefixes() {
                 let new = r.choose(p, true);
                 if old != new {
                     println!(
-                        "seed={seed} step={step} seat={p} level={} hand={:?} counts={:?} last={:?} finished={:?} old={:?} new={:?}",
+                        "seed={seed} step={step} seat={p} dealer={} decks={} levels={:?} level={} hand_ids={:?} hand_ranks={:?} counts={:?} last={:?} passed={:?} finished={:?} public_history={:?} old={:?} new={:?}",
+                        r.dealer,
+                        r.decks,
+                        r.levels,
                         r.level,
+                        r.players[p].hand,
                         r.players[p]
                             .hand
                             .iter()
@@ -392,7 +427,9 @@ fn audit_first_changed_losing_prefixes() {
                             .collect::<Vec<_>>(),
                         r.players.iter().map(|p| p.hand.len()).collect::<Vec<_>>(),
                         r.last.as_ref().map(|(p, c)| (p, rank(c[0]), c.len())),
+                        r.passed,
                         r.finished,
+                        r.history,
                         normalized(old),
                         normalized(new)
                     );
@@ -406,6 +443,238 @@ fn audit_first_changed_losing_prefixes() {
             break;
         }
     }
+}
+
+fn finish_placement_candidates(r: &Room, p: usize) -> Vec<NiangniangAction> {
+    let mut groups = BTreeMap::<i32, Vec<i32>>::new();
+    for &card in &r.players[p].hand {
+        groups
+            .entry(strength(card, r.level))
+            .or_default()
+            .push(card);
+    }
+    let Some((_, previous)) = &r.last else {
+        return groups
+            .values()
+            .flat_map(|group| {
+                (1..=group.len()).map(|count| NiangniangAction::Play {
+                    cards: group[..count].to_vec(),
+                })
+            })
+            .collect();
+    };
+    let needed = previous.len();
+    let previous_strength = strength(previous[0], r.level);
+    std::iter::once(NiangniangAction::Pass)
+        .chain(groups.into_iter().filter_map(|(rank, group)| {
+            (rank > previous_strength && group.len() >= needed).then(|| NiangniangAction::Play {
+                cards: group[..needed].to_vec(),
+            })
+        }))
+        .collect()
+}
+
+fn finish_placement_continuation(
+    mut r: Room,
+    p: usize,
+    first_action: NiangniangAction,
+    placement_update: bool,
+) -> NiangniangRoundResult {
+    assert!(
+        r.apply_turn(p, first_action),
+        "diagnostic action must be legal"
+    );
+    for _ in 0..1000 {
+        if r.phase != NiangniangPhase::PLAY {
+            return r.result.expect("the round must have ended");
+        }
+        let current = r.current;
+        let action = if current.is_multiple_of(2) {
+            let observation = r.ai_observation(current);
+            let action = if placement_update {
+                crate::ai::choose(&observation)
+            } else {
+                crate::ai::choose_before_placement_update(&observation)
+            };
+            action.expect("valid public observation")
+        } else {
+            r.choose(current, false)
+        };
+        assert!(r.apply_turn(current, action), "continuation must be legal");
+    }
+    panic!("finish placement continuation did not terminate");
+}
+
+fn finish_placement_utility(result: &NiangniangRoundResult, team: usize) -> (i32, i32) {
+    let team_won = result.winning_team as usize == team;
+    (
+        i32::from(team_won),
+        if team_won {
+            result.tribute_count
+        } else {
+            -result.tribute_count
+        },
+    )
+}
+
+#[test]
+#[ignore = "诊断首名确定后的公开决策前缀，并用真实裁判比较合法首步续局"]
+fn audit_finish_placement_prefixes() {
+    let first: u64 = std::env::var("NIANGNIANG_AUDIT_FIRST_SEED")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(10000);
+    let count: u64 = std::env::var("NIANGNIANG_AUDIT_SEEDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(512);
+    let maximum_reports: usize = std::env::var("NIANGNIANG_AUDIT_REPORTS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(4);
+    let mut reports = 0;
+    for seed in first..first.saturating_add(count) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut r = Room::new(
+            "finish-placement-audit".into(),
+            std::array::from_fn(|p| format!("p{p}")),
+            1,
+            &mut rng,
+        );
+        r.dealer = seed as usize % 4;
+        r.levels = [3 + (seed % 12) as i32, 3 + (seed / 12 % 12) as i32];
+        r.deal(&mut rng);
+        for step in 0..1000 {
+            if r.phase != NiangniangPhase::PLAY {
+                break;
+            }
+            let p = r.current;
+            if !r.finished.is_empty() && p.is_multiple_of(2) {
+                let selected =
+                    crate::ai::choose(&r.ai_observation(p)).expect("valid public observation");
+                let selected_result =
+                    finish_placement_continuation(r.clone(), p, selected.clone(), true);
+                let selected_utility = finish_placement_utility(&selected_result, 0);
+                for alternative in finish_placement_candidates(&r, p) {
+                    if alternative == selected {
+                        continue;
+                    }
+                    let alternative_result =
+                        finish_placement_continuation(r.clone(), p, alternative.clone(), true);
+                    if finish_placement_utility(&alternative_result, 0) > selected_utility {
+                        println!(
+                            "finish-placement-regret seed={seed} step={step} dealer={} levels={:?} level={} public_state={:?} public_history={:?} selected={selected:?} selected_result={selected_result:?} alternative={alternative:?} alternative_result={alternative_result:?}",
+                            r.dealer,
+                            r.levels,
+                            r.level,
+                            r.state_for(p),
+                            r.history
+                        );
+                        reports += 1;
+                        break;
+                    }
+                }
+                if reports >= maximum_reports {
+                    return;
+                }
+            }
+            let action = if p.is_multiple_of(2) {
+                crate::ai::choose(&r.ai_observation(p)).expect("valid public observation")
+            } else {
+                r.choose(p, false)
+            };
+            assert!(r.apply_turn(p, action), "seed={seed}, step={step}");
+        }
+    }
+    println!(
+        "finish-placement-regret reports={reports} seeds={first}..{}",
+        first.saturating_add(count)
+    );
+}
+
+#[test]
+fn finish_placement_preserves_a_control_group_for_the_next_team_place() {
+    let seed = 10000;
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut r = Room::new(
+        "finish-placement-regression".into(),
+        std::array::from_fn(|p| format!("p{p}")),
+        1,
+        &mut rng,
+    );
+    r.dealer = seed as usize % 4;
+    r.levels = [3 + (seed % 12) as i32, 3 + (seed / 12 % 12) as i32];
+    r.deal(&mut rng);
+
+    for step in 0..1000 {
+        let p = r.current;
+        if step == 61 {
+            assert_eq!(r.finished, [0]);
+            assert_eq!(p, 2);
+            let old = crate::ai::choose_before_placement_update(&r.ai_observation(p)).unwrap();
+            let improved = crate::ai::choose(&r.ai_observation(p)).unwrap();
+            assert_eq!(normalized(old.clone()), Some((10, 3)));
+            assert_eq!(improved, old);
+            let old_result = finish_placement_continuation(r.clone(), p, old, false);
+            let improved_result = finish_placement_continuation(r.clone(), p, improved, true);
+            assert_eq!(old_result.winning_team, improved_result.winning_team);
+            assert_eq!(old_result.finish_order, [0, 3, 1, 2]);
+            assert_eq!(old_result.tribute_count, 0);
+            assert_eq!(improved_result.finish_order, old_result.finish_order);
+            assert_eq!(improved_result.tribute_count, old_result.tribute_count);
+            return;
+        }
+        let action = if p.is_multiple_of(2) {
+            crate::ai::choose_before_placement_update(&r.ai_observation(p)).unwrap()
+        } else {
+            r.choose(p, false)
+        };
+        assert!(r.apply_turn(p, action), "seed={seed}, step={step}");
+    }
+    panic!("seed={seed} did not reach the audited finish-placement prefix");
+}
+
+#[test]
+fn finish_placement_spends_a_higher_card_to_block_a_waiting_one_card_opponent() {
+    let seed = 60004;
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut r = Room::new(
+        "finish-placement-short-opponent".into(),
+        std::array::from_fn(|p| format!("p{p}")),
+        1,
+        &mut rng,
+    );
+    r.dealer = seed as usize % 4;
+    r.levels = [3 + (seed % 12) as i32, 3 + (seed / 12 % 12) as i32];
+    r.deal(&mut rng);
+
+    for step in 0..1000 {
+        let p = r.current;
+        if step == 76 {
+            assert_eq!(r.finished, [2]);
+            assert_eq!(p, 0);
+            assert_eq!(r.passed, [3]);
+            assert_eq!(r.players[1].hand.len(), 1);
+            let old = crate::ai::choose_before_placement_update(&r.ai_observation(p)).unwrap();
+            let improved = crate::ai::choose(&r.ai_observation(p)).unwrap();
+            assert_eq!(normalized(old.clone()), Some((12, 1)));
+            assert_eq!(normalized(improved.clone()), Some((7, 1)));
+            let old_result = finish_placement_continuation(r.clone(), p, old, false);
+            let improved_result = finish_placement_continuation(r.clone(), p, improved, true);
+            assert_eq!(old_result.finish_order, [2, 1, 0]);
+            assert_eq!(old_result.tribute_count, 1);
+            assert_eq!(improved_result.finish_order, [2, 0]);
+            assert_eq!(improved_result.tribute_count, 2);
+            return;
+        }
+        let action = if p.is_multiple_of(2) {
+            crate::ai::choose_before_placement_update(&r.ai_observation(p)).unwrap()
+        } else {
+            r.choose(p, false)
+        };
+        assert!(r.apply_turn(p, action), "seed={seed}, step={step}");
+    }
+    panic!("seed={seed} did not reach the audited finish-placement prefix");
 }
 
 fn round(
@@ -577,5 +846,133 @@ fn evaluate_public_counting_matches() {
     println!(
         "NIANGNIANG_AI_MATCH_REPORT={}",
         serde_json::json!({"first_seed":first,"independent_shuffle_seeds":count,"rows":rows})
+    );
+}
+
+fn match_with_finish_placement_strategy(
+    seed: u64,
+    decks: i32,
+    team: usize,
+    dealer: usize,
+    opponent: Opponent,
+    mixed: bool,
+    placement_update: bool,
+) -> (bool, NiangniangRoundResult, Vec<u128>) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut r = Room::new(
+        "finish-placement-match-evaluation".into(),
+        std::array::from_fn(|p| format!("p{p}")),
+        decks,
+        &mut rng,
+    );
+    r.dealer = dealer;
+    r.levels = [3, 3];
+    r.deal(&mut rng);
+    let mut elapsed = Vec::new();
+    let mut actions = 0;
+    while r.phase != NiangniangPhase::MATCH_OVER {
+        assert!(actions < 30000, "nonterminating match seed={seed}");
+        if r.phase == NiangniangPhase::ROUND_OVER {
+            assert!(r.next_round(&mut rng));
+            continue;
+        }
+        let p = r.current;
+        let action = if p % 2 == team {
+            if mixed && p == team + 2 {
+                r.choose(p, false)
+            } else {
+                let start = Instant::now();
+                let observation = r.ai_observation(p);
+                let action = if placement_update {
+                    crate::ai::choose(&observation)
+                } else {
+                    crate::ai::choose_before_placement_update(&observation)
+                }
+                .expect("valid public observation during complete match");
+                elapsed.push(start.elapsed().as_nanos());
+                action
+            }
+        } else {
+            match opponent {
+                Opponent::Basic => r.choose(p, false),
+                Opponent::Legacy => legacy(&r, p),
+                Opponent::High => high_cover(&r, p),
+            }
+        };
+        assert!(r.apply_turn(p, action), "seed={seed}, step={actions}");
+        actions += 1;
+    }
+    (
+        r.winner == Some(team),
+        r.result.expect("terminal match has a final round result"),
+        elapsed,
+    )
+}
+
+#[test]
+#[ignore = "release 下评估第一名后的出牌修复，使用独立配对种子"]
+fn evaluate_finish_placement_update_matches() {
+    let first: u64 = std::env::var("NIANGNIANG_AI_FIRST_SEED")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(60000);
+    let count: u64 = std::env::var("NIANGNIANG_AI_SEEDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(32);
+    let mut rows = Vec::new();
+    let mut elapsed = Vec::new();
+    for decks in 1..=2 {
+        for opponent in [Opponent::Basic, Opponent::Legacy, Opponent::High] {
+            for mixed in [false, true] {
+                let mut wins = [0; 2];
+                let mut placements = [[0; 3]; 2];
+                let mut flips = [0; 2];
+                for seed in first..first.saturating_add(count) {
+                    for team in 0..2 {
+                        let dealer = (seed as usize + team) % 4;
+                        let old = match_with_finish_placement_strategy(
+                            seed, decks, team, dealer, opponent, mixed, false,
+                        );
+                        let new = match_with_finish_placement_strategy(
+                            seed, decks, team, dealer, opponent, mixed, true,
+                        );
+                        elapsed.extend(old.2.iter().copied());
+                        elapsed.extend(new.2.iter().copied());
+                        for (version, (won, result, _)) in [&old, &new].into_iter().enumerate() {
+                            if *won {
+                                wins[version] += 1;
+                                placements[version][(2 - result.tribute_count) as usize] += 1;
+                            }
+                        }
+                        flips[0] += usize::from(!old.0 && new.0);
+                        flips[1] += usize::from(old.0 && !new.0);
+                    }
+                }
+                rows.push(serde_json::json!({
+                    "decks": decks,
+                    "opponent": format!("{opponent:?}"),
+                    "mixed_basic_partner": mixed,
+                    "matches_per_version": count * 2,
+                    "wins_before_after": wins,
+                    "winning_team_12_13_14_before_after": placements,
+                    "loss_to_win_win_to_loss": flips,
+                }));
+            }
+        }
+    }
+    elapsed.sort_unstable();
+    println!(
+        "NIANGNIANG_FINISH_PLACEMENT_REPORT={}",
+        serde_json::json!({
+            "first_seed": first,
+            "independent_shuffle_seeds": count,
+            "rows": rows,
+            "decision_count": elapsed.len(),
+            "mean_us": elapsed.iter().sum::<u128>() as f64 / elapsed.len() as f64 / 1000.0,
+            "p95_us": elapsed[elapsed.len() * 95 / 100] as f64 / 1000.0,
+            "p99_us": elapsed[elapsed.len() * 99 / 100] as f64 / 1000.0,
+            "max_us": elapsed.last().copied().unwrap_or_default() as f64 / 1000.0,
+        })
     );
 }
