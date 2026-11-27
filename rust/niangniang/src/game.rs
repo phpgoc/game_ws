@@ -4,6 +4,7 @@ use share_type_public::games::niangniang::*;
 use share_type_public::{CommonEvent, GameId, Routes, WsCode, WsResponseCode};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+#[cfg(test)]
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use ws_common::{
@@ -13,10 +14,24 @@ use ws_common::{
 
 type RoundHandle = Arc<Mutex<Round>>;
 type Registry = Arc<Mutex<HashMap<String, RoundHandle>>>;
+mod automatic;
+use automatic::start_loop;
+
 struct Round {
     core: Room,
     settled: bool,
     base: Arc<Mutex<CommonGameState>>,
+    observed_paused: bool,
+    snapshot_pending: bool,
+}
+impl Round {
+    fn sync_presence(&mut self, common: &CommonGameState) {
+        if self.observed_paused != common.paused {
+            self.observed_paused = common.paused;
+            self.core.invalidate_automatic_turn();
+        }
+        self.snapshot_pending |= self.core.sync_presence(common);
+    }
 }
 struct RunningState {
     common: Arc<Mutex<CommonGameState>>,
@@ -44,7 +59,8 @@ fn event<T: serde::Serialize>(dispatch: &mut Dispatch, recipient: SessionId, cod
         }),
     });
 }
-fn snapshot(service: &RoomService, key: &str, round: &Round, dispatch: &mut Dispatch) {
+fn snapshot(service: &RoomService, key: &str, round: &mut Round, dispatch: &mut Dispatch) {
+    round.snapshot_pending = false;
     for position in 0..4 {
         let state = round.core.state_for(position);
         for recipient in service.connected_session_ids_for_position(key, position) {
@@ -154,11 +170,11 @@ impl NiangniangHandler {
         if let Some(round) = self.state(&key) {
             let mut round = round.lock().unwrap();
             if round.core.next_round(&mut rand::rng()) {
-                round.core.sync_presence(&common.lock().unwrap());
+                round.sync_presence(&common.lock().unwrap());
                 let mut dispatch = Dispatch::default();
                 service.push_ok_response(&mut dispatch, session, route);
                 service.broadcast_connected(&key, WsCode::START as i32, (), &mut dispatch);
-                snapshot(service, &key, &round, &mut dispatch);
+                snapshot(service, &key, &mut round, &mut dispatch);
                 return dispatch;
             }
         }
@@ -180,6 +196,8 @@ impl NiangniangHandler {
             core,
             settled: false,
             base: Arc::clone(&common),
+            observed_paused: false,
+            snapshot_pending: false,
         }));
         service.set_room_game_state(
             &key,
@@ -197,8 +215,8 @@ impl NiangniangHandler {
         service.broadcast_connected(&key, WsCode::START as i32, (), &mut dispatch);
         {
             let mut round = round.lock().unwrap();
-            round.core.sync_presence(&common.lock().unwrap());
-            snapshot(service, &key, &round, &mut dispatch);
+            round.sync_presence(&common.lock().unwrap());
+            snapshot(service, &key, &mut round, &mut dispatch);
         }
         if let (Some(service), Some(senders)) = (&self.service, &self.senders) {
             start_loop(
@@ -289,14 +307,14 @@ impl GameHandler for NiangniangHandler {
         };
         {
             let base = common.lock().unwrap();
-            if base.paused || base.stop_requested {
+            if !Arc::ptr_eq(&common, &round.base) || base.paused || base.stop_requested {
                 return service.error_response(
                     session,
                     request.route,
                     WsResponseCode::NO_PERMISSION,
                 );
             }
-            round.core.sync_presence(&base);
+            round.sync_presence(&base);
         }
         if !round.core.apply(position, action.action) {
             return service.error_response(session, request.route, WsResponseCode::NOT_IN_RANGE);
@@ -304,7 +322,7 @@ impl GameHandler for NiangniangHandler {
         let mut dispatch = Dispatch::default();
         service.push_ok_response(&mut dispatch, session, request.route);
         settle(service, &key, &mut round);
-        snapshot(service, &key, &round, &mut dispatch);
+        snapshot(service, &key, &mut round, &mut dispatch);
         dispatch
     }
     fn after_common_request(
@@ -373,82 +391,10 @@ impl GameHandler for NiangniangHandler {
             service.broadcast_connected(&key, WsCode::GAME_OVER as i32, (), dispatch);
             return;
         }
-        round.core.sync_presence(&base.lock().unwrap());
-        snapshot(service, &key, &round, dispatch);
+        round.sync_presence(&base.lock().unwrap());
+        snapshot(service, &key, &mut round, dispatch);
     }
 }
-fn start_loop(
-    key: String,
-    common: Arc<Mutex<CommonGameState>>,
-    round: RoundHandle,
-    room_service: Arc<AsyncMutex<RoomService>>,
-    senders: SessionSenders,
-    states: Registry,
-) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            let mut service = room_service.lock().await;
-            if !states
-                .lock()
-                .unwrap()
-                .get(&key)
-                .is_some_and(|r| Arc::ptr_eq(r, &round))
-            {
-                break;
-            }
-            if !service
-                .room_common_state(&key)
-                .is_some_and(|b| Arc::ptr_eq(&b, &common))
-            {
-                break;
-            }
-            let (stop, paused) = {
-                let base = common.lock().unwrap();
-                (base.stop_requested, base.paused)
-            };
-            let mut dispatch = Dispatch::default();
-            if stop {
-                service.clear_room_game_state_if_same(&key, &common);
-                service.broadcast_connected(&key, WsCode::GAME_OVER as i32, (), &mut dispatch);
-            } else if !paused {
-                let mut round = round.lock().unwrap();
-                let presence = round.core.sync_presence(&common.lock().unwrap());
-                let action = round.core.automatic_step();
-                if action {
-                    settle(&mut service, &key, &mut round);
-                }
-                if presence || action {
-                    snapshot(&service, &key, &round, &mut dispatch);
-                }
-            }
-            deliver(&senders, dispatch).await;
-            drop(service);
-            if stop {
-                break;
-            }
-        }
-        let mut states = states.lock().unwrap();
-        if states.get(&key).is_some_and(|r| Arc::ptr_eq(r, &round)) {
-            states.remove(&key);
-        }
-    });
-}
-
-async fn deliver(senders: &SessionSenders, dispatch: Dispatch) {
-    if dispatch.messages.is_empty() {
-        return;
-    }
-    let senders = senders.lock().await;
-    for delivery in dispatch.messages {
-        if let Some(sender) = senders.get(&delivery.recipient)
-            && let Ok(frame) = ws_common::to_text_message(&delivery.payload)
-        {
-            let _ = sender.send(frame);
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "game/tests.rs"]
 mod tests;

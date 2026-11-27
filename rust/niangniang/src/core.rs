@@ -1,6 +1,8 @@
 use rand::seq::SliceRandom;
 use share_type_public::games::niangniang::*;
-use std::collections::BTreeMap;
+
+mod automatic;
+pub(crate) use automatic::{AutomaticTurn, TurnToken};
 
 #[derive(Debug, Clone)]
 struct Player {
@@ -28,6 +30,7 @@ pub(crate) struct Room {
     tributes: Vec<NiangniangTribute>,
     result: Option<NiangniangRoundResult>,
     winner: Option<usize>,
+    turn_revision: u64,
     #[cfg(feature = "official")]
     history: Vec<crate::ai_input::PublicTurn>,
 }
@@ -51,6 +54,17 @@ fn strength(card: i32, level: i32) -> i32 {
         r
     }
 }
+
+fn legal_play(cards: &[i32], hand: &[i32], level: i32, previous: &[i32]) -> bool {
+    !cards.is_empty()
+        && cards.iter().enumerate().all(|(i, card)| {
+            hand.contains(card) && rank(*card) == rank(cards[0]) && !cards[..i].contains(card)
+        })
+        && (previous.is_empty()
+            || (cards.len() == previous.len()
+                && strength(cards[0], level) > strength(previous[0], level)))
+}
+
 impl Room {
     pub(crate) fn new<R: rand::Rng + ?Sized>(
         id: String,
@@ -81,6 +95,7 @@ impl Room {
             tributes: Vec::new(),
             result: None,
             winner: None,
+            turn_revision: 0,
             #[cfg(feature = "official")]
             history: Vec::new(),
         };
@@ -88,6 +103,7 @@ impl Room {
         room
     }
     fn deal<R: rand::Rng + ?Sized>(&mut self, rng: &mut R) {
+        self.invalidate_automatic_turn();
         self.round += 1;
         self.level = self.levels[self.dealer % 2];
         self.current = self.dealer;
@@ -158,6 +174,9 @@ impl Room {
             player.away = away;
             player.intelligent = intelligent;
         }
+        if changed {
+            self.invalidate_automatic_turn();
+        }
         changed
     }
     pub(crate) fn apply(&mut self, p: usize, action: NiangniangAction) -> bool {
@@ -165,7 +184,10 @@ impl Room {
             if p >= 4 || !cfg!(feature = "official") {
                 return false;
             }
-            self.players[p].prefer_ai = intelligent;
+            if self.players[p].prefer_ai != intelligent {
+                self.players[p].prefer_ai = intelligent;
+                self.invalidate_automatic_turn();
+            }
             return true;
         }
         if p >= 4 || self.players[p].away || self.players[p].intelligent {
@@ -179,21 +201,14 @@ impl Room {
         }
         match action {
             NiangniangAction::Play { cards } => {
-                let hand = &self.players[p].hand;
-                if cards.is_empty()
-                    || cards
-                        .iter()
-                        .any(|c| !hand.contains(c) || rank(*c) != rank(cards[0]))
-                    || cards.iter().collect::<std::collections::HashSet<_>>().len() != cards.len()
-                {
+                let previous = self
+                    .last
+                    .as_ref()
+                    .map_or(&[][..], |(_, cards)| cards.as_slice());
+                if !legal_play(&cards, &self.players[p].hand, self.level, previous) {
                     return false;
                 }
-                if let Some((_, previous)) = &self.last
-                    && (cards.len() != previous.len()
-                        || strength(cards[0], self.level) <= strength(previous[0], self.level))
-                {
-                    return false;
-                }
+                self.invalidate_automatic_turn();
                 #[cfg(feature = "official")]
                 self.history.push(crate::ai_input::PublicTurn::Play {
                     position: p,
@@ -218,6 +233,7 @@ impl Room {
                 if self.last.is_none() {
                     return false;
                 }
+                self.invalidate_automatic_turn();
                 self.passed.push(p);
                 #[cfg(feature = "official")]
                 self.history
@@ -282,6 +298,7 @@ impl Room {
             finish_order: self.finished.iter().map(|p| *p as i32).collect(),
         });
     }
+    #[cfg(test)]
     fn choose(&self, p: usize, intelligent: bool) -> NiangniangAction {
         #[cfg(feature = "official")]
         if intelligent {
@@ -290,76 +307,14 @@ impl Room {
                 return action;
             }
         }
-        self.choose_fallback(p, intelligent)
+        automatic::choose_fallback(&self.state_for(p), intelligent)
     }
-    #[cfg(feature = "official")]
+    #[cfg(all(test, feature = "official"))]
     fn ai_observation(&self, p: usize) -> crate::ai_input::AiObservation<'_> {
         crate::ai_input::AiObservation {
             state: self.state_for(p),
             history: &self.history,
         }
-    }
-    /// 普通托管及数据不完整时的回退，仅使用本人手牌和公开状态。
-    fn choose_fallback(&self, p: usize, intelligent: bool) -> NiangniangAction {
-        let mut groups = BTreeMap::<i32, Vec<i32>>::new();
-        for card in &self.players[p].hand {
-            groups
-                .entry(strength(*card, self.level))
-                .or_default()
-                .push(*card);
-        }
-        if let Some((owner, previous)) = &self.last {
-            if intelligent && owner % 2 == p % 2 && !self.finished.contains(owner) {
-                // 能一次出完时优先出完，否则让队友继续领牌。
-                if let Some(cards) = groups.values().find(|g| {
-                    g.len() == self.players[p].hand.len()
-                        && g.len() == previous.len()
-                        && strength(g[0], self.level) > strength(previous[0], self.level)
-                }) {
-                    return NiangniangAction::Play {
-                        cards: cards.clone(),
-                    };
-                }
-                return NiangniangAction::Pass;
-            }
-            let candidates = groups.iter().filter(|(r, g)| {
-                **r > strength(previous[0], self.level) && g.len() >= previous.len()
-            });
-            let choice = if intelligent {
-                candidates.min_by_key(|(r, g)| (g.len() != previous.len(), **r))
-            } else {
-                candidates.into_iter().next()
-            };
-            if let Some((_, cards)) = choice {
-                return NiangniangAction::Play {
-                    cards: cards[..previous.len()].to_vec(),
-                };
-            }
-            NiangniangAction::Pass
-        } else {
-            let cards = if intelligent {
-                groups
-                    .iter()
-                    .min_by_key(|(r, g)| (-(g.len() as i32), **r))
-                    .unwrap()
-                    .1
-            } else {
-                groups.first_key_value().unwrap().1
-            };
-            NiangniangAction::Play {
-                cards: cards.clone(),
-            }
-        }
-    }
-    pub(crate) fn automatic_step(&mut self) -> bool {
-        if self.phase != NiangniangPhase::PLAY {
-            return false;
-        }
-        let p = self.current;
-        if !(self.players[p].away || self.players[p].intelligent) {
-            return false;
-        }
-        self.apply_turn(p, self.choose(p, self.players[p].intelligent))
     }
     pub(crate) fn state_for(&self, p: usize) -> NiangniangStateEvent {
         NiangniangStateEvent {

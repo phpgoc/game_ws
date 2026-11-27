@@ -1,5 +1,6 @@
 use super::*;
 use crate::ai_input::PublicTurn;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 impl Clone for Room {
@@ -20,6 +21,7 @@ impl Clone for Room {
             tributes: self.tributes.clone(),
             result: self.result.clone(),
             winner: self.winner,
+            turn_revision: self.turn_revision,
             history: self.history.clone(),
         }
     }
@@ -342,6 +344,9 @@ fn full_matches_keep_public_inventory_valid_through_tributes_and_reset() {
                 decks,
                 &mut rng,
             );
+            for player in &mut r.players {
+                player.intelligent = true;
+            }
             let mut actions = 0;
             let mut rounds_with_tribute = 0;
             while r.phase != NiangniangPhase::MATCH_OVER {
@@ -354,8 +359,11 @@ fn full_matches_keep_public_inventory_valid_through_tributes_and_reset() {
                     let p = r.current;
                     let action = crate::ai::choose(&r.ai_observation(p))
                         .expect("no invalid ledger fallback");
-                    assert_eq!(action, r.choose(p, true));
-                    assert!(r.apply_turn(p, action));
+                    let turn = r.prepare_automatic_turn().unwrap();
+                    let calculated = turn.calculate();
+                    assert_eq!(action, calculated);
+                    assert!(turn.accepts(&calculated));
+                    assert!(r.apply_automatic_action(turn.token, calculated));
                     actions += 1;
                 }
             }
