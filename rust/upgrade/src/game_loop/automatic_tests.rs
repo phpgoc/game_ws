@@ -1,7 +1,9 @@
 use super::super::coverage_tests::ROOM_KEY;
 use super::{tests::running, *};
-use share_type_public::{GameId, Routes};
+use crate::state::BuryPlan;
+use share_type_public::{GameId, Routes, UpgradeSuit};
 use tokio::sync::oneshot;
+use upgrade_common::Suit;
 use ws_common::{ClientRequest, session_sender_channel};
 
 fn playing() -> Loop {
@@ -18,6 +20,19 @@ fn playing() -> Loop {
     table
 }
 
+fn burying() -> Loop {
+    let table = running(UpgradePhase::Bury);
+    {
+        let mut state = table.state.lock().unwrap();
+        state.hands.insert(0, vec![1, 2, 3]);
+        state.round_index = 1;
+        state.rules.trump_suit = None;
+        state.rules.bottom_card_count = 2;
+    }
+    table.common.lock().unwrap().set_member_position(0, true);
+    table
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn play_calculation_releases_all_live_locks_until_ordered_commit() {
     let table = Arc::new(playing());
@@ -29,10 +44,12 @@ async fn play_calculation_releases_all_live_locks_until_ordered_commit() {
         let table = table.clone();
         async move {
             table
-                .step_with_play(Arc::new(Semaphore::new(1)), move |snapshot, position| {
-                    begun.send(snapshot.private_hand(position)).unwrap();
+                .step_with_automatic(Arc::new(Semaphore::new(1)), move |_, snapshot| {
+                    begun
+                        .send(snapshot.private_hand(snapshot.current_position))
+                        .unwrap();
                     wait.blocking_recv().unwrap();
-                    Some(vec![2])
+                    Some(automatic::Action::Play(vec![2]))
                 })
                 .await
         }
@@ -91,10 +108,10 @@ async fn taking_control_back_abandons_the_old_play_even_if_the_worker_keeps_runn
         let slots = slots.clone();
         async move {
             table
-                .step_with_play(slots, move |_, _| {
+                .step_with_automatic(slots, move |_, _| {
                     begun.send(()).unwrap();
                     wait.blocking_recv().unwrap();
-                    Some(vec![2])
+                    Some(automatic::Action::Play(vec![2]))
                 })
                 .await
         }
@@ -149,10 +166,10 @@ async fn old_play_cannot_reach_a_replaced_room() {
         let table = table.clone();
         async move {
             table
-                .step_with_play(Arc::new(Semaphore::new(1)), move |_, _| {
+                .step_with_automatic(Arc::new(Semaphore::new(1)), move |_, _| {
                     begun.send(()).unwrap();
                     wait.blocking_recv().unwrap();
-                    Some(vec![2])
+                    Some(automatic::Action::Play(vec![2]))
                 })
                 .await
         }
@@ -192,7 +209,7 @@ async fn old_play_is_discarded_when_the_same_seat_leads_the_next_trick() {
             (2, vec![5, 6]),
             (3, vec![7, 8]),
         ]);
-        automatic_play::prepare(&table.state, 30, 5).unwrap()
+        automatic::prepare(&table.state, 30, 5).unwrap()
     };
     {
         let mut state = table.state.lock().unwrap();
@@ -202,7 +219,14 @@ async fn old_play_is_discarded_when_the_same_seat_leads_the_next_trick() {
         assert_eq!(state.current_position, 0);
         assert_eq!(state.trick_index, 1);
     }
-    let dispatch = automatic_play::apply(ROOM_KEY, &table.state, &room, 30, turn, Some(vec![12]));
+    let dispatch = automatic::apply(
+        ROOM_KEY,
+        &table.state,
+        &room,
+        30,
+        turn,
+        Some(automatic::Action::Play(vec![12])),
+    );
     assert!(dispatch.messages.is_empty());
     let state = table.state.lock().unwrap();
     assert_eq!(state.hands[&0], vec![12]);
@@ -214,7 +238,7 @@ async fn failed_automatic_play_worker_uses_a_legal_fallback() {
     let table = playing();
     assert!(matches!(
         table
-            .step_with_play(Arc::new(Semaphore::new(1)), |_, _| panic!(
+            .step_with_automatic(Arc::new(Semaphore::new(1)), |_, _| panic!(
                 "test calculation failure"
             ))
             .await,
@@ -227,4 +251,124 @@ async fn failed_automatic_play_worker_uses_a_legal_fallback() {
         assert_eq!(state.hands[&0], vec![2]);
     }
     assert!(table.service.lock().await.room_exists(ROOM_KEY));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bury_calculation_releases_live_locks_and_commits_notifications_in_order() {
+    let table = Arc::new(burying());
+    let (sender, mut receiver, _) = session_sender_channel(16);
+    table.senders.lock().await.insert(1, sender);
+    let (begun, started) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    let step = tokio::spawn({
+        let table = table.clone();
+        async move {
+            table
+                .step_with_automatic(Arc::new(Semaphore::new(1)), move |_, snapshot| {
+                    begun.send(snapshot.private_hand(0)).unwrap();
+                    wait.blocking_recv().unwrap();
+                    Some(automatic::Action::Bury(BuryPlan {
+                        trump: Some(UpgradeSuit::CLUB),
+                        cards: vec![2, 3],
+                    }))
+                })
+                .await
+        }
+    });
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), started)
+            .await
+            .unwrap()
+            .unwrap(),
+        vec![1, 2, 3],
+    );
+    let live_locks_released = tokio::time::timeout(Duration::from_secs(1), async {
+        let _room = table.service.lock().await;
+        table.state.try_lock().is_ok() && table.common.try_lock().is_ok()
+    })
+    .await
+    .unwrap_or(false);
+    let senders = table.senders.lock().await;
+    release.send(()).unwrap();
+    assert!(live_locks_released);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while table.state.lock().unwrap().phase != UpgradePhase::Play {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(table.service.try_lock().is_err());
+    assert!(receiver.try_recv().is_err());
+    drop(senders);
+    assert!(matches!(step.await.unwrap(), Step::Wait(_)));
+    let mut next_frame = || -> serde_json::Value {
+        serde_json::from_str(receiver.try_recv().unwrap().to_text().unwrap()).unwrap()
+    };
+    let away = next_frame();
+    assert_eq!(away["code"], WsCode::AWAY as i32);
+    assert_eq!(away["data"]["is_ai_takeover"], true);
+    assert_eq!(next_frame()["code"], UpgradeWsCode::BOTTOM_BURIED as i32);
+    let hand = next_frame();
+    assert_eq!(hand["code"], UpgradeWsCode::HAND_UPDATED as i32);
+    assert_eq!(hand["data"]["cards"], serde_json::json!([1]));
+    let snapshot = next_frame();
+    assert_eq!(snapshot["code"], WsCode::TABLE_SNAPSHOT as i32);
+    assert_eq!(snapshot["data"]["trump_suit"], UpgradeSuit::CLUB as i32);
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn stale_bury_plan_cannot_change_a_new_trump_selection() {
+    let table = burying();
+    let room = table.service.lock().await;
+    let (turn, snapshot) = automatic::prepare(&table.state, 30, 5).unwrap();
+    let action = turn.calculate(snapshot);
+    assert!(matches!(action, Some(automatic::Action::Bury(_))));
+    table
+        .state
+        .lock()
+        .unwrap()
+        .select_trump(0, UpgradeSuit::CLUB)
+        .unwrap();
+    let dispatch = automatic::apply(ROOM_KEY, &table.state, &room, 30, turn, action);
+    assert!(dispatch.messages.is_empty());
+    {
+        let state = table.state.lock().unwrap();
+        assert_eq!(state.phase, UpgradePhase::Bury);
+        assert_eq!(state.rules.trump_suit, Some(Suit::Club));
+        assert_eq!(state.hands[&0], vec![1, 2, 3]);
+        assert!(!table.common.lock().unwrap().is_away(0));
+    }
+    drop(room);
+    table.step().await;
+    let state = table.state.lock().unwrap();
+    assert_eq!(state.phase, UpgradePhase::Play);
+    assert_eq!(state.rules.trump_suit, Some(Suit::Club));
+    assert_eq!(state.hands[&0].len(), 1);
+}
+
+#[tokio::test]
+async fn failed_bury_calculation_uses_legal_fallback_and_rolls_back_trump_if_bury_fails() {
+    for hand in [vec![1, 2, 3], vec![1]] {
+        let table = burying();
+        table.state.lock().unwrap().hands.insert(0, hand.clone());
+        table
+            .step_with_automatic(Arc::new(Semaphore::new(1)), |_, _| {
+                panic!("test bury calculation failure")
+            })
+            .await;
+        let state = table.state.lock().unwrap();
+        if hand.len() >= 2 {
+            assert_eq!(state.phase, UpgradePhase::Play);
+            assert_eq!(state.rules.trump_suit, Some(Suit::Spade));
+            assert_eq!(state.bottom_cards, vec![1, 2]);
+            assert_eq!(state.hands[&0], vec![3]);
+        } else {
+            assert_eq!(state.phase, UpgradePhase::Bury);
+            assert!(state.rules.trump_suit.is_none());
+            assert!(state.bottom_cards.is_empty());
+            assert_eq!(state.hands[&0], hand);
+        }
+    }
 }

@@ -60,17 +60,16 @@ impl Loop {
     }
 
     async fn step(&self) -> Step {
-        self.step_with_play(
-            automatic_play::calculation_slots(),
-            UpgradeGameState::choose_timeout_play,
-        )
-        .await
+        self.step_with_automatic(automatic::calculation_slots(), automatic::Turn::calculate)
+            .await
     }
 
-    async fn step_with_play(
+    async fn step_with_automatic(
         &self,
         slots: Arc<Semaphore>,
-        calculate: impl FnOnce(&UpgradeGameState, usize) -> Option<Vec<i32>> + Send + 'static,
+        calculate: impl FnOnce(automatic::Turn, UpgradeGameState) -> Option<automatic::Action>
+        + Send
+        + 'static,
     ) -> Step {
         let room = self.service.lock().await;
         if !room_uses_common_state(&room, &self.key, &self.common) {
@@ -99,17 +98,12 @@ impl Loop {
                 deliver(dispatch, &self.senders).await;
                 Step::Wait(delay)
             }
-            UpgradePhase::Bury => {
-                let dispatch = timeout_bury_dispatch(&self.key, &self.state, &room, play_time);
-                deliver(dispatch, &self.senders).await;
-                Step::Wait(Duration::from_secs(1))
-            }
-            UpgradePhase::Play => {
+            UpgradePhase::Bury | UpgradePhase::Play => {
                 let away_time = self.configs.get(KEY_AWAY_TIME).copied().unwrap_or(5).max(1) as u32;
-                let prepared = automatic_play::prepare(&self.state, play_time, away_time);
+                let prepared = automatic::prepare(&self.state, play_time, away_time);
                 drop(room);
                 if let Some((turn, snapshot)) = prepared {
-                    self.automatic_play(turn, snapshot, slots, calculate, play_time)
+                    self.run_automatic(turn, snapshot, slots, calculate, play_time)
                         .await;
                 }
                 Step::Wait(Duration::from_secs(1))
@@ -123,48 +117,49 @@ impl Loop {
             )),
             UpgradePhase::Start => Step::Stop,
         }
-        // room 在所有消息入队后释放；策略内的同步牌局锁不跨越 await。
     }
 
-    async fn is_current_play(&self, turn: automatic_play::Turn) -> bool {
+    async fn is_current(&self, turn: automatic::Turn) -> bool {
         let room = self.service.lock().await;
         room_uses_common_state(&room, &self.key, &self.common) && turn.matches(&self.state)
     }
 
-    async fn automatic_play(
+    async fn run_automatic(
         &self,
-        turn: automatic_play::Turn,
+        turn: automatic::Turn,
         snapshot: UpgradeGameState,
         slots: Arc<Semaphore>,
-        calculate: impl FnOnce(&UpgradeGameState, usize) -> Option<Vec<i32>> + Send + 'static,
+        calculate: impl FnOnce(automatic::Turn, UpgradeGameState) -> Option<automatic::Action>
+        + Send
+        + 'static,
         play_time: u32,
     ) {
         let work = async {
             let permit = slots.acquire_owned().await.ok()?;
-            if !self.is_current_play(turn).await {
+            if !self.is_current(turn).await {
                 return None;
             }
-            let cards = tokio::task::spawn_blocking(move || {
+            let action = tokio::task::spawn_blocking(move || {
                 // 房间提前离开时，仍由计算线程持有许可直到计算结束。
                 let _permit = permit;
-                calculate(&snapshot, turn.position())
+                calculate(turn, snapshot)
             })
             .await
             .unwrap_or_else(|error| {
-                ws_common::tracing::warn!(%error, "upgrade automatic play calculation failed");
+                ws_common::tracing::warn!(%error, "upgrade automatic action calculation failed");
                 None
             });
-            Some(cards)
+            Some(action)
         };
         tokio::pin!(work);
-        let cards = loop {
+        let action = loop {
             tokio::select! {
                 result = &mut work => {
-                    let Some(cards) = result else { return };
-                    break cards;
+                    let Some(action) = result else { return };
+                    break action;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                    if !self.is_current_play(turn).await {
+                    if !self.is_current(turn).await {
                         return;
                     }
                 }
@@ -172,8 +167,7 @@ impl Loop {
         };
         let room = self.service.lock().await;
         if room_uses_common_state(&room, &self.key, &self.common) {
-            let dispatch =
-                automatic_play::apply(&self.key, &self.state, &room, play_time, turn, cards);
+            let dispatch = automatic::apply(&self.key, &self.state, &room, play_time, turn, action);
             deliver(dispatch, &self.senders).await;
         }
     }
@@ -256,5 +250,5 @@ impl Loop {
 mod tests;
 
 #[cfg(test)]
-#[path = "automatic_play_tests.rs"]
-mod automatic_play_tests;
+#[path = "automatic_tests.rs"]
+mod automatic_tests;

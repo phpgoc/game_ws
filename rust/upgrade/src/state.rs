@@ -76,6 +76,11 @@ pub struct UpgradeGameState {
 
 pub type UpgradeStateHandle = Arc<Mutex<UpgradeGameState>>;
 
+pub(crate) struct BuryPlan {
+    pub(crate) trump: Option<UpgradeSuit>,
+    pub(crate) cards: Vec<i32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct FailedThrow {
     /// 甩牌失败时保留尝试牌和实际拆出的组件，用于事件展示和重试。
@@ -872,22 +877,54 @@ impl UpgradeGameState {
     }
 
     pub fn timeout_bury(&mut self) -> Result<bool, &'static str> {
+        let plan = self.snapshot_for_automatic_action().plan_timeout_bury()?;
+        self.apply_timeout_bury(plan)
+    }
+
+    pub(crate) fn plan_timeout_bury(&mut self) -> Result<Option<BuryPlan>, &'static str> {
         if self.phase != UpgradePhase::Bury || self.current_position != self.dealer_position {
-            return Ok(false);
+            return Ok(None);
         }
-        if self.round_index > 0 && self.rules.trump_suit.is_none() {
+        let trump = if self.round_index > 0 && self.rules.trump_suit.is_none() {
             let suit = crate::ai::best_trump_suit(self, self.dealer_position);
             self.select_trump(self.dealer_position, suit)?;
-        }
-        let cards = crate::ai::choose_bury(self).or_else(|| self.choose_fallback_bury());
-        let Some(cards) = cards else {
-            return Ok(false);
+            Some(suit)
+        } else {
+            None
         };
-        if cards.len() != self.rules.bottom_card_count {
+        Ok(crate::ai::choose_bury(self)
+            .or_else(|| self.choose_fallback_bury())
+            .map(|cards| BuryPlan { trump, cards }))
+    }
+
+    pub(crate) fn apply_timeout_bury(
+        &mut self,
+        plan: Option<BuryPlan>,
+    ) -> Result<bool, &'static str> {
+        let position = self.dealer_position;
+        if self.phase != UpgradePhase::Bury || self.current_position != position {
             return Ok(false);
         }
-        self.bury_bottom(self.dealer_position, cards)?;
-        Ok(true)
+        let previous_trump = self.rules.trump_suit;
+        if self.round_index > 0 && previous_trump.is_none() {
+            let suit = plan
+                .as_ref()
+                .and_then(|plan| plan.trump)
+                .unwrap_or(UpgradeSuit::SPADE);
+            self.select_trump(position, suit)?;
+        }
+        let result = if plan.is_some_and(|plan| self.bury_bottom(position, plan.cards).is_ok()) {
+            Ok(true)
+        } else {
+            match self.choose_fallback_bury() {
+                Some(cards) => self.bury_bottom(position, cards).map(|()| true),
+                None => Ok(false),
+            }
+        };
+        if result != Ok(true) {
+            self.rules.trump_suit = previous_trump;
+        }
+        result
     }
 
     pub fn timeout_play(&mut self) -> Result<Option<PlayResolution>, &'static str> {
@@ -905,7 +942,7 @@ impl UpgradeGameState {
         crate::ai::decide(self, position).or_else(|| self.choose_fallback_play(position))
     }
 
-    pub(crate) fn snapshot_for_automatic_play(&self) -> Self {
+    pub(crate) fn snapshot_for_automatic_action(&self) -> Self {
         // 策略只读牌局。计算副本不能访问线上房间的成员状态或同步锁。
         Self {
             base: Arc::default(),

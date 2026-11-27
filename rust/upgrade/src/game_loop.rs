@@ -18,7 +18,7 @@ use crate::{
     state::{PLAYER_COUNT, UpgradeGameState, UpgradeStateHandle},
 };
 
-mod automatic_play;
+mod automatic;
 
 fn stop_requested(state: &UpgradeStateHandle) -> bool {
     state.lock().unwrap().stop_requested()
@@ -212,133 +212,6 @@ fn deal_step_delay(
         regular_total
     };
     Duration::from_millis((total / total_deal_count.max(1) as u64).max(1))
-}
-
-fn timed_out_human_position(
-    state: &crate::state::UpgradeGameState,
-    phase: UpgradePhase,
-) -> Option<usize> {
-    let position = match phase {
-        UpgradePhase::Bury => state.dealer_position,
-        UpgradePhase::Play => state.current_position,
-        _ => return None,
-    };
-    (!is_ai_controlled_position(state, position) && state.base.lock().unwrap().turn_countdown == 0)
-        .then_some(position)
-}
-
-fn timed_out_member_position(
-    room_key: &str,
-    state: &UpgradeStateHandle,
-    room_service: &RoomService,
-    phase: UpgradePhase,
-) -> Option<usize> {
-    let position = {
-        let guard = state.lock().unwrap();
-        timed_out_human_position(&guard, phase)
-    }?;
-    room_service
-        .room_position_has_active_membership(room_key, position)
-        .then_some(position)
-}
-
-fn mark_timed_out_human(
-    state: &crate::state::UpgradeGameState,
-    position: usize,
-    member_timeout_position: Option<usize>,
-) -> Option<WsPositionEvent> {
-    let mut base = state.base.lock().unwrap();
-    let away_changed = base.mark_away(position);
-    let takeover_changed =
-        member_timeout_position == Some(position) && base.mark_ai_takeover_position(position);
-    (away_changed || takeover_changed).then(|| WsPositionEvent {
-        position: position as i32,
-        is_ai_takeover: base.is_ai_takeover_position(position),
-    })
-}
-
-fn timeout_bury_dispatch(
-    room_key: &str,
-    state: &UpgradeStateHandle,
-    room: &RoomService,
-    play_time: u32,
-) -> Dispatch {
-    let mut dispatch = Dispatch::default();
-    let member_timeout_position =
-        timed_out_member_position(room_key, state, room, UpgradePhase::Bury);
-    let mut away_event = None;
-    let result = {
-        let mut guard = state.lock().unwrap();
-        if guard.phase != UpgradePhase::Bury
-            || guard.stop_requested()
-            || guard.base.lock().unwrap().paused
-        {
-            return dispatch;
-        }
-        let position = guard.dealer_position;
-        let controlled = is_ai_controlled_position(&guard, position);
-        if !controlled && guard.base.lock().unwrap().turn_countdown > 0 {
-            let countdown = guard.base.lock().unwrap().turn_countdown.saturating_sub(1);
-            guard.set_turn_countdown(countdown);
-            None
-        } else {
-            if !controlled {
-                away_event = mark_timed_out_human(&guard, position, member_timeout_position);
-            }
-            if guard.timeout_bury().unwrap_or(false) {
-                guard.set_turn_countdown(play_time);
-                Some((
-                    guard.dealer_position,
-                    guard.player_name(guard.dealer_position),
-                    guard.rules.bottom_card_count,
-                    guard.private_hand(guard.dealer_position),
-                    guard.snapshot(),
-                ))
-            } else {
-                None
-            }
-        }
-    };
-    if let Some(event) = away_event {
-        room.broadcast(room_key, WsCode::AWAY as i32, event, &mut dispatch);
-    }
-    let Some((position, name, bottom_card_count, hand, snapshot)) = result else {
-        return dispatch;
-    };
-    room.broadcast(
-        room_key,
-        UpgradeWsCode::BOTTOM_BURIED as i32,
-        WsUpgradeBottomBuriedEvent {
-            position: position as i32,
-            name,
-            bottom_card_count: bottom_card_count as i32,
-        },
-        &mut dispatch,
-    );
-    send_private(
-        room,
-        room_key,
-        position,
-        UpgradeWsCode::HAND_UPDATED as i32,
-        WsUpgradeHandEvent {
-            position: position as i32,
-            cards: hand,
-            round_index: None,
-        },
-        &mut dispatch,
-    );
-    room.broadcast(
-        room_key,
-        WsCode::TABLE_SNAPSHOT as i32,
-        snapshot,
-        &mut dispatch,
-    );
-    dispatch
-}
-
-fn is_ai_controlled_position(state: &crate::state::UpgradeGameState, position: usize) -> bool {
-    let base = state.base.lock().unwrap();
-    base.is_ai_position(position) || base.is_ai_takeover_position(position)
 }
 
 fn send_private<T: serde::Serialize>(

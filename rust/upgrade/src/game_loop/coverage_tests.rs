@@ -14,10 +14,7 @@ use ws_common::{
     session_sender_channel,
 };
 
-use super::{
-    automatic_play, build_deal_dispatch, build_lobby_dispatch, deliver, push_private,
-    timeout_bury_dispatch,
-};
+use super::{automatic, build_deal_dispatch, build_lobby_dispatch, deliver, push_private};
 use crate::{
     game_setting::{KEY_PLAY_TIME, build_upgrade_settings},
     state::{UpgradeGameState, UpgradeStateHandle},
@@ -25,18 +22,24 @@ use crate::{
 
 pub(super) const ROOM_KEY: &str = "upgrade-loop-coverage";
 
-fn timeout_play_dispatch(
+fn automatic_dispatch(
     room_key: &str,
     state: &UpgradeStateHandle,
     room: &RoomService,
     play_time: u32,
     away_time: u32,
 ) -> ws_common::Dispatch {
-    let Some((turn, snapshot)) = automatic_play::prepare(state, play_time, away_time) else {
+    let Some((turn, snapshot)) = automatic::prepare(state, play_time, away_time) else {
         return ws_common::Dispatch::default();
     };
-    let cards = snapshot.choose_timeout_play(turn.position());
-    automatic_play::apply(room_key, state, room, play_time, turn, cards)
+    automatic::apply(
+        room_key,
+        state,
+        room,
+        play_time,
+        turn,
+        turn.calculate(snapshot),
+    )
 }
 
 fn join_request(name: &str) -> ClientRequest {
@@ -187,7 +190,7 @@ async fn later_round_timeout_selects_trump_buries_and_broadcasts() {
         state.base.lock().unwrap().turn_countdown = 0;
     }
 
-    let dispatch = timeout_bury_dispatch(ROOM_KEY, &state, &*room.lock().await, 30);
+    let dispatch = automatic_dispatch(ROOM_KEY, &state, &*room.lock().await, 30, 5);
 
     let state = state.lock().unwrap();
     assert_eq!(state.phase, UpgradePhase::Play);
@@ -226,7 +229,7 @@ async fn ai_controlled_bury_ignores_the_human_countdown() {
         base.turn_countdown = 90;
     }
 
-    let dispatch = timeout_bury_dispatch(ROOM_KEY, &state, &*room.lock().await, 30);
+    let dispatch = automatic_dispatch(ROOM_KEY, &state, &*room.lock().await, 30, 5);
 
     let state = state.lock().unwrap();
     assert_eq!(state.phase, UpgradePhase::Play);
@@ -251,7 +254,7 @@ async fn timeout_play_finishes_the_last_trick_and_broadcasts_settlement() {
 
     for turn in 0..4 {
         state.lock().unwrap().base.lock().unwrap().turn_countdown = 0;
-        let dispatch = timeout_play_dispatch(ROOM_KEY, &state, &*room.lock().await, 30, 5);
+        let dispatch = automatic_dispatch(ROOM_KEY, &state, &*room.lock().await, 30, 5);
         assert_eq!(event_payloads(&dispatch, WsCode::PLAY as i32).len(), 4);
         assert_eq!(
             event_payloads(&dispatch, WsCode::GAME_OVER as i32).len(),
@@ -273,7 +276,7 @@ async fn play_countdown_converges_when_current_human_disconnects_after_turn_star
         guard.set_turn_countdown(30);
         guard.base.lock().unwrap().mark_disconnected(0);
     }
-    let dispatch = timeout_play_dispatch(ROOM_KEY, &state, &*room.lock().await, 30, 5);
+    let dispatch = automatic_dispatch(ROOM_KEY, &state, &*room.lock().await, 30, 5);
 
     assert!(dispatch.messages.is_empty());
     assert_eq!(state.lock().unwrap().base.lock().unwrap().turn_countdown, 4);
@@ -293,7 +296,7 @@ async fn ai_takeover_play_ignores_the_human_countdown() {
         base.turn_countdown = 30;
     }
 
-    let dispatch = timeout_play_dispatch(ROOM_KEY, &state, &*room.lock().await, 30, 5);
+    let dispatch = automatic_dispatch(ROOM_KEY, &state, &*room.lock().await, 30, 5);
 
     let state = state.lock().unwrap();
     assert_eq!(state.current_trick.len(), 1);
@@ -315,7 +318,7 @@ async fn member_human_play_timeout_marks_away_and_broadcasts_ai_takeover() {
         state.base.lock().unwrap().turn_countdown = 0;
     }
 
-    let dispatch = timeout_play_dispatch(ROOM_KEY, &state, &*room.lock().await, 30, 5);
+    let dispatch = automatic_dispatch(ROOM_KEY, &state, &*room.lock().await, 30, 5);
 
     let state = state.lock().unwrap();
     let base = state.base.lock().unwrap();
@@ -345,7 +348,7 @@ async fn member_human_bury_timeout_marks_away_and_broadcasts_ai_takeover() {
         state.base.lock().unwrap().turn_countdown = 0;
     }
 
-    let dispatch = timeout_bury_dispatch(ROOM_KEY, &state, &*room.lock().await, 30);
+    let dispatch = automatic_dispatch(ROOM_KEY, &state, &*room.lock().await, 30, 5);
 
     let state = state.lock().unwrap();
     let base = state.base.lock().unwrap();
