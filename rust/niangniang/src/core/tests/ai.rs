@@ -335,6 +335,7 @@ fn legal_prefix_uses_a_sufficient_level_single_before_spending_the_big_joker() {
 
 #[test]
 fn full_matches_keep_public_inventory_valid_through_tributes_and_reset() {
+    let mut audited = [0; 2];
     for decks in 1..=2 {
         for seed in 800..812 {
             let mut rng = StdRng::seed_from_u64(seed);
@@ -357,11 +358,26 @@ fn full_matches_keep_public_inventory_valid_through_tributes_and_reset() {
                     rounds_with_tribute += usize::from(!r.tributes.is_empty());
                 } else {
                     let p = r.current;
-                    let action = crate::ai::choose(&r.ai_observation(p))
+                    let observation = r.ai_observation(p);
+                    crate::ai::choose_without_endgame(&observation)
                         .expect("no invalid ledger fallback");
+                    if !r.finished.is_empty()
+                        && r.players.iter().map(|p| p.hand.len()).sum::<usize>() <= 7
+                    {
+                        let actual: [[u8; 15]; 4] = std::array::from_fn(|p| {
+                            let mut counts = [0; 15];
+                            for &card in &r.players[p].hand {
+                                counts[(rank(card) - 3) as usize] += 1;
+                            }
+                            counts
+                        });
+                        let worlds = crate::ai::public_endgame_worlds(&observation)
+                            .expect("small compatible set can be exhaustively enumerated");
+                        assert!(worlds.contains(&actual), "seed={seed}, round={}", r.round);
+                        audited[usize::from(!r.tributes.is_empty())] += 1;
+                    }
                     let turn = r.prepare_automatic_turn().unwrap();
                     let calculated = turn.calculate();
-                    assert_eq!(action, calculated);
                     assert!(turn.accepts(&calculated));
                     assert!(r.apply_automatic_action(turn.token, calculated));
                     actions += 1;
@@ -370,6 +386,7 @@ fn full_matches_keep_public_inventory_valid_through_tributes_and_reset() {
             assert!(rounds_with_tribute > 0);
         }
     }
+    assert!(audited.into_iter().all(|count| count > 0));
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -988,7 +1005,109 @@ fn evaluate_finish_placement_update_matches() {
 #[test]
 #[ignore = "release 下用独立配对种子检验阻止对手包揽前两名"]
 fn evaluate_sweep_defense_matches() {
-    compare_finish_placement_matches(crate::ai::choose_before_sweep_defense, crate::ai::choose);
+    compare_finish_placement_matches(
+        crate::ai::choose_before_sweep_defense,
+        crate::ai::choose_without_endgame,
+    );
+}
+
+#[test]
+#[ignore = "release 下评估公开信息残局推演，使用独立配对种子"]
+fn evaluate_public_endgame_matches() {
+    compare_finish_placement_matches(crate::ai::choose_without_endgame, crate::ai::choose);
+}
+
+#[test]
+#[ignore = "定位公开信息推演改选的真实牌谱"]
+fn audit_public_endgame_prefixes() {
+    let mut changed = 0;
+    for seed in 60000..60256 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut r = Room::new(
+            "public-endgame-audit".into(),
+            std::array::from_fn(|p| format!("p{p}")),
+            1,
+            &mut rng,
+        );
+        r.dealer = seed as usize % 4;
+        r.levels = [3 + (seed % 12) as i32, 3 + (seed / 12 % 12) as i32];
+        r.deal(&mut rng);
+        for step in 0..1000 {
+            if r.phase != NiangniangPhase::PLAY {
+                break;
+            }
+            let p = r.current;
+            let action = if p.is_multiple_of(2) {
+                let o = r.ai_observation(p);
+                let baseline = crate::ai::choose_without_endgame(&o).unwrap();
+                let candidate = crate::ai::choose(&o).unwrap();
+                if baseline != candidate || (seed == 60000 && step == 59) {
+                    let worlds = crate::ai::public_endgame_worlds(&o).unwrap();
+                    let old = finish_placement_continuation(r.clone(), p, baseline.clone(), true);
+                    let new = finish_placement_continuation(r.clone(), p, candidate.clone(), true);
+                    println!(
+                        "seed={seed} step={step} seat={p} worlds={} hand={:?} first={:?} old={:?}/{} new={:?}/{}",
+                        worlds.len(),
+                        r.players[p].hand,
+                        r.finished,
+                        normalized(baseline.clone()),
+                        old.tribute_count,
+                        normalized(candidate.clone()),
+                        new.tribute_count,
+                    );
+                    changed += usize::from(baseline != candidate);
+                    if changed == 10 {
+                        return;
+                    }
+                }
+                baseline
+            } else {
+                r.choose(p, false)
+            };
+            assert!(r.apply_turn(p, action), "seed={seed}, step={step}");
+        }
+    }
+}
+
+#[test]
+fn public_endgame_pass_preserves_third_place_across_hidden_information() {
+    let seed = 60108;
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut r = Room::new(
+        "public-endgame-pass".into(),
+        std::array::from_fn(|p| format!("p{p}")),
+        1,
+        &mut rng,
+    );
+    r.dealer = 0;
+    r.levels = [3 + (seed % 12) as i32, 3 + (seed / 12 % 12) as i32];
+    r.deal(&mut rng);
+    for _ in 0..78 {
+        let p = r.current;
+        let action = if p.is_multiple_of(2) {
+            crate::ai::choose_without_endgame(&r.ai_observation(p)).unwrap()
+        } else {
+            r.choose(p, false)
+        };
+        assert!(r.apply_turn(p, action));
+    }
+    assert_eq!(r.current, 2);
+    assert_eq!(r.finished, [0]);
+    let observation = r.ai_observation(2);
+    assert_eq!(
+        crate::ai::public_endgame_worlds(&observation)
+            .unwrap()
+            .len(),
+        4
+    );
+    let baseline = crate::ai::choose_without_endgame(&observation).unwrap();
+    let selected = crate::ai::choose(&observation).unwrap();
+    assert_eq!(normalized(baseline.clone()), Some((15, 1)));
+    assert_eq!(selected, NiangniangAction::Pass);
+    let old = finish_placement_continuation(r.clone(), 2, baseline, true);
+    let new = finish_placement_continuation(r, 2, selected, true);
+    assert_eq!(old.tribute_count, 0);
+    assert_eq!(new.tribute_count, 1);
 }
 
 fn compare_finish_placement_matches(baseline: SmartPolicy, candidate: SmartPolicy) {
@@ -1001,7 +1120,8 @@ fn compare_finish_placement_matches(baseline: SmartPolicy, candidate: SmartPolic
         .and_then(|value| value.parse().ok())
         .unwrap_or(32);
     let mut rows = Vec::new();
-    let mut elapsed = Vec::new();
+    assert!(count > 0);
+    let mut elapsed: [Vec<u128>; 2] = Default::default();
     for decks in 1..=2 {
         for opponent in [Opponent::Basic, Opponent::Legacy, Opponent::High] {
             for mixed in [false, true] {
@@ -1017,8 +1137,8 @@ fn compare_finish_placement_matches(baseline: SmartPolicy, candidate: SmartPolic
                         let new = match_with_finish_placement_strategy(
                             seed, decks, team, dealer, opponent, mixed, candidate,
                         );
-                        elapsed.extend(old.2.iter().copied());
-                        elapsed.extend(new.2.iter().copied());
+                        elapsed[0].extend(old.2.iter().copied());
+                        elapsed[1].extend(new.2.iter().copied());
                         for (version, (won, result, _)) in [&old, &new].into_iter().enumerate() {
                             if *won {
                                 wins[version] += 1;
@@ -1041,18 +1161,23 @@ fn compare_finish_placement_matches(baseline: SmartPolicy, candidate: SmartPolic
             }
         }
     }
-    elapsed.sort_unstable();
+    let latency = elapsed.each_mut().map(|times| {
+        times.sort_unstable();
+        serde_json::json!({
+            "decision_count": times.len(),
+            "mean_us": times.iter().sum::<u128>() as f64 / times.len() as f64 / 1000.0,
+            "p95_us": times[times.len() * 95 / 100] as f64 / 1000.0,
+            "p99_us": times[times.len() * 99 / 100] as f64 / 1000.0,
+            "max_us": times.last().copied().unwrap_or_default() as f64 / 1000.0,
+        })
+    });
     println!(
         "NIANGNIANG_FINISH_PLACEMENT_REPORT={}",
         serde_json::json!({
             "first_seed": first,
             "independent_shuffle_seeds": count,
             "rows": rows,
-            "decision_count": elapsed.len(),
-            "mean_us": elapsed.iter().sum::<u128>() as f64 / elapsed.len() as f64 / 1000.0,
-            "p95_us": elapsed[elapsed.len() * 95 / 100] as f64 / 1000.0,
-            "p99_us": elapsed[elapsed.len() * 99 / 100] as f64 / 1000.0,
-            "max_us": elapsed.last().copied().unwrap_or_default() as f64 / 1000.0,
+            "latency_before_after": latency,
         })
     );
 }

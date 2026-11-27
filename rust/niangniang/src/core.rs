@@ -65,6 +65,43 @@ fn legal_play(cards: &[i32], hand: &[i32], level: i32, previous: &[i32]) -> bool
                 && strength(cards[0], level) > strength(previous[0], level)))
 }
 
+/// 当前动作后的下一位和是否清空桌面。已走完的座位不再响应，盖牌重置过牌由调用方处理。
+pub(crate) fn next_seat(position: usize, owner: usize, finished: u8, passed: u8) -> (usize, bool) {
+    let next = (1..=4)
+        .map(|offset| (position + offset) % 4)
+        .find(|p| finished & (1 << p) == 0)
+        .expect("at least one active player");
+    let closed = next == owner || (finished | passed | (1 << owner)) & 0b1111 == 0b1111;
+    if !closed || finished & (1 << owner) == 0 {
+        return (if closed { owner } else { next }, closed);
+    }
+    let partner = (owner + 2) % 4;
+    (
+        if finished & (1 << partner) == 0 {
+            partner
+        } else {
+            next
+        },
+        true,
+    )
+}
+
+pub(crate) fn terminal_tribute(first: usize, finished: u8) -> Option<i32> {
+    let count = finished.count_ones();
+    if finished & (1 << ((first + 2) % 4)) != 0 {
+        return Some(tribute_for_place(count as usize - 1));
+    }
+    (count == 3).then_some(0)
+}
+
+fn tribute_for_place(zero_based_place: usize) -> i32 {
+    3_usize.saturating_sub(zero_based_place) as i32
+}
+
+fn seat_mask(seats: &[usize]) -> u8 {
+    seats.iter().fold(0, |mask, &seat| mask | (1 << seat))
+}
+
 impl Room {
     pub(crate) fn new<R: rand::Rng + ?Sized>(
         id: String,
@@ -219,12 +256,9 @@ impl Room {
                 self.passed.clear();
                 if self.players[p].hand.is_empty() {
                     self.finished.push(p);
-                    if self.finished.len() >= 2 {
-                        let first = self.finished[0];
-                        if self.finished.contains(&((first + 2) % 4)) || self.finished.len() == 3 {
-                            self.finish_round();
-                            return true;
-                        }
+                    if terminal_tribute(self.finished[0], seat_mask(&self.finished)).is_some() {
+                        self.finish_round();
+                        return true;
                     }
                 }
             }
@@ -244,26 +278,13 @@ impl Room {
         true
     }
     fn advance_turn(&mut self, p: usize) {
-        let next = (1..=4)
-            .map(|i| (p + i) % 4)
-            .find(|p| !self.finished.contains(p))
-            .unwrap();
         let owner = self.last.as_ref().unwrap().0;
-        // 每位仍持牌的非领牌者都已让过，或轮转回持有最大牌的人。
-        if next == owner
-            || (0..4).all(|p| p == owner || self.finished.contains(&p) || self.passed.contains(&p))
-        {
+        let (next, closed) =
+            next_seat(p, owner, seat_mask(&self.finished), seat_mask(&self.passed));
+        self.current = next;
+        if closed {
             self.last = None;
             self.passed.clear();
-            self.current = if !self.finished.contains(&owner) {
-                owner
-            } else if !self.finished.contains(&((owner + 2) % 4)) {
-                (owner + 2) % 4
-            } else {
-                next
-            };
-        } else {
-            self.current = next;
         }
     }
     fn finish_round(&mut self) {
@@ -273,11 +294,7 @@ impl Room {
             self.finished.push(partner);
         }
         let place = self.finished.iter().position(|p| *p == partner).unwrap();
-        let tribute_count = match place {
-            1 => 2,
-            2 => 1,
-            _ => 0,
-        };
+        let tribute_count = tribute_for_place(place);
         let dealer_won = first % 2 == self.dealer % 2;
         let advanced = if dealer_won { tribute_count } else { 0 };
         if dealer_won && self.level == 14 && advanced > 0 {
