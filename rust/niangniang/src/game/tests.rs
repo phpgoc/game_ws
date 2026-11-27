@@ -449,3 +449,79 @@ fn six_player_setting_controls_admission_start_and_reconnect() {
                 && e.data["self_position"] == 5 && e.data["hand"] == json!(before.hand)
         )));
 }
+
+#[test]
+fn rejected_settings_keep_completed_match_visible() {
+    let mut handler = NiangniangHandler::default();
+    let mut service = RoomService::default();
+    join(&mut handler, &mut service, 1, "p1");
+    let setting = Routes::SETTING as i32;
+    let expanded = request(
+        &mut handler,
+        &mut service,
+        1,
+        setting,
+        json!({"current_configs": {"player_count": 6}}),
+    );
+    assert!(response(&expanded, setting, WsResponseCode::OK));
+    for session in 2..=6 {
+        let joined = join(&mut handler, &mut service, session, &format!("p{session}"));
+        assert!(response(
+            &joined,
+            Routes::JOIN as i32,
+            WsResponseCode::JOINED
+        ));
+    }
+    let started = request(
+        &mut handler,
+        &mut service,
+        1,
+        Routes::START as i32,
+        json!({}),
+    );
+    assert!(response(&started, Routes::START as i32, WsResponseCode::OK));
+    let completed = handler.state("test-room").unwrap();
+    {
+        let mut round = completed.lock().unwrap();
+        round.core.phase = NiangniangPhase::MATCH_OVER;
+        settle(&mut service, "test-room", &mut round);
+    }
+
+    let game_over_count = |dispatch: &Dispatch| {
+        dispatch
+            .messages
+            .iter()
+            .filter(|m| {
+                matches!(&m.payload,
+                    OutboundPayload::Event(e) if e.code == WsCode::GAME_OVER as i32
+                )
+            })
+            .count()
+    };
+    let rejected = request(
+        &mut handler,
+        &mut service,
+        1,
+        setting,
+        json!({"current_configs": {"player_count": 4, "deck_count": 2}}),
+    );
+    assert!(response(&rejected, setting, WsResponseCode::ERROR_FORMAT));
+    assert_eq!(game_over_count(&rejected), 0);
+    assert_eq!(service.room_configs("test-room").unwrap()["deck_count"], 1);
+    assert!(Arc::ptr_eq(
+        &handler.state("test-room").unwrap(),
+        &completed
+    ));
+
+    let accepted = request(
+        &mut handler,
+        &mut service,
+        1,
+        setting,
+        json!({"current_configs": {"deck_count": 2}}),
+    );
+    assert!(response(&accepted, setting, WsResponseCode::OK));
+    assert_eq!(game_over_count(&accepted), 6);
+    assert_eq!(service.room_configs("test-room").unwrap()["deck_count"], 2);
+    assert!(handler.state("test-room").is_none());
+}

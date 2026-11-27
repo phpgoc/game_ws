@@ -59,6 +59,25 @@ fn event<T: serde::Serialize>(dispatch: &mut Dispatch, recipient: SessionId, cod
         }),
     });
 }
+
+fn responded(dispatch: &Dispatch, session: SessionId, route: i32, code: WsResponseCode) -> bool {
+    dispatch.messages.iter().any(|message| {
+        if message.recipient != session {
+            return false;
+        }
+        let (response_route, response_code) = match &message.payload {
+            OutboundPayload::Response(RequestResponse::WithData(reply)) => {
+                (reply.route, reply.code)
+            }
+            OutboundPayload::Response(RequestResponse::WithoutData(reply)) => {
+                (reply.route, reply.code)
+            }
+            _ => return false,
+        };
+        response_route == route && response_code as i32 == code as i32
+    })
+}
+
 fn snapshot(service: &RoomService, key: &str, round: &mut Round, dispatch: &mut Dispatch) {
     round.snapshot_pending = false;
     for position in 0..round.core.player_count() {
@@ -378,18 +397,15 @@ impl GameHandler for NiangniangHandler {
         let Some(round_handle) = self.state(&key) else {
             return;
         };
-        if request.route == Routes::JOIN as i32 {
-            let joined = dispatch.messages.iter().any(|m| m.recipient == session && matches!(&m.payload,
-                OutboundPayload::Response(RequestResponse::WithData(r)) if r.route == Routes::JOIN as i32 && r.code as i32 == WsResponseCode::JOINED as i32));
-            if !joined {
-                return;
-            }
+        let is_join = request.route == Routes::JOIN as i32;
+        if is_join && !responded(dispatch, session, request.route, WsResponseCode::JOINED) {
+            return;
         }
         let Some(base) = service.room_common_state(&key) else {
             return;
         };
         let mut round = round_handle.lock().unwrap();
-        // 结束后改变成员或设置即回到大厅，不向新玩家发送前任的手牌。
+        // 结束后成功改变成员或设置才回到大厅，不向新玩家发送前任的手牌。
         if round.core.phase == NiangniangPhase::MATCH_OVER
             && [
                 Routes::JOIN,
@@ -401,6 +417,9 @@ impl GameHandler for NiangniangHandler {
             .iter()
             .any(|route| *route as i32 == request.route)
         {
+            if !is_join && !responded(dispatch, session, request.route, WsResponseCode::OK) {
+                return;
+            }
             drop(round);
             self.remove_state_if_same(&key, &round_handle);
             service.broadcast_connected(&key, WsCode::GAME_OVER as i32, (), dispatch);
