@@ -246,7 +246,8 @@ fn room_request_handlers_validate_payloads_permissions_and_active_hands() {
     let saved_auto = handler.handle_auto_strategy(&mut room, 1, strategy);
     assert_eq!(saved_auto.messages.len(), 1);
     assert_eq!(
-        handler.auto_strategies.lock().expect("strategy lock")["room"][&0],
+        handler.auto_strategies.lock().expect("strategy lock")
+            [&room.room_identity("room").unwrap()][&0],
         TexasHoldEmAutoStrategy::CHECK_CALL
     );
 
@@ -406,7 +407,7 @@ fn table_start_falls_back_to_the_first_seat_when_the_previous_dealer_is_gone() {
         .table_states
         .lock()
         .expect("table state lock")
-        .entry("room".to_owned())
+        .entry(room.room_identity("room").unwrap())
         .or_default()
         .dealer_position = Some(9);
 
@@ -430,7 +431,9 @@ fn next_hand_rebuys_busted_stacks_and_resets_a_replaced_seat() {
     let _ = handler.prepare_table_for_start(&room, "room", 1000);
     {
         let mut tables = handler.table_states.lock().expect("table states lock");
-        let table = tables.get_mut("room").expect("room table state");
+        let table = tables
+            .get_mut(&room.room_identity("room").unwrap())
+            .expect("room table state");
         table.bankrolls.insert(0, 0);
         table.bankrolls.insert(1, 250);
         table.bankroll_owners.insert(1, "former-guest".to_owned());
@@ -439,6 +442,132 @@ fn next_hand_rebuys_busted_stacks_and_resets_a_replaced_seat() {
     let (_, bankrolls) = handler.prepare_table_for_start(&room, "room", 1000);
     assert_eq!(bankrolls.get(&0), Some(&1000));
     assert_eq!(bankrolls.get(&1), Some(&1000));
+}
+
+fn join_two_player_table(handler: &HoldemGameHandler, room: &mut RoomService, first: u64) {
+    for (offset, name) in ["owner", "guest"].into_iter().enumerate() {
+        let session = first + offset as u64;
+        room.handle_common_request(session, &join_request(name), handler.game_id(), || {
+            handler.build_room_settings()
+        });
+        assert_eq!(room.session_position(session), Some(offset));
+    }
+}
+
+#[test]
+fn table_recreated_after_disconnect_starts_with_fresh_bankrolls_and_dealer() {
+    let handler = HoldemGameHandler::default();
+    let mut room = RoomService::default();
+    join_two_player_table(&handler, &mut room, 1);
+    handler.handle_start(&mut room, 1);
+    let old_state = handler.state("room").unwrap();
+    let current = old_state.lock().unwrap().current_position;
+    handler.handle_play(
+        &mut room,
+        current as u64 + 1,
+        serde_json::to_value(request(TexasHoldEmAction::FOLD, 0)).unwrap(),
+    );
+    {
+        let old = old_state.lock().unwrap();
+        assert_eq!(old.phase, TexasHoldEmPhase::Settlement);
+        assert!(old.chips.values().any(|&chips| chips != 1000));
+    }
+    room.disconnect(2);
+    room.disconnect(1);
+    assert!(!room.room_exists("room"));
+
+    join_two_player_table(&handler, &mut room, 3);
+    handler.handle_start(&mut room, 3);
+    let new_state = handler.state("room").unwrap();
+    assert!(!Arc::ptr_eq(&old_state, &new_state));
+    let new = new_state.lock().unwrap();
+    assert_eq!(new.dealer_position, 0);
+    assert_eq!(new.starting_chips, HashMap::from([(0, 1000), (1, 1000)]));
+}
+
+#[test]
+fn reused_room_name_does_not_carry_the_old_lobby_auto_strategy() {
+    let handler = HoldemGameHandler::default();
+    let mut room = RoomService::default();
+    join_two_player_table(&handler, &mut room, 1);
+    let configured = handler.handle_auto_strategy(
+        &mut room,
+        1,
+        serde_json::to_value(WsTexasHoldEmAutoStrategyRequest {
+            strategy: TexasHoldEmAutoStrategy::CHECK_CALL,
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        &configured.messages[0].payload,
+        OutboundPayload::Response(ws_common::RequestResponse::WithoutData(response))
+            if matches!(response.code, share_type_public::WsResponseCode::OK)
+    ));
+    room.disconnect(2);
+    room.disconnect(1);
+    assert!(!room.room_exists("room"));
+
+    join_two_player_table(&handler, &mut room, 3);
+    handler.handle_start(&mut room, 3);
+    let state = handler.state("room").unwrap();
+    {
+        let mut game = state.lock().unwrap();
+        assert_eq!(game.current_position, 0);
+        assert!(game.call_amount(0) > 0);
+        game.set_turn_countdown(0);
+    }
+    let mut dispatch = Dispatch::default();
+    handler.auto_tick(&mut room, "room", &state, &mut dispatch);
+    assert!(state.lock().unwrap().folded.contains(&0));
+}
+
+#[tokio::test]
+async fn background_task_prunes_retired_table_data_without_an_active_hand() {
+    let mut handler = HoldemGameHandler::default();
+    let mut room = RoomService::default();
+    join_two_player_table(&handler, &mut room, 1);
+    let retired = room.room_identity("room").unwrap();
+    handler.prepare_table_for_start(&room, "room", 1000);
+    handler.handle_auto_strategy(
+        &mut room,
+        1,
+        serde_json::to_value(WsTexasHoldEmAutoStrategyRequest {
+            strategy: TexasHoldEmAutoStrategy::CHECK_CALL,
+        })
+        .unwrap(),
+    );
+    assert!(handler.table_states.lock().unwrap().contains_key(&retired));
+    assert!(
+        handler
+            .auto_strategies
+            .lock()
+            .unwrap()
+            .contains_key(&retired)
+    );
+    room.disconnect(2);
+    room.disconnect(1);
+    assert!(!retired.is_live());
+
+    join_two_player_table(&handler, &mut room, 3);
+    let live = room.room_identity("room").unwrap();
+    handler.prepare_table_for_start(&room, "room", 1000);
+    let service = Arc::new(tokio::sync::Mutex::new(room));
+    let senders = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    handler.set_context(senders, service);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while handler.table_states.lock().unwrap().contains_key(&retired)
+            || handler
+                .auto_strategies
+                .lock()
+                .unwrap()
+                .contains_key(&retired)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("tick drops retired table data");
+    assert!(handler.table_states.lock().unwrap().contains_key(&live));
 }
 
 #[test]

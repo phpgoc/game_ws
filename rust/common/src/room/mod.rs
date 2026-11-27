@@ -29,7 +29,7 @@ use share_type_public::{
 
 pub(crate) use failure::GameRequestFailureToken;
 pub use model::{
-    ClientRequest, Delivery, Dispatch, OutboundPayload, RequestResponse, SessionId,
+    ClientRequest, Delivery, Dispatch, OutboundPayload, RequestResponse, RoomIdentity, SessionId,
     SettingsBuilderResult,
 };
 
@@ -1784,6 +1784,13 @@ impl RoomService {
         self.rooms
             .get(room_key)
             .map(|entry| entry.state.shared_common_state())
+    }
+
+    /// 返回从建房到解散保持稳定的房间标识，换局时仍可关联原房间的数据。
+    pub fn room_identity(&self, room_key: &str) -> Option<RoomIdentity> {
+        self.rooms
+            .get(room_key)
+            .map(|entry| RoomIdentity(Arc::downgrade(&entry.identity)))
     }
 
     /// 获取当前 configs（HashMap 形式，给游戏逻辑用）。

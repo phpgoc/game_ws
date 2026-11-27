@@ -18,7 +18,8 @@ use share_type_public::{
 use tokio::sync::Mutex;
 use ws_common::{
     ClientRequest, CommonGameState, Delivery, Dispatch, GameHandler, GameState, OutboundPayload,
-    RequestResponse, RoomService, SessionId, SessionSenders, SharedGameState, to_text_message,
+    RequestResponse, RoomIdentity, RoomService, SessionId, SessionSenders, SharedGameState,
+    to_text_message,
 };
 
 use crate::{
@@ -29,13 +30,14 @@ use crate::{
 
 pub struct HoldemGameHandler {
     states: StateRegistry,
-    auto_strategies:
-        Arc<std::sync::Mutex<HashMap<String, HashMap<usize, TexasHoldEmAutoStrategy>>>>,
-    table_states: Arc<std::sync::Mutex<HashMap<String, HoldemTableState>>>,
+    auto_strategies: AutoStrategyRegistry,
+    table_states: Arc<std::sync::Mutex<HashMap<RoomIdentity, HoldemTableState>>>,
     automatic_task: Option<tokio::task::AbortHandle>,
 }
 
 type StateRegistry = Arc<std::sync::Mutex<HashMap<String, HoldemStateHandle>>>;
+type AutoStrategyRegistry =
+    Arc<std::sync::Mutex<HashMap<RoomIdentity, HashMap<usize, TexasHoldEmAutoStrategy>>>>;
 
 #[derive(Debug, Default)]
 struct HoldemTableState {
@@ -349,8 +351,9 @@ impl HoldemGameHandler {
         members.dedup_by_key(|(position, _)| *position);
         let positions: Vec<usize> = members.iter().map(|(position, _)| *position).collect();
 
+        let identity = room_service.room_identity(room_key).expect("active table");
         let mut tables = self.table_states.lock().unwrap();
-        let table = tables.entry(room_key.to_owned()).or_default();
+        let table = tables.entry(identity).or_default();
         for (position, name) in &members {
             let changed_player = table.bankroll_owners.get(position) != Some(name);
             let busted = table
@@ -393,18 +396,38 @@ impl HoldemGameHandler {
         (dealer, table.bankrolls.clone())
     }
 
-    fn record_finished_hand(&self, room_key: &str, state: &HoldemStateHandle) {
+    fn record_finished_hand(
+        &self,
+        room_service: &RoomService,
+        room_key: &str,
+        state: &HoldemStateHandle,
+    ) {
+        let Some(identity) = room_service.room_identity(room_key) else {
+            return;
+        };
         let s = state.lock().unwrap();
         let mut tables = self.table_states.lock().unwrap();
-        let table = tables.entry(room_key.to_owned()).or_default();
+        let table = tables.entry(identity).or_default();
         table.bankrolls = s.chips.clone();
         table.bankroll_owners = s.hand_players.clone();
         table.dealer_position = Some(s.dealer_position);
     }
 
-    fn prune_table_states(&self, room_service: &RoomService) {
-        let mut tables = self.table_states.lock().unwrap();
-        tables.retain(|room_key, _| room_service.room_exists(room_key));
+    fn prune_retired_tables(&self) {
+        self.table_states
+            .lock()
+            .unwrap()
+            .retain(|identity, _| identity.is_live());
+        self.auto_strategies
+            .lock()
+            .unwrap()
+            .retain(|identity, _| identity.is_live());
+    }
+
+    fn clear_hand_strategies(&self, room_service: &RoomService, room_key: &str) {
+        if let Some(identity) = room_service.room_identity(room_key) {
+            self.auto_strategies.lock().unwrap().remove(&identity);
+        }
     }
 
     fn finish_settlement(
@@ -415,8 +438,9 @@ impl HoldemGameHandler {
     ) {
         let common = Self::common_state(state);
         self.remove_registered_state_if_same(room_key, state);
-        self.auto_strategies.lock().unwrap().remove(room_key);
-        room_service.clear_room_game_state_if_same(room_key, &common);
+        if room_service.clear_room_game_state_if_same(room_key, &common) {
+            self.clear_hand_strategies(room_service, room_key);
+        }
     }
 
     fn advance_after_action(
@@ -449,10 +473,16 @@ impl HoldemGameHandler {
 
         if should_settle {
             let mut settlement = settle_hand(state);
-            self.record_finished_hand(room_key, state);
+            self.record_finished_hand(room_service, room_key, state);
             let starting_chips = state.lock().unwrap().starting_chips.clone();
             let round = state.lock().unwrap().settlement_round;
-            let _ = crate::official::settle_round(room_service, room_key, &settlement, &starting_chips, round);
+            let _ = crate::official::settle_round(
+                room_service,
+                room_key,
+                &settlement,
+                &starting_chips,
+                round,
+            );
             let settlement_time = room_service
                 .room_configs(room_key)
                 .unwrap_or_default()
@@ -626,12 +656,15 @@ impl HoldemGameHandler {
             // introducing surprise folds, bluffs, or raises.
             Self::auto_payload_for(TexasHoldEmAutoStrategy::CHECK_CALL, call_amount)
         } else {
-            let strategy = self
-                .auto_strategies
-                .lock()
-                .unwrap()
-                .get(room_key)
-                .and_then(|strategies| strategies.get(&position).copied())
+            let strategy = room_service
+                .room_identity(room_key)
+                .and_then(|identity| {
+                    self.auto_strategies
+                        .lock()
+                        .unwrap()
+                        .get(&identity)
+                        .and_then(|strategies| strategies.get(&position).copied())
+                })
                 .unwrap_or(TexasHoldEmAutoStrategy::CHECK_FOLD);
             Self::auto_payload_for(strategy, call_amount)
         };
@@ -652,7 +685,10 @@ impl HoldemGameHandler {
                 WsResponseCode::NOT_LOGIN,
             );
         };
-        let Some(room_key) = room_service.room_key_of(session_id) else {
+        let Some(identity) = room_service
+            .room_key_of(session_id)
+            .and_then(|room_key| room_service.room_identity(&room_key))
+        else {
             return room_service.error_response(
                 session_id,
                 Routes::AUTO_STRATEGY as i32,
@@ -671,7 +707,7 @@ impl HoldemGameHandler {
         self.auto_strategies
             .lock()
             .unwrap()
-            .entry(room_key)
+            .entry(identity)
             .or_default()
             .insert(position, payload.strategy);
 
@@ -816,9 +852,7 @@ impl HoldemGameHandler {
                     WsResponseCode::NO_PERMISSION,
                 );
             }
-            if self.remove_registered_state_if_same(&room_key, &existing) {
-                self.auto_strategies.lock().unwrap().remove(&room_key);
-            }
+            self.remove_registered_state_if_same(&room_key, &existing);
         }
         let configs = room_service.room_configs(&room_key).unwrap_or_default();
         let variant = room_service
@@ -1127,10 +1161,10 @@ impl HoldemGameHandler {
             .collect();
 
         for (room_key, state, common) in stopped {
-            if self.remove_registered_state_if_same(&room_key, &state) {
-                self.auto_strategies.lock().unwrap().remove(&room_key);
+            self.remove_registered_state_if_same(&room_key, &state);
+            if room_service.clear_room_game_state_if_same(&room_key, &common) {
+                self.clear_hand_strategies(room_service, &room_key);
             }
-            room_service.clear_room_game_state_if_same(&room_key, &common);
         }
     }
 }
@@ -1175,7 +1209,7 @@ impl GameHandler for HoldemGameHandler {
     ) {
         if matches!(request.route, r if r == Routes::QUIT as i32 || r == Routes::DISBAND as i32) {
             self.prune_stopped_states(room_service);
-            self.prune_table_states(room_service);
+            self.prune_retired_tables();
         }
         if request.route != Routes::JOIN as i32 || !join_succeeded(dispatch, session_id) {
             return;
@@ -1190,10 +1224,12 @@ impl GameHandler for HoldemGameHandler {
             return;
         };
         let name = room_service.session_name(session_id);
-        if state.lock().unwrap().replace_hand_player(position, &name) {
+        if state.lock().unwrap().replace_hand_player(position, &name)
+            && let Some(identity) = room_service.room_identity(&room_key)
+        {
             // A replacement controls the inherited hand from this point, but
             // should not inherit the disconnected player's auto strategy.
-            if let Some(strategies) = self.auto_strategies.lock().unwrap().get_mut(&room_key) {
+            if let Some(strategies) = self.auto_strategies.lock().unwrap().get_mut(&identity) {
                 strategies.remove(&position);
             }
         }
@@ -1249,6 +1285,8 @@ impl GameHandler for HoldemGameHandler {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             loop {
                 ticker.tick().await;
+                // Scheduled removal may occur while no game is running.
+                handler.prune_retired_tables();
                 let rooms: Vec<(String, HoldemStateHandle)> = handler
                     .states
                     .lock()
@@ -1261,7 +1299,6 @@ impl GameHandler for HoldemGameHandler {
                 }
                 let mut room = room_service.lock().await;
                 let mut dispatch = Dispatch::default();
-                let mut stale_rooms = Vec::new();
                 for (room_key, state) in rooms {
                     let common = HoldemGameHandler::common_state(&state);
                     let is_current = room
@@ -1269,20 +1306,14 @@ impl GameHandler for HoldemGameHandler {
                         .is_some_and(|current| Arc::ptr_eq(&current, &common));
                     let stop_requested = common.lock().unwrap().stop_requested();
                     if !is_current || stop_requested {
-                        if stop_requested {
-                            room.clear_room_game_state_if_same(&room_key, &common);
+                        if stop_requested && room.clear_room_game_state_if_same(&room_key, &common)
+                        {
+                            handler.clear_hand_strategies(&room, &room_key);
                         }
-                        stale_rooms.push((room_key, state));
+                        handler.remove_registered_state_if_same(&room_key, &state);
                         continue;
                     }
                     handler.auto_tick(&mut room, &room_key, &state, &mut dispatch);
-                }
-                if !stale_rooms.is_empty() {
-                    for (room_key, state) in stale_rooms {
-                        if handler.remove_registered_state_if_same(&room_key, &state) {
-                            handler.auto_strategies.lock().unwrap().remove(&room_key);
-                        }
-                    }
                 }
                 if dispatch.messages.is_empty() {
                     continue;
@@ -1349,7 +1380,7 @@ mod tests {
             .auto_strategies
             .lock()
             .unwrap()
-            .entry("room".to_string())
+            .entry(room.room_identity("room").unwrap())
             .or_default()
             .insert(2, TexasHoldEmAutoStrategy::CHECK_FOLD);
 
@@ -1551,7 +1582,8 @@ mod tests {
             state.chips.insert(0, 1200);
             state.chips.insert(1, 1000);
         }
-        handler.record_finished_hand("room", &finished);
+        handler.record_finished_hand(&room, "room", &finished);
+        room.reset_room_common_state_for_new_game("room").unwrap();
         let (second_dealer, second_bankrolls) =
             handler.prepare_table_for_start(&room, "room", 1000);
         assert_eq!(second_dealer, 1);
@@ -1652,7 +1684,7 @@ mod tests {
                 .auto_strategies
                 .lock()
                 .unwrap()
-                .get("room")
+                .get(&room.room_identity("room").unwrap())
                 .and_then(|strategies| strategies.get(&0).copied()),
             Some(TexasHoldEmAutoStrategy::CHECK_CALL)
         );
@@ -1833,7 +1865,7 @@ mod tests {
             .auto_strategies
             .lock()
             .unwrap()
-            .entry("room".to_string())
+            .entry(room.room_identity("room").unwrap())
             .or_default()
             .insert(1, TexasHoldEmAutoStrategy::CHECK_CALL);
 
@@ -1865,7 +1897,7 @@ mod tests {
                 .auto_strategies
                 .lock()
                 .unwrap()
-                .get("room")
+                .get(&room.room_identity("room").unwrap())
                 .and_then(|strategies| strategies.get(&1).copied()),
             Some(TexasHoldEmAutoStrategy::CHECK_CALL)
         );

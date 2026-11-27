@@ -1,6 +1,8 @@
 //! 房间服务和游戏 handler 之间共享的消息模型。
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Weak;
 
 use serde::Serialize;
 
@@ -10,6 +12,30 @@ use share_type_public::{CommonEvent, GameParam, WsRequest, WsWithoutDataResponse
 use crate::GameSettings;
 
 pub type ClientRequest = WsRequest<Value>;
+
+/// 用于服务端缓存的房间实例标识，持有它不会延长房间生命周期。
+#[derive(Clone, Debug)]
+pub struct RoomIdentity(pub(super) Weak<()>);
+
+impl RoomIdentity {
+    pub fn is_live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
+impl PartialEq for RoomIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for RoomIdentity {}
+
+impl Hash for RoomIdentity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self.0.as_ptr(), state);
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Delivery {

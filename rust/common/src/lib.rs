@@ -37,7 +37,7 @@ pub use game_state::{CommonGameState, GameState, SharedGameState};
 pub use official::{OfficialMatchHandle, OfficialMatchInfo, OfficialPlayerSession};
 pub use room::{
     ClientRequest, Delivery, Dispatch, OfficialStartIdentity, OutboundPayload, RequestResponse,
-    RoomService, SessionId, SettingsBuilderResult,
+    RoomIdentity, RoomService, SessionId, SettingsBuilderResult,
 };
 pub use runtime::{
     GameHandler, GameRegistry, GameRegistryListener, JoinAuthorization, JoinAuthorizationFuture,
