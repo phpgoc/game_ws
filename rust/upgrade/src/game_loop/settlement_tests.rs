@@ -12,8 +12,12 @@ impl GameState for Running {
 }
 
 fn settling() -> Loop {
+    running(UpgradePhase::Settlement)
+}
+
+pub(super) fn running(phase: UpgradePhase) -> Loop {
     let (mut room, common) = room_with_players();
-    let state = state_handle(common.clone(), UpgradePhase::Settlement);
+    let state = state_handle(common.clone(), phase);
     {
         let mut game = state.lock().unwrap();
         game.rules.bottom_card_count = 2;

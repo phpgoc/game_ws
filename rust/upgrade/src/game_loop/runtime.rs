@@ -2,6 +2,7 @@
 
 use super::*;
 use std::collections::HashMap;
+use tokio::sync::Semaphore;
 
 struct Loop {
     key: String,
@@ -59,6 +60,18 @@ impl Loop {
     }
 
     async fn step(&self) -> Step {
+        self.step_with_play(
+            automatic_play::calculation_slots(),
+            UpgradeGameState::choose_timeout_play,
+        )
+        .await
+    }
+
+    async fn step_with_play(
+        &self,
+        slots: Arc<Semaphore>,
+        calculate: impl FnOnce(&UpgradeGameState, usize) -> Option<Vec<i32>> + Send + 'static,
+    ) -> Step {
         let room = self.service.lock().await;
         if !room_uses_common_state(&room, &self.key, &self.common) {
             return Step::Stop;
@@ -93,9 +106,12 @@ impl Loop {
             }
             UpgradePhase::Play => {
                 let away_time = self.configs.get(KEY_AWAY_TIME).copied().unwrap_or(5).max(1) as u32;
-                let dispatch =
-                    timeout_play_dispatch(&self.key, &self.state, &room, play_time, away_time);
-                deliver(dispatch, &self.senders).await;
+                let prepared = automatic_play::prepare(&self.state, play_time, away_time);
+                drop(room);
+                if let Some((turn, snapshot)) = prepared {
+                    self.automatic_play(turn, snapshot, slots, calculate, play_time)
+                        .await;
+                }
                 Step::Wait(Duration::from_secs(1))
             }
             UpgradePhase::Settlement => Step::Settle(Duration::from_secs(
@@ -108,6 +124,58 @@ impl Loop {
             UpgradePhase::Start => Step::Stop,
         }
         // room 在所有消息入队后释放；策略内的同步牌局锁不跨越 await。
+    }
+
+    async fn is_current_play(&self, turn: automatic_play::Turn) -> bool {
+        let room = self.service.lock().await;
+        room_uses_common_state(&room, &self.key, &self.common) && turn.matches(&self.state)
+    }
+
+    async fn automatic_play(
+        &self,
+        turn: automatic_play::Turn,
+        snapshot: UpgradeGameState,
+        slots: Arc<Semaphore>,
+        calculate: impl FnOnce(&UpgradeGameState, usize) -> Option<Vec<i32>> + Send + 'static,
+        play_time: u32,
+    ) {
+        let work = async {
+            let permit = slots.acquire_owned().await.ok()?;
+            if !self.is_current_play(turn).await {
+                return None;
+            }
+            let cards = tokio::task::spawn_blocking(move || {
+                // 房间提前离开时，仍由计算线程持有许可直到计算结束。
+                let _permit = permit;
+                calculate(&snapshot, turn.position())
+            })
+            .await
+            .unwrap_or_else(|error| {
+                ws_common::tracing::warn!(%error, "upgrade automatic play calculation failed");
+                None
+            });
+            Some(cards)
+        };
+        tokio::pin!(work);
+        let cards = loop {
+            tokio::select! {
+                result = &mut work => {
+                    let Some(cards) = result else { return };
+                    break cards;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if !self.is_current_play(turn).await {
+                        return;
+                    }
+                }
+            }
+        };
+        let room = self.service.lock().await;
+        if room_uses_common_state(&room, &self.key, &self.common) {
+            let dispatch =
+                automatic_play::apply(&self.key, &self.state, &room, play_time, turn, cards);
+            deliver(dispatch, &self.senders).await;
+        }
     }
 
     async fn finish_settlement(&self) -> Option<Duration> {
@@ -186,3 +254,7 @@ impl Loop {
 #[cfg(test)]
 #[path = "settlement_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "automatic_play_tests.rs"]
+mod automatic_play_tests;

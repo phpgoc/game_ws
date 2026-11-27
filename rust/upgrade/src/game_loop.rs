@@ -15,8 +15,10 @@ use crate::{
     game_setting::{
         KEY_AWAY_TIME, KEY_DEAL_TIME, KEY_FIRST_DEAL_TIME, KEY_PLAY_TIME, KEY_SETTLEMENT_TIME,
     },
-    state::{PLAYER_COUNT, UpgradeStateHandle},
+    state::{PLAYER_COUNT, UpgradeGameState, UpgradeStateHandle},
 };
+
+mod automatic_play;
 
 fn stop_requested(state: &UpgradeStateHandle) -> bool {
     state.lock().unwrap().stop_requested()
@@ -331,111 +333,6 @@ fn timeout_bury_dispatch(
         snapshot,
         &mut dispatch,
     );
-    dispatch
-}
-
-fn timeout_play_dispatch(
-    room_key: &str,
-    state: &UpgradeStateHandle,
-    room: &RoomService,
-    play_time: u32,
-    away_time: u32,
-) -> Dispatch {
-    let mut dispatch = Dispatch::default();
-    let member_timeout_position =
-        timed_out_member_position(room_key, state, room, UpgradePhase::Play);
-    let mut away_event = None;
-    let result = {
-        let mut guard = state.lock().unwrap();
-        if guard.phase != UpgradePhase::Play
-            || guard.stop_requested()
-            || guard.base.lock().unwrap().paused
-        {
-            return dispatch;
-        }
-        let position = guard.current_position;
-        let controlled = is_ai_controlled_position(&guard, position);
-        if !controlled && guard.base.lock().unwrap().turn_countdown > 0 {
-            // A disconnect after the turn started must converge to the short
-            // away window. Bury is handled separately and remains complete.
-            let inactive = {
-                let base = guard.base.lock().unwrap();
-                base.is_away(position) || base.is_disconnected(position)
-            };
-            let limit = if inactive {
-                away_time.max(1)
-            } else {
-                play_time.max(1)
-            };
-            let countdown = guard
-                .base
-                .lock()
-                .unwrap()
-                .turn_countdown
-                .min(limit)
-                .saturating_sub(1);
-            guard.set_turn_countdown(countdown);
-            None
-        } else {
-            if !controlled {
-                away_event = mark_timed_out_human(&guard, position, member_timeout_position);
-            }
-            match guard.timeout_play() {
-                Ok(Some(resolution)) => {
-                    if !resolution.finished {
-                        guard.set_turn_countdown(play_time);
-                    }
-                    Some((
-                        position,
-                        guard.player_name(position),
-                        resolution,
-                        guard.current_position,
-                        guard.trick_index,
-                        guard.private_hand(position).len(),
-                        guard.snapshot(),
-                    ))
-                }
-                _ => None,
-            }
-        }
-    };
-    if let Some(event) = away_event {
-        room.broadcast(room_key, WsCode::AWAY as i32, event, &mut dispatch);
-    }
-    let Some((position, name, resolution, next_position, trick_index, remaining, snapshot)) =
-        result
-    else {
-        return dispatch;
-    };
-    room.broadcast(
-        room_key,
-        WsCode::PLAY as i32,
-        WsUpgradePlayEvent {
-            position: position as i32,
-            name,
-            cards: resolution.played_cards,
-            trick_index,
-            next_position: next_position as i32,
-            remaining_hand_count: remaining as i32,
-            failed_throw: resolution.failed_throw,
-        },
-        &mut dispatch,
-    );
-    room.broadcast(
-        room_key,
-        WsCode::TABLE_SNAPSHOT as i32,
-        snapshot,
-        &mut dispatch,
-    );
-    if resolution.finished {
-        let settlement = state.lock().unwrap().settlement_event();
-        room.broadcast(
-            room_key,
-            WsCode::GAME_OVER as i32,
-            settlement,
-            &mut dispatch,
-        );
-    }
     dispatch
 }
 

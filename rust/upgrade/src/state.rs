@@ -47,7 +47,7 @@ pub struct UpgradeRules {
     pub trump_suit: Option<Suit>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct UpgradeGameState {
     /// 牌局循环独占的可变事实，外层 handle 只提供线程安全共享。
     pub base: Arc<Mutex<CommonGameState>>,
@@ -895,12 +895,22 @@ impl UpgradeGameState {
             return Ok(None);
         }
         let position = self.current_position;
-        let Some(cards) =
-            crate::ai::decide(self, position).or_else(|| self.choose_fallback_play(position))
-        else {
+        let Some(cards) = self.choose_timeout_play(position) else {
             return Ok(None);
         };
         self.play_cards(position, cards).map(Some)
+    }
+
+    pub(crate) fn choose_timeout_play(&self, position: usize) -> Option<Vec<i32>> {
+        crate::ai::decide(self, position).or_else(|| self.choose_fallback_play(position))
+    }
+
+    pub(crate) fn snapshot_for_automatic_play(&self) -> Self {
+        // 策略只读牌局。计算副本不能访问线上房间的成员状态或同步锁。
+        Self {
+            base: Arc::default(),
+            ..self.clone()
+        }
     }
 
     pub(crate) fn choose_fallback_bury(&self) -> Option<Vec<i32>> {

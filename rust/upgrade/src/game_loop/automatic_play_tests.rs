@@ -1,0 +1,230 @@
+use super::super::coverage_tests::ROOM_KEY;
+use super::{tests::running, *};
+use share_type_public::{GameId, Routes};
+use tokio::sync::oneshot;
+use ws_common::{ClientRequest, session_sender_channel};
+
+fn playing() -> Loop {
+    let table = running(UpgradePhase::Play);
+    table.state.lock().unwrap().hands =
+        HashMap::from([(0, vec![1, 2]), (1, vec![14]), (2, vec![27]), (3, vec![40])]);
+    {
+        let mut base = table.common.lock().unwrap();
+        base.set_member_position(0, true);
+        base.mark_away(0);
+        base.mark_ai_takeover_position(0);
+        base.turn_countdown = 30;
+    }
+    table
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn play_calculation_releases_all_live_locks_until_ordered_commit() {
+    let table = Arc::new(playing());
+    let (sender, mut receiver, _) = session_sender_channel(16);
+    table.senders.lock().await.insert(1, sender);
+    let (begun, started) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    let step = tokio::spawn({
+        let table = table.clone();
+        async move {
+            table
+                .step_with_play(Arc::new(Semaphore::new(1)), move |snapshot, position| {
+                    begun.send(snapshot.private_hand(position)).unwrap();
+                    wait.blocking_recv().unwrap();
+                    Some(vec![2])
+                })
+                .await
+        }
+    });
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), started)
+            .await
+            .unwrap()
+            .unwrap(),
+        vec![1, 2]
+    );
+    let live_locks_released = tokio::time::timeout(Duration::from_secs(1), async {
+        let _room = table.service.lock().await;
+        table.state.try_lock().is_ok() && table.common.try_lock().is_ok()
+    })
+    .await
+    .unwrap_or(false);
+    // Block delivery after the state change to check the foreground ordering contract.
+    let senders = table.senders.lock().await;
+    release.send(()).unwrap();
+    assert!(live_locks_released);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !table.state.lock().unwrap().play_history.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(table.service.try_lock().is_err());
+    assert_eq!(table.state.lock().unwrap().hands[&0], vec![1]);
+    assert!(receiver.try_recv().is_err());
+    drop(senders);
+    assert!(matches!(step.await.unwrap(), Step::Wait(_)));
+    let play: serde_json::Value =
+        serde_json::from_str(receiver.try_recv().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(play["code"], WsCode::PLAY as i32);
+    assert_eq!(play["data"]["cards"], serde_json::json!([2]));
+    let snapshot: serde_json::Value =
+        serde_json::from_str(receiver.try_recv().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(snapshot["code"], WsCode::TABLE_SNAPSHOT as i32);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn taking_control_back_abandons_the_old_play_even_if_the_worker_keeps_running() {
+    let table = Arc::new(playing());
+    let (sender, mut receiver, _) = session_sender_channel(16);
+    table.senders.lock().await.insert(1, sender);
+    let slots = Arc::new(Semaphore::new(1));
+    let (begun, started) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    let step = tokio::spawn({
+        let table = table.clone();
+        let slots = slots.clone();
+        async move {
+            table
+                .step_with_play(slots, move |_, _| {
+                    begun.send(()).unwrap();
+                    wait.blocking_recv().unwrap();
+                    Some(vec![2])
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), started)
+        .await
+        .unwrap()
+        .unwrap();
+    {
+        let mut room = tokio::time::timeout(Duration::from_secs(2), table.service.lock())
+            .await
+            .expect("the BACK request must reach the room while AI is calculating");
+        room.handle_common_request(
+            1,
+            &ClientRequest {
+                route: Routes::BACK as i32,
+                data: serde_json::Value::Null,
+            },
+            GameId::UPGRADE,
+            crate::game_setting::build_upgrade_settings,
+        )
+        .expect("BACK is a common request");
+    }
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), step)
+            .await
+            .unwrap()
+            .unwrap(),
+        Step::Wait(_)
+    ));
+    assert_eq!(slots.available_permits(), 0);
+    assert_eq!(table.state.lock().unwrap().hands[&0], vec![1, 2]);
+    assert!(!table.common.lock().unwrap().is_ai_takeover_position(0));
+    assert!(receiver.try_recv().is_err());
+    release.send(()).unwrap();
+    let _permit = tokio::time::timeout(Duration::from_secs(2), slots.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(table.state.lock().unwrap().play_history.is_empty());
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn old_play_cannot_reach_a_replaced_room() {
+    let table = Arc::new(playing());
+    let (sender, mut receiver, _) = session_sender_channel(16);
+    table.senders.lock().await.insert(1, sender);
+    let (begun, started) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    let step = tokio::spawn({
+        let table = table.clone();
+        async move {
+            table
+                .step_with_play(Arc::new(Semaphore::new(1)), move |_, _| {
+                    begun.send(()).unwrap();
+                    wait.blocking_recv().unwrap();
+                    Some(vec![2])
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), started)
+        .await
+        .unwrap()
+        .unwrap();
+    let replacement = tokio::time::timeout(Duration::from_secs(2), table.service.lock())
+        .await
+        .unwrap()
+        .reset_room_common_state_for_new_game(ROOM_KEY)
+        .unwrap();
+    release.send(()).unwrap();
+    assert!(matches!(step.await.unwrap(), Step::Wait(_)));
+    assert!(table.state.lock().unwrap().play_history.is_empty());
+    assert!(receiver.try_recv().is_err());
+    assert!(Arc::ptr_eq(
+        &replacement,
+        &table
+            .service
+            .lock()
+            .await
+            .room_common_state(ROOM_KEY)
+            .unwrap()
+    ));
+}
+
+#[tokio::test]
+async fn old_play_is_discarded_when_the_same_seat_leads_the_next_trick() {
+    let table = playing();
+    let room = table.service.lock().await;
+    let (turn, _) = {
+        table.state.lock().unwrap().hands = HashMap::from([
+            (0, vec![13, 12]),
+            (1, vec![3, 4]),
+            (2, vec![5, 6]),
+            (3, vec![7, 8]),
+        ]);
+        automatic_play::prepare(&table.state, 30, 5).unwrap()
+    };
+    {
+        let mut state = table.state.lock().unwrap();
+        for (position, card) in [13, 3, 5, 7].into_iter().enumerate() {
+            assert!(!state.play_cards(position, vec![card]).unwrap().finished);
+        }
+        assert_eq!(state.current_position, 0);
+        assert_eq!(state.trick_index, 1);
+    }
+    let dispatch = automatic_play::apply(ROOM_KEY, &table.state, &room, 30, turn, Some(vec![12]));
+    assert!(dispatch.messages.is_empty());
+    let state = table.state.lock().unwrap();
+    assert_eq!(state.hands[&0], vec![12]);
+    assert_eq!(state.play_history.len(), 4);
+}
+
+#[tokio::test]
+async fn failed_automatic_play_worker_uses_a_legal_fallback() {
+    let table = playing();
+    assert!(matches!(
+        table
+            .step_with_play(Arc::new(Semaphore::new(1)), |_, _| panic!(
+                "test calculation failure"
+            ))
+            .await,
+        Step::Wait(_)
+    ));
+    {
+        let state = table.state.lock().unwrap();
+        assert_eq!(state.play_history[0].cards, vec![1]);
+        assert_eq!(state.current_position, 1);
+        assert_eq!(state.hands[&0], vec![2]);
+    }
+    assert!(table.service.lock().await.room_exists(ROOM_KEY));
+}

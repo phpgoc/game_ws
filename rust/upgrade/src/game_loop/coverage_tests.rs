@@ -15,8 +15,8 @@ use ws_common::{
 };
 
 use super::{
-    build_deal_dispatch, build_lobby_dispatch, deliver, push_private, timeout_bury_dispatch,
-    timeout_play_dispatch,
+    automatic_play, build_deal_dispatch, build_lobby_dispatch, deliver, push_private,
+    timeout_bury_dispatch,
 };
 use crate::{
     game_setting::{KEY_PLAY_TIME, build_upgrade_settings},
@@ -24,6 +24,20 @@ use crate::{
 };
 
 pub(super) const ROOM_KEY: &str = "upgrade-loop-coverage";
+
+fn timeout_play_dispatch(
+    room_key: &str,
+    state: &UpgradeStateHandle,
+    room: &RoomService,
+    play_time: u32,
+    away_time: u32,
+) -> ws_common::Dispatch {
+    let Some((turn, snapshot)) = automatic_play::prepare(state, play_time, away_time) else {
+        return ws_common::Dispatch::default();
+    };
+    let cards = snapshot.choose_timeout_play(turn.position());
+    automatic_play::apply(room_key, state, room, play_time, turn, cards)
+}
 
 fn join_request(name: &str) -> ClientRequest {
     ClientRequest {

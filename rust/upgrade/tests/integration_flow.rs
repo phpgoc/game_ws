@@ -2639,17 +2639,25 @@ async fn upgrade_ws_auto_buries_after_three_play_windows() {
     .await;
     assert_eq!(buried["data"]["position"], json!(dealer_position));
     assert_eq!(buried["data"]["bottom_card_count"], json!(10));
+    let hand = wait_for_event(
+        &mut *clients[dealer_position],
+        UpgradeWsCode::HAND_UPDATED as i32,
+    )
+    .await;
+    let hand = hand["data"]["cards"].as_array().expect("hand after bury");
     let play_snapshot = wait_for_phase(&mut *clients[dealer_position], UpgradePhase::Play).await;
     assert_eq!(play_snapshot["data"]["round_index"], json!(0));
     assert_eq!(play_snapshot["data"]["turn_countdown"], json!(1));
 
-    // The first play window must also be server-driven: after the same
-    // timeout contract expires, the dealer's legal opening single is played
-    // and the table advances instead of remaining stuck in Play.
+    // The server plays the dealer's opening and advances the table after timeout.
     let auto_play = wait_for_event(&mut *clients[dealer_position], WsCode::PLAY as i32).await;
     assert_eq!(auto_play["data"]["position"], json!(dealer_position));
-    assert_eq!(auto_play["data"]["cards"].as_array().map(Vec::len), Some(1));
-    assert_eq!(auto_play["data"]["remaining_hand_count"], json!(37));
+    let played = auto_play["data"]["cards"].as_array().expect("played cards");
+    assert!(!played.is_empty() && played.iter().all(|card| hand.contains(card)));
+    assert_eq!(
+        auto_play["data"]["remaining_hand_count"],
+        json!(hand.len() - played.len())
+    );
     let after_auto_play = wait_for_phase(&mut *clients[dealer_position], UpgradePhase::Play).await;
     assert_eq!(
         after_auto_play["data"]["current_position"],
