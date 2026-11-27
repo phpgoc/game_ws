@@ -92,6 +92,7 @@ async fn network_result_keeps_state_locked_until_start_state_is_queued() {
         sender,
         WsP2pNetworkResultRequest {
             request_id: None,
+            pairing_id: None,
             direct: true,
         },
     )
@@ -114,6 +115,7 @@ async fn signal_keeps_state_locked_until_the_selected_peers_message_is_queued() 
         sender,
         WsP2pSignalRequest {
             request_id: None,
+            pairing_id: None,
             target_position: 1,
             kind: P2pSignalKind::OFFER,
             sdp: Some("v=0".into()),
@@ -136,7 +138,7 @@ async fn signal_keeps_state_locked_until_the_selected_peers_message_is_queued() 
 #[tokio::test]
 async fn refreshed_ice_keeps_state_locked_until_its_pairing_config_is_queued() {
     let (state, sender, _rx, _second_rx) = paired().await;
-    let deliveries = refresh_ice_config(&state, &ice(), 1, sender).await;
+    let deliveries = refresh_ice_config(&state, &ice(), 1, sender, None).await;
     let ordered = state.try_lock().is_err();
     deliver(deliveries);
     assert!(state.try_lock().is_ok());
@@ -157,6 +159,7 @@ async fn ordered_dispatch_preserves_request_ids_without_annotating_peer_events()
         sender,
         WsP2pNetworkResultRequest {
             request_id: Some("network-1".into()),
+            pairing_id: None,
             direct: true,
         },
     )
@@ -224,6 +227,7 @@ async fn a_full_queue_does_not_prevent_the_other_peer_receiving_committed_state(
         first,
         WsP2pNetworkResultRequest {
             request_id: None,
+            pairing_id: None,
             direct: true,
         },
     )

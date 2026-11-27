@@ -65,6 +65,7 @@ pub use games::p2p::WsP2pNetworkResultRequest;
 pub use games::p2p::WsP2pPeer;
 pub use games::p2p::WsP2pPeerLeftEvent;
 pub use games::p2p::WsP2pPeerStateEvent;
+pub use games::p2p::WsP2pRefreshIceConfigRequest;
 pub use games::p2p::WsP2pSignalEvent;
 pub use games::p2p::WsP2pSignalRequest;
 pub use games::p2p::WsP2pStartStateEvent;

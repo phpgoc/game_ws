@@ -20,8 +20,8 @@ use serde_json::Value;
 use share_type_public::{
     CommonEvent, P2pRoutes, P2pSignalKind, P2pStartState, P2pWsCode, WsP2pJoinRequest,
     WsP2pJoinResponse, WsP2pNetworkResultRequest, WsP2pPeer, WsP2pPeerLeftEvent,
-    WsP2pPeerStateEvent, WsP2pSignalEvent, WsP2pSignalRequest, WsP2pStartStateEvent, WsRequest,
-    WsResponse, WsResponseCode, WsWithoutDataResponse,
+    WsP2pPeerStateEvent, WsP2pRefreshIceConfigRequest, WsP2pSignalEvent, WsP2pSignalRequest,
+    WsP2pStartStateEvent, WsRequest, WsResponse, WsResponseCode, WsWithoutDataResponse,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -116,6 +116,7 @@ struct Peer {
 
 struct Room {
     peers: [Option<Peer>; 2],
+    pairing_id: Option<String>,
     turn_offered: bool,
 }
 
@@ -177,6 +178,7 @@ impl P2pRuntimeOptions {
 struct SignalingState {
     rooms: HashMap<RoomKey, Room>,
     memberships: HashMap<SessionId, Membership>,
+    next_pairing_id: u64,
     queue_budgets: Arc<RuntimeBudgets>,
 }
 
@@ -237,6 +239,7 @@ async fn forward_signal<'a>(
         let target = state
             .rooms
             .get(&membership.key)
+            .filter(|room| room.accepts_pairing(signal.pairing_id.as_deref()))
             .and_then(|room| room.peers.get(signal.target_position as usize))
             .and_then(Option::as_ref)
             .cloned();
@@ -294,7 +297,9 @@ async fn report_network_result<'a>(
             )]
             .into();
         };
-        if room.peers[1 - membership.position].is_none() {
+        if room.peers[1 - membership.position].is_none()
+            || !room.accepts_pairing(result.pairing_id.as_deref())
+        {
             return vec![response_delivery(
                 sender,
                 P2pRoutes::NETWORK_RESULT as i32,
@@ -627,7 +632,18 @@ async fn handle_request<'a>(
             report_network_result(state, ice_config, options, session_id, sender, result).await
         }
         route if route == P2pRoutes::REFRESH_ICE_CONFIG as i32 => {
-            refresh_ice_config(state, ice_config, session_id, sender).await
+            let Ok(refresh) =
+                serde_json::from_value::<Option<WsP2pRefreshIceConfigRequest>>(request.data)
+            else {
+                return vec![response_delivery(
+                    sender,
+                    route,
+                    WsResponseCode::ERROR_FORMAT,
+                )]
+                .into();
+            };
+            let pairing_id = refresh.and_then(|refresh| refresh.pairing_id);
+            refresh_ice_config(state, ice_config, session_id, sender, pairing_id.as_deref()).await
         }
         route => vec![response_delivery(
             sender,
@@ -733,7 +749,13 @@ async fn join_room<'a>(
         return Vec::new().into();
     }
     let (position, peer, ice_targets, peer_state_targets, start_state_targets, room_is_full) = {
-        if state.memberships.contains_key(&session_id) {
+        let SignalingState {
+            rooms,
+            memberships,
+            next_pairing_id,
+            ..
+        } = &mut *state;
+        if memberships.contains_key(&session_id) {
             return vec![response_delivery(
                 sender,
                 P2pRoutes::JOIN as i32,
@@ -741,7 +763,7 @@ async fn join_room<'a>(
             )]
             .into();
         }
-        let room = state.rooms.entry(key.clone()).or_insert_with(Room::new);
+        let room = rooms.entry(key.clone()).or_insert_with(Room::new);
         let Some(position) = room.peers.iter().position(Option::is_none) else {
             return vec![response_delivery(
                 sender,
@@ -762,6 +784,10 @@ async fn join_room<'a>(
             name: peer.name.clone(),
         });
         let room_is_full = room.peers.iter().all(Option::is_some);
+        if room_is_full {
+            *next_pairing_id = next_pairing_id.wrapping_add(1);
+            room.pairing_id = Some(next_pairing_id.to_string());
+        }
         let ice_targets = if room_is_full {
             room.peers
                 .iter()
@@ -784,6 +810,7 @@ async fn join_room<'a>(
                     Some((
                         own.sender.clone(),
                         WsP2pPeerStateEvent {
+                            pairing_id: room.pairing_id.clone(),
                             self_position: own_position as i32,
                             peer_position: (1 - own_position) as i32,
                             peer_name: other.name.clone(),
@@ -800,9 +827,7 @@ async fn join_room<'a>(
             .iter()
             .filter_map(|peer| peer.as_ref().map(|peer| peer.sender.clone()))
             .collect::<Vec<_>>();
-        state
-            .memberships
-            .insert(session_id, Membership { key, position });
+        memberships.insert(session_id, Membership { key, position });
         (
             position,
             peer,
@@ -856,16 +881,17 @@ async fn refresh_ice_config<'a>(
     ice_config: &IceServiceConfig,
     session_id: SessionId,
     sender: Sender,
+    pairing_id: Option<&str>,
 ) -> PendingDispatch<'a> {
     let state = state.lock().await;
     let membership_info = {
         state.memberships.get(&session_id).and_then(|membership| {
             let room = state.rooms.get(&membership.key)?;
             let peer = room.peers.get(membership.position)?.as_ref()?;
-            (peer.session_id == session_id).then_some((membership.position, room.turn_offered))
+            (peer.session_id == session_id).then_some((membership.position, room))
         })
     };
-    let Some((position, turn_enabled)) = membership_info else {
+    let Some((position, room)) = membership_info else {
         return vec![response_delivery(
             sender,
             P2pRoutes::REFRESH_ICE_CONFIG as i32,
@@ -873,13 +899,21 @@ async fn refresh_ice_config<'a>(
         )]
         .into();
     };
+    if !room.accepts_pairing(pairing_id) {
+        return vec![response_delivery(
+            sender,
+            P2pRoutes::REFRESH_ICE_CONFIG as i32,
+            WsResponseCode::NO_PERMISSION,
+        )]
+        .into();
+    }
 
     let mut deliveries = vec![response_delivery(
         sender.clone(),
         P2pRoutes::REFRESH_ICE_CONFIG as i32,
         WsResponseCode::OK,
     )];
-    match ice_config.issue_event_with_turn(session_id, position, turn_enabled) {
+    match ice_config.issue_event_with_turn(session_id, position, room.turn_offered) {
         Ok(event) => deliveries.push(event_delivery(sender, P2pWsCode::ICE_CONFIG, &event)),
         Err(_) => deliveries.push(response_delivery(
             sender,
@@ -902,6 +936,7 @@ async fn leave_room(
     let mut remove_room = false;
     if let Some(room) = state.rooms.get_mut(&membership.key) {
         room.peers[membership.position] = None;
+        room.pairing_id = None;
         room.turn_offered = false;
         if let Some(peer) = room.peers[1 - membership.position].as_mut() {
             // A replacement peer needs a new direct-connect attempt and, if
@@ -1275,8 +1310,13 @@ impl Room {
     fn new() -> Self {
         Self {
             peers: [None, None],
+            pairing_id: None,
             turn_offered: false,
         }
+    }
+
+    fn accepts_pairing(&self, pairing_id: Option<&str>) -> bool {
+        pairing_id.is_none_or(|id| self.pairing_id.as_deref() == Some(id))
     }
 }
 
@@ -1439,6 +1479,7 @@ mod tests {
 
         let signal = WsP2pSignalRequest {
             request_id: None,
+            pairing_id: None,
             target_position: 1,
             kind: P2pSignalKind::OFFER,
             sdp: Some("v=0".into()),

@@ -87,7 +87,19 @@ pub struct WsP2pNetworkResultRequest {
     /// 请求关联标识；旧客户端可省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// 对应 PEER_STATE 的配对标识，旧客户端可省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_id: Option<String>,
     pub direct: bool,
+}
+
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WsP2pRefreshIceConfigRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_id: Option<String>,
 }
 
 #[typeshare]
@@ -120,6 +132,9 @@ pub struct WsP2pPeerLeftEvent {
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WsP2pPeerStateEvent {
+    /// 更换任一玩家后生成新的配对标识。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_id: Option<String>,
     pub self_position: i32,
     pub peer_position: i32,
     pub peer_name: String,
@@ -149,6 +164,9 @@ pub struct WsP2pSignalRequest {
     /// 请求关联标识；旧客户端可省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// 对应 PEER_STATE 的配对标识，旧客户端可省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_id: Option<String>,
     pub target_position: i32,
     pub kind: P2pSignalKind,
     #[serde(skip_serializing_if = "Option::is_none")]
