@@ -12,11 +12,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use ws_common::{ClientRequest, CommonGameState, OutboundPayload, RoomService, SessionSenders};
 
 use super::{
-    StateRegistry, TractorGameState, TractorStateHandle, build_auto_bury_dispatch,
-    build_auto_dispatch, build_deal_dispatch, current_bury_time, current_play_time,
-    position_has_active_membership, remove_registered_state_if_same, room_uses_common_state,
+    StateRegistry, TractorGameState, TractorStateHandle, automatic, build_deal_dispatch,
+    current_bury_time, current_play_time, remove_registered_state_if_same, room_uses_common_state,
     settlement_event, settlement_time, sleep_or_stop, start_game_loop, stop_requested,
-    timed_out_human_position,
 };
 use crate::game_setting::{
     KEY_AI_ACTION_TIME, KEY_AWAY_TIME, KEY_PLAY_TIME, KEY_SETTLEMENT_TIME, build_tractor_settings,
@@ -25,7 +23,26 @@ use crate::game_state::TractorRules;
 
 pub(super) const ROOM_KEY: &str = "loop-coverage";
 
-fn join_request(name: &str) -> ClientRequest {
+pub(super) fn automatic_dispatch(
+    room_key: &str,
+    room: &RoomService,
+    state: &TractorStateHandle,
+    configs: &HashMap<String, i32>,
+) -> ws_common::Dispatch {
+    let Some((turn, snapshot)) = automatic::prepare(state, configs) else {
+        return ws_common::Dispatch::default();
+    };
+    automatic::apply(
+        room_key,
+        state,
+        room,
+        configs,
+        turn,
+        turn.calculate(snapshot),
+    )
+}
+
+pub(super) fn join_request(name: &str) -> ClientRequest {
     ClientRequest {
         route: Routes::JOIN as i32,
         data: serde_json::to_value(WsJoinRequest {
@@ -114,11 +131,11 @@ fn auto_bury_counts_down_then_marks_an_away_human_and_broadcasts_changes() {
         guard.base.lock().unwrap().turn_countdown = 1;
     }
 
-    let first = build_auto_bury_dispatch(ROOM_KEY, &room, &state, &HashMap::new(), None);
+    let first = automatic_dispatch(ROOM_KEY, &room, &state, &HashMap::new());
     assert!(first.messages.is_empty());
     assert_eq!(state.lock().unwrap().base.lock().unwrap().turn_countdown, 0);
 
-    let dispatch = build_auto_bury_dispatch(ROOM_KEY, &room, &state, &HashMap::new(), None);
+    let dispatch = automatic_dispatch(ROOM_KEY, &room, &state, &HashMap::new());
     let guard = state.lock().unwrap();
     assert_eq!(guard.phase, TractorPhase::Play);
     assert_eq!(guard.bottom_cards.len(), 2);
@@ -143,11 +160,12 @@ fn auto_bury_counts_down_then_marks_an_away_human_and_broadcasts_changes() {
 
 #[test]
 fn auto_bury_member_timeout_enables_ai_takeover_and_keeps_the_event_flag() {
-    let (room, common) = room_with_players();
+    let (mut room, common) = room_with_players();
+    assert!(room.set_session_active_membership(1, true));
     let state = state_handle(common, TractorPhase::Bury);
     state.lock().unwrap().hands.insert(0, vec![1, 2, 3]);
 
-    let dispatch = build_auto_bury_dispatch(ROOM_KEY, &room, &state, &HashMap::new(), Some(0));
+    let dispatch = automatic_dispatch(ROOM_KEY, &room, &state, &HashMap::new());
     let base = Arc::clone(&state.lock().unwrap().base);
     let base = base.lock().unwrap();
     assert!(base.is_away(0));
@@ -180,13 +198,13 @@ fn existing_member_takeover_waits_for_the_human_bottom_window() {
         super::action_loop_delay(&configs, &state.lock().unwrap()),
         Duration::from_secs(1)
     );
-    let first = build_auto_bury_dispatch(ROOM_KEY, &room, &state, &configs, None);
+    let first = automatic_dispatch(ROOM_KEY, &room, &state, &configs);
     assert!(first.messages.is_empty());
     assert_eq!(state.lock().unwrap().base.lock().unwrap().turn_countdown, 1);
-    let second = build_auto_bury_dispatch(ROOM_KEY, &room, &state, &configs, None);
+    let second = automatic_dispatch(ROOM_KEY, &room, &state, &configs);
     assert!(second.messages.is_empty());
     assert_eq!(state.lock().unwrap().base.lock().unwrap().turn_countdown, 0);
-    let finished = build_auto_bury_dispatch(ROOM_KEY, &room, &state, &configs, None);
+    let finished = automatic_dispatch(ROOM_KEY, &room, &state, &configs);
     assert_eq!(state.lock().unwrap().phase, TractorPhase::Play);
     assert_eq!(
         event_payloads(&finished, TractorWsCode::BOTTOM_BURIED as i32).len(),
@@ -205,7 +223,7 @@ fn auto_dispatch_broadcasts_settlement_when_its_play_finishes_every_hand() {
         state.base.lock().unwrap().mark_ai_position(0);
     }
 
-    let dispatch = build_auto_dispatch(ROOM_KEY, &room, &state, &HashMap::new(), None);
+    let dispatch = automatic_dispatch(ROOM_KEY, &room, &state, &HashMap::new());
 
     assert_eq!(state.lock().unwrap().phase, TractorPhase::Settlement);
     assert_eq!(state.lock().unwrap().base.lock().unwrap().turn_countdown, 0);
@@ -233,7 +251,7 @@ fn play_countdown_converges_when_current_human_disconnects_after_turn_started() 
         (KEY_PLAY_TIME.to_owned(), 30),
     ]);
 
-    let dispatch = build_auto_dispatch(ROOM_KEY, &room, &state, &configs, None);
+    let dispatch = automatic_dispatch(ROOM_KEY, &room, &state, &configs);
 
     assert!(dispatch.messages.is_empty());
     assert_eq!(state.lock().unwrap().base.lock().unwrap().turn_countdown, 4);
@@ -330,7 +348,7 @@ fn later_round_final_deal_waits_for_selection_in_the_bottom_window() {
     drop(guard);
     state.lock().unwrap().base.lock().unwrap().turn_countdown = 0;
 
-    let dispatch = build_auto_bury_dispatch(ROOM_KEY, &room, &state, &HashMap::new(), None);
+    let dispatch = automatic_dispatch(ROOM_KEY, &room, &state, &HashMap::new());
     assert_eq!(
         event_payloads(&dispatch, TractorWsCode::TRUMP_DECLARED as i32).len(),
         4
@@ -341,40 +359,16 @@ fn later_round_final_deal_waits_for_selection_in_the_bottom_window() {
 }
 
 #[tokio::test]
-async fn loop_helpers_handle_membership_timeout_cleanup_and_stop_requests() {
-    let (room, _) = room_with_players();
-    assert!(!position_has_active_membership(&room, ROOM_KEY, 0));
-
-    let (mut room, common) = room_with_players();
-    assert!(room.set_session_active_membership(1, true));
-    let room = Arc::new(tokio::sync::Mutex::new(room));
-    assert!(position_has_active_membership(
-        &*room.lock().await,
-        ROOM_KEY,
-        0
-    ));
-
+async fn loop_helpers_handle_cleanup_and_stop_requests() {
+    let (_, common) = room_with_players();
     let state = state_handle(common, TractorPhase::Play);
-    {
-        let guard = state.lock().unwrap();
-        guard.base.lock().unwrap().turn_countdown = 0;
-    }
-    assert_eq!(
-        timed_out_human_position(&state.lock().unwrap(), TractorPhase::Play),
-        Some(0)
-    );
-    {
-        let guard = state.lock().unwrap();
-        guard.base.lock().unwrap().mark_ai_takeover_position(0);
-    }
-    assert_eq!(
-        timed_out_human_position(&state.lock().unwrap(), TractorPhase::Play),
-        None
-    );
-    assert_eq!(
-        timed_out_human_position(&state.lock().unwrap(), TractorPhase::Start),
-        None
-    );
+    state
+        .lock()
+        .unwrap()
+        .base
+        .lock()
+        .unwrap()
+        .mark_ai_takeover_position(0);
 
     let configs = HashMap::from([
         (KEY_AWAY_TIME.to_owned(), 4),

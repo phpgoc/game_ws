@@ -36,7 +36,7 @@ pub const TRACTOR_RANKS: [TractorRank; 12] = [
 pub const MIN_TRACTOR_DECK_COUNT: usize = 2;
 pub const MAX_TRACTOR_DECK_COUNT: usize = 3;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TractorGameState {
     /// 房间公共状态与拖拉机专属的发牌、主牌声明、墩和结算事实。
     pub base: Arc<Mutex<CommonGameState>>,
@@ -280,6 +280,19 @@ pub(crate) fn tractor_suit_from_index(suit: i32) -> Option<TractorSuit> {
 }
 
 impl TractorGameState {
+    pub(crate) fn copy_for_automatic_action(
+        &self,
+        players: HashMap<usize, (ws_common::SessionId, String)>,
+    ) -> Self {
+        Self {
+            base: Arc::new(Mutex::new(CommonGameState {
+                players,
+                ..CommonGameState::default()
+            })),
+            ..self.clone()
+        }
+    }
+
     pub fn active_positions(&self) -> Vec<usize> {
         let mut positions: Vec<_> = self.base.lock().unwrap().players.keys().copied().collect();
         positions.sort_unstable();
@@ -897,6 +910,14 @@ impl TractorGameState {
     pub(crate) fn lead_combo(&self) -> Option<Combo> {
         let lead = self.current_trick.first()?;
         combo::classify(&lead.cards, &self.rules)
+    }
+
+    pub(crate) fn choose_forced_play(&self, position: usize) -> Option<Vec<i32>> {
+        let hand = self.hands.get(&position)?;
+        match self.lead_combo() {
+            Some(lead) => combo::forced_follow(hand, &lead, &self.rules),
+            None => hand.first().map(|card| vec![*card]),
+        }
     }
 
     /// All legal follow plays for `position` against the given lead. The lead

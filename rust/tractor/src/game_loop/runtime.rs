@@ -1,6 +1,7 @@
 //! 牌局变更及其消息入队由同一段服务锁串行化。
 
 use super::*;
+use tokio::sync::Semaphore;
 
 struct Loop {
     key: String,
@@ -58,6 +59,17 @@ impl Loop {
     }
 
     async fn step(&self) -> Step {
+        self.step_with_automatic(automatic::calculation_slots(), automatic::Turn::calculate)
+            .await
+    }
+
+    async fn step_with_automatic(
+        &self,
+        slots: Arc<Semaphore>,
+        calculate: impl FnOnce(automatic::Turn, TractorGameState) -> Option<automatic::Action>
+        + Send
+        + 'static,
+    ) -> Step {
         let room = self.service.lock().await;
         if !room_uses_common_state(&room, &self.key, &self.common) {
             return Step::Stop;
@@ -77,22 +89,73 @@ impl Loop {
                 Step::Wait(delay)
             }
             TractorPhase::Bury | TractorPhase::Play => {
-                let position = timed_out_human_position(&self.state.lock().unwrap(), phase);
-                let member = position
-                    .filter(|position| position_has_active_membership(&room, &self.key, *position));
-                let dispatch = if phase == TractorPhase::Bury {
-                    build_auto_bury_dispatch(&self.key, &room, &self.state, &self.configs, member)
-                } else {
-                    build_auto_dispatch(&self.key, &room, &self.state, &self.configs, member)
-                };
-                let delay = action_loop_delay(&self.configs, &self.state.lock().unwrap());
-                deliver(dispatch, &self.senders).await;
-                Step::Wait(delay)
+                let prepared = automatic::prepare(&self.state, &self.configs);
+                drop(room);
+                if let Some((turn, snapshot)) = prepared {
+                    self.run_automatic(turn, snapshot, slots, calculate).await;
+                }
+                Step::Wait(action_loop_delay(
+                    &self.configs,
+                    &self.state.lock().unwrap(),
+                ))
             }
             TractorPhase::Settlement => {
                 Step::Settle(Duration::from_secs(settlement_time(&self.configs)))
             }
             _ => Step::Wait(Duration::from_secs(1)),
+        }
+    }
+
+    async fn is_current(&self, turn: automatic::Turn) -> bool {
+        let room = self.service.lock().await;
+        room_uses_common_state(&room, &self.key, &self.common) && turn.matches(&self.state)
+    }
+
+    async fn run_automatic(
+        &self,
+        turn: automatic::Turn,
+        snapshot: TractorGameState,
+        slots: Arc<Semaphore>,
+        calculate: impl FnOnce(automatic::Turn, TractorGameState) -> Option<automatic::Action>
+        + Send
+        + 'static,
+    ) {
+        let work = async {
+            let permit = slots.acquire_owned().await.ok()?;
+            if !self.is_current(turn).await {
+                return None;
+            }
+            let action = tokio::task::spawn_blocking(move || {
+                // 即使房间离开，运行中的计算仍需占用许可。
+                let _permit = permit;
+                calculate(turn, snapshot)
+            })
+            .await
+            .unwrap_or_else(|error| {
+                ws_common::tracing::warn!(%error, "tractor automatic action calculation failed");
+                None
+            });
+            Some(action)
+        };
+        tokio::pin!(work);
+        let action = loop {
+            tokio::select! {
+                result = &mut work => {
+                    let Some(action) = result else { return };
+                    break action;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if !self.is_current(turn).await {
+                        return;
+                    }
+                }
+            }
+        };
+        let room = self.service.lock().await;
+        if room_uses_common_state(&room, &self.key, &self.common) {
+            let dispatch =
+                automatic::apply(&self.key, &self.state, &room, &self.configs, turn, action);
+            deliver(dispatch, &self.senders).await;
         }
     }
 
@@ -184,3 +247,7 @@ impl Loop {
 #[cfg(test)]
 #[path = "settlement_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "automatic_tests.rs"]
+mod automatic_tests;

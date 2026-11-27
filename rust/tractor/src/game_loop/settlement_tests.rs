@@ -12,8 +12,12 @@ impl GameState for Running {
 }
 
 fn settling() -> Loop {
+    running(TractorPhase::Settlement)
+}
+
+pub(super) fn running(phase: TractorPhase) -> Loop {
     let (mut room, common) = room_with_players();
-    let state = state_handle(common.clone(), TractorPhase::Settlement);
+    let state = state_handle(common.clone(), phase);
     {
         let mut game = state.lock().unwrap();
         game.rules.target_rank = share_type_public::TractorRank::THREE;

@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use serde_json::Value;
 use share_type_public::{
-    CommonEvent, TractorPhase, TractorWsCode, WsCode, WsPositionEvent,
+    CommonEvent, TractorPhase, TractorSuit, TractorWsCode, WsCode, WsPositionEvent,
     games::tractor::{
         WsTractorBottomBuriedEvent, WsTractorBottomCardsEvent, WsTractorDealEvent,
         WsTractorHandEvent, WsTractorPlayEvent, WsTractorSettlementEvent,
@@ -23,6 +23,8 @@ use crate::{
 };
 
 type StateRegistry = Arc<std::sync::Mutex<HashMap<String, TractorStateHandle>>>;
+
+mod automatic;
 
 fn action_loop_delay(configs: &HashMap<String, i32>, state: &TractorGameState) -> Duration {
     if state.phase == TractorPhase::Settlement {
@@ -49,59 +51,40 @@ fn action_loop_delay(configs: &HashMap<String, i32>, state: &TractorGameState) -
     Duration::from_secs(1)
 }
 
-fn build_auto_bury_dispatch(
+fn commit_auto_bury(
     room_key: &str,
     room_service: &RoomService,
     state: &TractorStateHandle,
     configs: &HashMap<String, i32>,
-    member_timeout_position: Option<usize>,
-) -> Dispatch {
-    let mut dispatch = Dispatch::default();
-    let mut away_position = None;
+    action: Option<automatic::Action>,
+    dispatch: &mut Dispatch,
+) {
     let result = {
         let mut state = state.lock().unwrap();
-        if state.phase != TractorPhase::Bury {
-            return dispatch;
-        }
         let position = state.dealer_position;
-        let native_ai = state.base.lock().unwrap().is_ai_position(position);
-        let mut controlled = state.is_ai_controlled_position(position);
-        if !native_ai && state.base.lock().unwrap().turn_countdown > 0 {
-            let next = state.base.lock().unwrap().turn_countdown.saturating_sub(1);
-            state.set_turn_countdown(next);
-            return dispatch;
-        }
-        if !controlled && state.base.lock().unwrap().mark_away(position) {
-            away_position = Some(position);
-        }
-        if !controlled && member_timeout_position == Some(position) {
-            state
-                .base
-                .lock()
-                .unwrap()
-                .mark_ai_takeover_position(position);
-            controlled = true;
-        }
-        let trump_declaration = if state.round_index > 0 && state.rules.trump_suit.is_none() {
-            let suit = state.preferred_dealer_trump_suit();
+        let selected = state.rules.trump_suit;
+        let previous_declaration = state.declaration.clone();
+        let trump_declaration = if state.round_index > 0 && selected.is_none() {
+            let suit = action
+                .as_ref()
+                .and_then(|action| action.trump)
+                .unwrap_or(TractorSuit::SPADE);
             state.select_dealer_trump(position, suit).ok()
         } else {
             None
         };
-        let cards = if controlled {
-            state.choose_auto_bury()
-        } else {
-            state.choose_timeout_bury()
-        };
-        let Some(cards) = cards else {
-            return dispatch;
-        };
-        if state.bury_bottom(position, cards).is_err() {
-            return dispatch;
+        let buried = action.is_some_and(|action| state.bury_bottom(position, action.cards).is_ok())
+            || state
+                .choose_timeout_bury()
+                .is_some_and(|cards| state.bury_bottom(position, cards).is_ok());
+        if !buried {
+            state.rules.trump_suit = selected;
+            state.declaration = previous_declaration;
+            return;
         }
         let countdown = current_play_time(configs, &state);
         state.set_turn_countdown(countdown);
-        Some((
+        (
             position,
             state.player_name(position),
             state.rules.bottom_card_count,
@@ -109,28 +92,17 @@ fn build_auto_bury_dispatch(
             state.snapshot(),
             state.round_index,
             trump_declaration,
-        ))
+        )
     };
 
-    if let Some(position) = away_position {
-        room_service.broadcast(
-            room_key,
-            WsCode::AWAY as i32,
-            away_position_event(state, position),
-            &mut dispatch,
-        );
-    }
-    let Some((position, name, bottom_card_count, hand, snapshot, round_index, trump_declaration)) =
-        result
-    else {
-        return dispatch;
-    };
+    let (position, name, bottom_card_count, hand, snapshot, round_index, trump_declaration) =
+        result;
     if let Some(declaration) = trump_declaration {
         room_service.broadcast(
             room_key,
             TractorWsCode::TRUMP_DECLARED as i32,
             declaration,
-            &mut dispatch,
+            dispatch,
         );
     }
     room_service.broadcast(
@@ -141,12 +113,12 @@ fn build_auto_bury_dispatch(
             name,
             bottom_card_count: bottom_card_count as i32,
         },
-        &mut dispatch,
+        dispatch,
     );
     for (session_id, _, member_position, _) in room_service.room_members(room_key) {
         if member_position == position {
             push_direct_event(
-                &mut dispatch,
+                dispatch,
                 session_id,
                 TractorWsCode::HAND_UPDATED as i32,
                 WsTractorHandEvent {
@@ -157,61 +129,35 @@ fn build_auto_bury_dispatch(
             );
         }
     }
-    push_table_snapshot(room_key, room_service, snapshot, &mut dispatch);
-    dispatch
+    push_table_snapshot(room_key, room_service, snapshot, dispatch);
 }
 
-fn build_auto_dispatch(
+fn commit_auto_play(
     room_key: &str,
     room_service: &RoomService,
     state: &TractorStateHandle,
     configs: &HashMap<String, i32>,
-    member_timeout_position: Option<usize>,
-) -> Dispatch {
-    let mut dispatch = Dispatch::default();
-    let mut away_position = None;
-    let auto_result = {
+    action: Option<automatic::Action>,
+    dispatch: &mut Dispatch,
+) {
+    let (play_event, snapshot, settlement) = {
         let mut s = state.lock().unwrap();
-        if s.phase != TractorPhase::Play {
-            return dispatch;
-        }
         let position = s.current_position;
-        let mut controlled = s.is_ai_controlled_position(position);
-        if !controlled && s.base.lock().unwrap().turn_countdown > 0 {
-            // A player may disconnect after the turn has already started.
-            // Converge the remaining Play window to the short away window;
-            // Bury keeps its separate full three-times-play window.
-            let countdown = s.base.lock().unwrap().turn_countdown;
-            let next = countdown
-                .min(current_play_time(configs, &s))
-                .saturating_sub(1);
-            s.set_turn_countdown(next);
-            return dispatch;
-        }
-        if !controlled && s.base.lock().unwrap().mark_away(position) {
-            away_position = Some(position);
-        }
-        if !controlled && member_timeout_position == Some(position) {
-            s.base.lock().unwrap().mark_ai_takeover_position(position);
-            controlled = true;
-        }
-        let cards = if controlled {
-            crate::ai::decide(&s, position)
-        } else {
-            s.choose_away_play(position)
-        };
-        let Some(cards) = cards else {
+        let name = s.player_name(position);
+        let played = action
+            .and_then(|action| s.play_cards(position, name.clone(), action.cards).ok())
+            .or_else(|| {
+                let cards = s.choose_forced_play(position)?;
+                s.play_cards(position, name.clone(), cards).ok()
+            });
+        let Some(played) = played else {
             dlog!(
                 ws_common::tracing::Level::ERROR,
                 "[tractor][ai] no legal auto play room={} position={}",
                 room_key,
                 position
             );
-            return dispatch;
-        };
-        let name = s.player_name(position);
-        let Ok(played) = s.play_cards(position, name.clone(), cards) else {
-            return dispatch;
+            return;
         };
         let failed_throw = s.last_failed_throw_event(position);
         if s.phase == TractorPhase::Play {
@@ -229,22 +175,11 @@ fn build_auto_dispatch(
         };
         let snapshot = s.snapshot();
         let settlement = s.is_finished().then(|| settlement_event(&s));
-        Some((play_event, snapshot, settlement))
+        (play_event, snapshot, settlement)
     };
 
-    if let Some(position) = away_position {
-        room_service.broadcast(
-            room_key,
-            WsCode::AWAY as i32,
-            away_position_event(state, position),
-            &mut dispatch,
-        );
-    }
-    let Some((play_event, snapshot, settlement)) = auto_result else {
-        return dispatch;
-    };
-    room_service.broadcast(room_key, WsCode::PLAY as i32, play_event, &mut dispatch);
-    push_table_snapshot(room_key, room_service, snapshot, &mut dispatch);
+    room_service.broadcast(room_key, WsCode::PLAY as i32, play_event, dispatch);
+    push_table_snapshot(room_key, room_service, snapshot, dispatch);
     if let Some(settlement) = settlement {
         let trump_suit = state.lock().unwrap().rules.trump_suit;
         crate::official::settle_round(
@@ -259,14 +194,8 @@ fn build_auto_dispatch(
         if settlement.match_finished {
             room_service.finish_room_official_match(room_key);
         }
-        room_service.broadcast(
-            room_key,
-            WsCode::GAME_OVER as i32,
-            settlement,
-            &mut dispatch,
-        );
+        room_service.broadcast(room_key, WsCode::GAME_OVER as i32, settlement, dispatch);
     }
-    dispatch
 }
 
 fn away_position_event(state: &TractorStateHandle, position: usize) -> WsPositionEvent {
@@ -411,24 +340,6 @@ async fn deliver(dispatch: Dispatch, senders: &SessionSenders) {
     }
 }
 
-fn position_has_active_membership(
-    room_service: &RoomService,
-    room_key: &str,
-    position: usize,
-) -> bool {
-    room_service.room_position_has_active_membership(room_key, position)
-}
-
-fn timed_out_human_position(state: &TractorGameState, phase: TractorPhase) -> Option<usize> {
-    let position = match phase {
-        TractorPhase::Bury => state.dealer_position,
-        TractorPhase::Play => state.current_position,
-        _ => return None,
-    };
-    (!state.is_ai_controlled_position(position) && state.base.lock().unwrap().turn_countdown == 0)
-        .then_some(position)
-}
-
 fn push_direct_event<T: serde::Serialize>(
     dispatch: &mut Dispatch,
     recipient: SessionId,
@@ -530,6 +441,7 @@ fn stop_requested(state: &TractorStateHandle) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::coverage_tests::automatic_dispatch;
     use super::*;
     use share_type_public::{TractorPhase, TractorRank};
     use std::sync::{Arc, Mutex as StdMutex};
@@ -559,7 +471,7 @@ mod tests {
         let room = RoomService::default();
         let configs = HashMap::new();
 
-        let _ = build_auto_dispatch("room", &room, &state, &configs, None);
+        let _ = automatic_dispatch("room", &room, &state, &configs);
 
         let guard = state.lock().unwrap();
         assert_eq!(guard.current_trick.len(), 1);
@@ -587,7 +499,7 @@ mod tests {
             Duration::from_millis(75)
         );
 
-        let _ = build_auto_dispatch("room", &RoomService::default(), &state, &configs, None);
+        let _ = automatic_dispatch("room", &RoomService::default(), &state, &configs);
 
         let guard = state.lock().unwrap();
         assert_eq!(guard.current_trick[0].cards, vec![1]);
@@ -616,16 +528,11 @@ mod tests {
             let guard = state.lock().unwrap();
             let mut base = guard.base.lock().unwrap();
             base.ai_positions.remove(&0);
+            base.set_member_position(0, true);
             base.turn_countdown = 0;
         }
 
-        let _ = build_auto_dispatch(
-            "room",
-            &RoomService::default(),
-            &state,
-            &HashMap::new(),
-            Some(0),
-        );
+        let _ = automatic_dispatch("room", &RoomService::default(), &state, &HashMap::new());
 
         let guard = state.lock().unwrap();
         let base = guard.base.lock().unwrap();
@@ -671,13 +578,7 @@ mod tests {
             base.turn_countdown = 0;
         }
 
-        let _ = build_auto_dispatch(
-            "room",
-            &RoomService::default(),
-            &state,
-            &HashMap::new(),
-            None,
-        );
+        let _ = automatic_dispatch("room", &RoomService::default(), &state, &HashMap::new());
 
         let guard = state.lock().unwrap();
         let base = guard.base.lock().unwrap();
