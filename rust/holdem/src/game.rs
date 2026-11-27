@@ -32,6 +32,7 @@ pub struct HoldemGameHandler {
     auto_strategies:
         Arc<std::sync::Mutex<HashMap<String, HashMap<usize, TexasHoldEmAutoStrategy>>>>,
     table_states: Arc<std::sync::Mutex<HashMap<String, HoldemTableState>>>,
+    automatic_task: Option<tokio::task::AbortHandle>,
 }
 
 type StateRegistry = Arc<std::sync::Mutex<HashMap<String, HoldemStateHandle>>>;
@@ -1140,6 +1141,15 @@ impl Default for HoldemGameHandler {
             states: Arc::new(std::sync::Mutex::new(HashMap::new())),
             auto_strategies: Arc::new(std::sync::Mutex::new(HashMap::new())),
             table_states: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            automatic_task: None,
+        }
+    }
+}
+
+impl Drop for HoldemGameHandler {
+    fn drop(&mut self) {
+        if let Some(task) = self.automatic_task.take() {
+            task.abort();
         }
     }
 }
@@ -1223,14 +1233,18 @@ impl GameHandler for HoldemGameHandler {
     }
 
     fn set_context(&mut self, senders: SessionSenders, room_service: Arc<Mutex<RoomService>>) {
+        if let Some(task) = self.automatic_task.take() {
+            task.abort();
+        }
         let states = Arc::clone(&self.states);
         let auto_strategies = Arc::clone(&self.auto_strategies);
         let table_states = Arc::clone(&self.table_states);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let handler = HoldemGameHandler {
                 states,
                 auto_strategies,
                 table_states,
+                automatic_task: None,
             };
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             loop {
@@ -1279,6 +1293,7 @@ impl GameHandler for HoldemGameHandler {
                 drop(room);
             }
         });
+        self.automatic_task = Some(task.abort_handle());
     }
 }
 

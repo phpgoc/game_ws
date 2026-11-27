@@ -519,14 +519,21 @@ fn handler_exposes_supported_games_and_rejects_unknown_game_routes() {
 }
 
 #[tokio::test]
-async fn background_context_initializes_and_skips_an_empty_room_registry() {
+async fn dropping_the_handler_releases_background_runtime_resources() {
     let mut handler = HoldemGameHandler::default();
     let senders = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let room_service = Arc::new(tokio::sync::Mutex::new(RoomService::default()));
 
-    handler.set_context(senders, room_service);
-    tokio::task::yield_now().await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    handler.set_context(Arc::clone(&senders), Arc::clone(&room_service));
+    drop(handler);
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while Arc::strong_count(&senders) > 1 || Arc::strong_count(&room_service) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("retired handler must release its runtime resources");
 }
 
 #[tokio::test]
