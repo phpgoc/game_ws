@@ -711,6 +711,160 @@ async fn background_turn_is_queued_before_the_next_room_request_can_commit() {
     );
 }
 
+fn start_named_table(
+    handler: &HoldemGameHandler,
+    room: &mut RoomService,
+    key: &str,
+    first: u64,
+) -> crate::game_state::HoldemStateHandle {
+    for (offset, name) in ["owner", "guest"].into_iter().enumerate() {
+        let mut request = join_request(name);
+        request.data["password"] = serde_json::json!(key);
+        room.handle_common_request(first + offset as u64, &request, handler.game_id(), || {
+            handler.build_room_settings()
+        });
+    }
+    handler.handle_start(room, first);
+    handler.state(key).expect("active hand")
+}
+
+fn poison_table_lock<T>(lock: &Mutex<T>) {
+    let result = std::panic::catch_unwind(|| {
+        let _guard = lock.lock().unwrap();
+        panic!("injected poker table failure");
+    });
+    assert!(result.is_err());
+    assert!(lock.is_poisoned());
+}
+
+#[tokio::test]
+async fn background_failure_closes_only_the_broken_table() {
+    for poison_common in [false, true] {
+        let mut handler = HoldemGameHandler::default();
+        let mut room = RoomService::default();
+        let broken = start_named_table(&handler, &mut room, "broken", 1);
+        let healthy = start_named_table(&handler, &mut room, "healthy", 11);
+        let broken_common = room.room_common_state("broken").unwrap();
+        let before = healthy.lock().unwrap().turn_countdown();
+        if poison_common {
+            poison_table_lock(&broken_common);
+        } else {
+            poison_table_lock(&broken);
+        }
+
+        let service = Arc::new(tokio::sync::Mutex::new(room));
+        let (broken_sender, mut broken_frames, _) = session_sender_channel(8);
+        let (healthy_sender, mut healthy_frames, _) = session_sender_channel(8);
+        let senders = Arc::new(tokio::sync::Mutex::new(HashMap::from([
+            (1, broken_sender),
+            (11, healthy_sender),
+        ])));
+        handler.set_context(senders, Arc::clone(&service));
+
+        let retired = tokio::time::timeout(Duration::from_secs(2), broken_frames.recv())
+            .await
+            .expect("broken table receives disband")
+            .expect("broken player's transport remains available");
+        let retired: serde_json::Value = serde_json::from_str(retired.to_text().unwrap()).unwrap();
+        assert_eq!(retired["code"], WsCode::DISBAND as i32);
+        for remaining in [before - 1, before - 2] {
+            let turn = tokio::time::timeout(Duration::from_secs(2), healthy_frames.recv())
+                .await
+                .expect("healthy table continues to receive ticks")
+                .unwrap();
+            let turn: serde_json::Value = serde_json::from_str(turn.to_text().unwrap()).unwrap();
+            assert_eq!(turn["code"], WsCode::CHANGE_DEAL as i32);
+            assert_eq!(turn["data"]["turn_countdown"], remaining);
+        }
+        let room = service.lock().await;
+        assert!(!room.room_exists("broken"));
+        assert_eq!(room.room_key_of(1), None);
+        assert_eq!(room.room_key_of(2), None);
+        assert!(room.room_exists("healthy"));
+        assert!(handler.state("broken").is_none());
+        assert_eq!(broken_common.is_poisoned(), poison_common);
+        assert_eq!(broken.is_poisoned(), !poison_common);
+    }
+}
+
+#[tokio::test]
+async fn a_stale_poisoned_hand_does_not_close_the_current_room() {
+    for recreate in [false, true] {
+        let mut handler = HoldemGameHandler::default();
+        let mut room = RoomService::default();
+        let broken = start_named_table(&handler, &mut room, "room", 1);
+        let host = if recreate {
+            room.disconnect(2);
+            room.disconnect(1);
+            assert!(!room.room_exists("room"));
+            join_two_player_table(&handler, &mut room, 3);
+            3
+        } else {
+            room.reset_room_common_state_for_new_game("room").unwrap();
+            1
+        };
+        poison_table_lock(&broken);
+        let identity = room.room_identity("room").unwrap();
+        let common = room.room_common_state("room").unwrap();
+
+        let (sender, mut frames, _) = session_sender_channel(8);
+        let senders = Arc::new(tokio::sync::Mutex::new(HashMap::from([(host, sender)])));
+        let service = Arc::new(tokio::sync::Mutex::new(room));
+        handler.set_context(senders, Arc::clone(&service));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while handler.state("room").is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("old hand has been removed from the registry");
+        let room = service.lock().await;
+        assert_eq!(room.room_identity("room"), Some(identity));
+        assert!(Arc::ptr_eq(
+            &room.room_common_state("room").unwrap(),
+            &common
+        ));
+        assert_eq!(room.room_key_of(host).as_deref(), Some("room"));
+        assert!(frames.try_recv().is_err());
+    }
+}
+
+#[test]
+fn quitting_a_healthy_table_still_succeeds_when_a_different_table_is_poisoned() {
+    let mut handler = HoldemGameHandler::default();
+    let mut room = RoomService::default();
+    let broken = start_named_table(&handler, &mut room, "broken", 1);
+    start_named_table(&handler, &mut room, "healthy", 11);
+    poison_table_lock(&broken);
+    let request = ClientRequest {
+        route: Routes::QUIT as i32,
+        data: serde_json::json!({}),
+    };
+    let mut dispatch = room
+        .handle_common_request(12, &request, handler.game_id(), || {
+            handler.build_room_settings()
+        })
+        .unwrap();
+    handler.after_common_request(&mut room, 12, &request, &mut dispatch);
+
+    assert!(dispatch.messages.iter().any(|message| {
+        message.recipient == 12
+            && matches!(&message.payload, OutboundPayload::Response(
+                ws_common::RequestResponse::WithoutData(response)
+            ) if matches!(response.code, share_type_public::WsResponseCode::OK))
+    }));
+    assert!(dispatch.messages.iter().any(|message| {
+        message.recipient == 1
+            && matches!(&message.payload, OutboundPayload::Event(event)
+                if event.code == WsCode::DISBAND as i32)
+    }));
+    assert!(!room.room_exists("broken"));
+    assert!(room.room_exists("healthy"));
+    assert_eq!(room.room_key_of(11).as_deref(), Some("healthy"));
+    assert_eq!(room.room_key_of(12), None);
+    assert!(handler.state("healthy").is_none());
+}
+
 #[test]
 fn table_snapshots_ignore_sessions_that_are_not_in_the_room() {
     let handler = HoldemGameHandler::default();

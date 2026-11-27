@@ -34,11 +34,17 @@ fn failed_old_game_request_does_not_retire_recreated_room_with_same_key() {
     let mut service = RoomService::default();
     join(&mut service, 1, "reused");
     let token = service.game_request_failure_token(1).unwrap();
+    let identity = service.room_identity("reused").unwrap();
     let old = service.room_common_state("reused").unwrap();
     service.retire_room("reused", true, None).unwrap();
     join(&mut service, 2, "reused");
     let new = service.room_common_state("reused").unwrap();
     assert!(service.retire_failed_game_request(token, 1).is_none());
+    assert!(
+        service
+            .retire_failed_background_game("reused", &identity)
+            .is_none()
+    );
     assert!(service.room_exists("reused"));
     assert_eq!(service.room_key_of(2).as_deref(), Some("reused"));
     assert!(old.lock().unwrap().stop_requested);

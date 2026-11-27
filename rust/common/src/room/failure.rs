@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::{Dispatch, RoomService, SessionId};
+use super::{Dispatch, RoomIdentity, RoomService, SessionId};
 
 #[cfg(test)]
 mod tests;
@@ -40,5 +40,18 @@ impl RoomService {
             .messages
             .retain(|message| message.recipient != session_id);
         Some(dispatch)
+    }
+
+    /// 后台动作失败后只关闭其所属的房间实例，通知仍在线的成员。
+    pub fn retire_failed_background_game(
+        &mut self,
+        room_key: &str,
+        expected: &RoomIdentity,
+    ) -> Option<Dispatch> {
+        if self.room_identity(room_key).as_ref() != Some(expected) {
+            return None;
+        }
+        tracing::error!(room_key, "background game action panicked; retiring room");
+        self.retire_room(room_key, true, None)
     }
 }

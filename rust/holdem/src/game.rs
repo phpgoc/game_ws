@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     time::Duration,
 };
@@ -35,9 +36,16 @@ pub struct HoldemGameHandler {
     automatic_task: Option<tokio::task::AbortHandle>,
 }
 
-type StateRegistry = Arc<std::sync::Mutex<HashMap<String, HoldemStateHandle>>>;
+type StateRegistry = Arc<std::sync::Mutex<HashMap<String, RegisteredHand>>>;
 type AutoStrategyRegistry =
     Arc<std::sync::Mutex<HashMap<RoomIdentity, HashMap<usize, TexasHoldEmAutoStrategy>>>>;
+
+#[derive(Clone)]
+struct RegisteredHand {
+    room: RoomIdentity,
+    common: Arc<std::sync::Mutex<CommonGameState>>,
+    state: HoldemStateHandle,
+}
 
 #[derive(Debug, Default)]
 struct HoldemTableState {
@@ -896,10 +904,14 @@ impl HoldemGameHandler {
                 hand_positions,
             }),
         );
-        self.states
-            .lock()
-            .unwrap()
-            .insert(room_key.clone(), Arc::clone(&state));
+        self.states.lock().unwrap().insert(
+            room_key.clone(),
+            RegisteredHand {
+                room: room_service.room_identity(&room_key).expect("active room"),
+                common,
+                state: Arc::clone(&state),
+            },
+        );
 
         if let Some(game_id) = room_service.room_game_id(&room_key) {
             crate::official::create_match(room_service, &room_key, game_id);
@@ -1093,7 +1105,11 @@ impl HoldemGameHandler {
     }
 
     fn state(&self, room_key: &str) -> Option<HoldemStateHandle> {
-        self.states.lock().unwrap().get(room_key).cloned()
+        self.states
+            .lock()
+            .unwrap()
+            .get(room_key)
+            .map(|hand| Arc::clone(&hand.state))
     }
 
     fn common_state(state: &HoldemStateHandle) -> Arc<std::sync::Mutex<CommonGameState>> {
@@ -1135,35 +1151,62 @@ impl HoldemGameHandler {
         let mut states = self.states.lock().unwrap();
         let is_same = states
             .get(room_key)
-            .is_some_and(|current| Arc::ptr_eq(current, expected));
+            .is_some_and(|current| Arc::ptr_eq(&current.state, expected));
         if is_same {
             states.remove(room_key);
         }
         is_same
     }
 
-    fn prune_stopped_states(&self, room_service: &mut RoomService) {
+    fn update_registered_hands(
+        &self,
+        room_service: &mut RoomService,
+        dispatch: &mut Dispatch,
+        advance: bool,
+    ) {
         let states: Vec<_> = self
             .states
             .lock()
             .unwrap()
             .iter()
-            .map(|(room_key, state)| (room_key.clone(), Arc::clone(state)))
-            .collect();
-        let stopped: Vec<_> = states
-            .into_iter()
-            .filter_map(|(room_key, state)| {
-                Self::state_stop_requested(&state).then(|| {
-                    let common = Self::common_state(&state);
-                    (room_key, state, common)
-                })
-            })
+            .map(|(room_key, hand)| (room_key.clone(), hand.clone()))
             .collect();
 
-        for (room_key, state, common) in stopped {
-            self.remove_registered_state_if_same(&room_key, &state);
-            if room_service.clear_room_game_state_if_same(&room_key, &common) {
-                self.clear_hand_strategies(room_service, &room_key);
+        for (room_key, hand) in states {
+            // An old registration may outlive removal of its room. Check
+            // identity before touching the hand, even when its lock is poisoned.
+            if room_service.room_identity(&room_key).as_ref() != Some(&hand.room) {
+                self.remove_registered_state_if_same(&room_key, &hand.state);
+                continue;
+            }
+            let mut pending = Dispatch::default();
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                if !room_service
+                    .room_common_state(&room_key)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &hand.common))
+                {
+                    self.remove_registered_state_if_same(&room_key, &hand.state);
+                    return true;
+                }
+                if hand.state.is_poisoned() || hand.common.is_poisoned() {
+                    return false;
+                }
+                if hand.common.lock().unwrap().stop_requested() {
+                    self.finish_settlement(room_service, &room_key, &hand.state);
+                } else if advance {
+                    self.auto_tick(room_service, &room_key, &hand.state, &mut pending);
+                }
+                true
+            }));
+            if result.unwrap_or(false) {
+                dispatch.messages.extend(pending.messages);
+            } else {
+                self.remove_registered_state_if_same(&room_key, &hand.state);
+                if let Some(closed) =
+                    room_service.retire_failed_background_game(&room_key, &hand.room)
+                {
+                    dispatch.messages.extend(closed.messages);
+                }
             }
         }
     }
@@ -1208,7 +1251,7 @@ impl GameHandler for HoldemGameHandler {
         dispatch: &mut Dispatch,
     ) {
         if matches!(request.route, r if r == Routes::QUIT as i32 || r == Routes::DISBAND as i32) {
-            self.prune_stopped_states(room_service);
+            self.update_registered_hands(room_service, dispatch, false);
             self.prune_retired_tables();
         }
         if request.route != Routes::JOIN as i32 || !join_succeeded(dispatch, session_id) {
@@ -1287,34 +1330,12 @@ impl GameHandler for HoldemGameHandler {
                 ticker.tick().await;
                 // Scheduled removal may occur while no game is running.
                 handler.prune_retired_tables();
-                let rooms: Vec<(String, HoldemStateHandle)> = handler
-                    .states
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(room_key, state)| (room_key.clone(), Arc::clone(state)))
-                    .collect();
-                if rooms.is_empty() {
+                if handler.states.lock().unwrap().is_empty() {
                     continue;
                 }
                 let mut room = room_service.lock().await;
                 let mut dispatch = Dispatch::default();
-                for (room_key, state) in rooms {
-                    let common = HoldemGameHandler::common_state(&state);
-                    let is_current = room
-                        .room_common_state(&room_key)
-                        .is_some_and(|current| Arc::ptr_eq(&current, &common));
-                    let stop_requested = common.lock().unwrap().stop_requested();
-                    if !is_current || stop_requested {
-                        if stop_requested && room.clear_room_game_state_if_same(&room_key, &common)
-                        {
-                            handler.clear_hand_strategies(&room, &room_key);
-                        }
-                        handler.remove_registered_state_if_same(&room_key, &state);
-                        continue;
-                    }
-                    handler.auto_tick(&mut room, &room_key, &state, &mut dispatch);
-                }
+                handler.update_registered_hands(&mut room, &mut dispatch, true);
                 if dispatch.messages.is_empty() {
                     continue;
                 }
