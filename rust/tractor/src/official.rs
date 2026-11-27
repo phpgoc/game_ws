@@ -38,59 +38,40 @@ pub async fn authorize_join(session_id: String) -> ws_common::JoinAuthorization 
 
 #[cfg(feature = "official")]
 pub fn create_match(room_service: &mut RoomService, room_key: &str) {
-    use std::collections::HashMap;
-
     use share_type_public::GameId;
 
-    room_service.spawn_room_official_match(room_key, move |sessions, password| async move {
-        let mut user_ids = Vec::with_capacity(sessions.len());
-        let mut user_ids_by_position = HashMap::new();
-        for player in sessions {
-            match data::service::cache::get_session(&player.session_id).await {
-                Ok(user) => {
-                    user_ids.push(user.id);
-                    user_ids_by_position.insert(player.position, user.id);
-                }
+    room_service.spawn_room_official_match_for_players(
+        room_key,
+        |own_user_id, user_ids, password| async move {
+            match data::service::game_match::create(data::input::GameMatchCreateInput {
+                own_user_id,
+                game_id: GameId::TRACTOR,
+                password,
+                user_ids,
+            })
+            .await
+            {
+                Ok(created) => Some(created.game_match.id),
                 Err(err) => {
                     ws_common::dlog!(
-                        ws_common::tracing::Level::WARN,
-                        "[tractor][official] skip match stats: invalid session at position {}: {}",
-                        player.position,
+                        ws_common::tracing::Level::ERROR,
+                        "[tractor][official] create match stats failed: {}",
                         err
                     );
-                    return None;
+                    None
                 }
             }
-        }
-
-        let own_user_id = user_ids_by_position
-            .get(&0)
-            .copied()
-            .or(user_ids.first().copied())?;
-
-        match data::service::game_match::create(data::input::GameMatchCreateInput {
-            own_user_id,
-            game_id: GameId::TRACTOR,
-            password,
-            user_ids,
-        })
-        .await
-        {
-            Ok(created) => Some((created.game_match.id, user_ids_by_position)),
-            Err(err) => {
+        },
+        |game_match_id| async move {
+            if let Err(error) = data::service::game_match::finish(game_match_id).await {
                 ws_common::dlog!(
                     ws_common::tracing::Level::ERROR,
-                    "[tractor][official] create match stats failed: {}",
-                    err
+                    "official match cleanup failed: {}",
+                    error
                 );
-                None
             }
-        }
-    }, |game_match_id| async move {
-        if let Err(error) = data::service::game_match::finish(game_match_id).await {
-            ws_common::dlog!(ws_common::tracing::Level::ERROR, "official match cleanup failed: {}", error);
-        }
-    });
+        },
+    );
 }
 
 #[cfg(not(feature = "official"))]

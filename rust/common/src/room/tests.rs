@@ -1367,6 +1367,70 @@ fn different_name_cannot_replace_disconnected_owner_position() {
     assert_eq!(common.player_name(0), "owner");
 }
 
+#[tokio::test]
+async fn official_creation_captures_disconnected_player_and_excludes_ai() {
+    let mut service = room_service_with_ai();
+    let key = "bound-roster";
+    for (session, user_id, name) in [(1, 202, "owner"), (2, 101, "guest")] {
+        let joined = join_official_room(&mut service, session, user_id, name, key, GameId::TRACTOR);
+        assert!(has_response(&joined, Routes::JOIN, WsResponseCode::JOINED));
+    }
+    let added = common_request(
+        &mut service,
+        1,
+        GameId::TRACTOR,
+        Routes::ADD_AI,
+        serde_json::json!({"count": 1}),
+    );
+    assert!(has_response(&added, Routes::ADD_AI, WsResponseCode::OK));
+    service.disconnect(2);
+    assert_eq!(service.room_key_of(2), None);
+    assert!(
+        service
+            .room_common_state(key)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_disconnected(1)
+    );
+    let (finished, finalizer) = tokio::sync::oneshot::channel();
+    service.spawn_room_official_match_for_players(
+        key,
+        |owner, participants, password| async move {
+            assert_eq!(owner, 202);
+            assert_eq!(participants, vec![202, 101]);
+            assert_eq!(password, "bound-roster");
+            Some(77)
+        },
+        move |id| async move { finished.send(id).unwrap() },
+    );
+    let handle = service.room_official_match(key).unwrap();
+    let (tasks, failures) = service.close_runtime_tasks();
+    assert!(failures.is_empty());
+    crate::official::drain_official_tasks(tasks).await;
+    let info = handle.wait().await.unwrap();
+    assert_eq!(
+        info.user_ids_by_position,
+        HashMap::from([(0, 202), (1, 101)])
+    );
+    assert_eq!(info.id, finalizer.await.unwrap());
+}
+
+#[tokio::test]
+async fn official_creation_does_not_persist_a_partial_roster() {
+    let mut service = room_service_with_ai();
+    let key = "incomplete-bound-roster";
+    join_official_room(&mut service, 1, 202, "owner", key, GameId::TRACTOR);
+    let joined = join_room(&mut service, 2, "unbound", key, GameId::TRACTOR);
+    assert!(has_response(&joined, Routes::JOIN, WsResponseCode::JOINED));
+    service.spawn_room_official_match_for_players(
+        key,
+        |_, _, _| async { panic!("an unbound human seat must prevent creation") },
+        |_| async {},
+    );
+    assert!(service.room_official_match(key).is_none());
+}
+
 #[test]
 fn official_user_identity_restores_a_disconnected_seat_even_after_name_change() {
     let mut service = room_service_with_ai();

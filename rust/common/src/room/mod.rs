@@ -2001,16 +2001,94 @@ impl RoomService {
         if sessions.is_empty() {
             return;
         }
+        let password = room_key.to_owned();
+        self.spawn_official_match_task(
+            room_key,
+            async move { create(sessions, password).await },
+            finish,
+        );
+    }
+
+    /// 以开局时已授权的真人座位绑定建局。断线保留的座位仍属于本场参与者。
+    pub fn spawn_room_official_match_for_players<F, Fut, End>(
+        &mut self,
+        room_key: &str,
+        create: F,
+        finish: impl FnOnce(i32) -> End + Send + 'static,
+    ) where
+        F: FnOnce(i32, Vec<i32>, String) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Option<i32>> + Send + 'static,
+        End: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let Some(entry) = self.rooms.get(room_key) else {
+            return;
+        };
+        if entry.official_match.is_some() {
+            return;
+        }
+        let common = entry.state.shared_common_state();
+        let common = common.lock().unwrap();
+        let Some(&(owner_session, _)) = common.players.get(&0) else {
+            return;
+        };
+        let Some(owner) = self
+            .official_start_identity(owner_session)
+            .filter(|identity| identity.room_key == room_key)
+        else {
+            return;
+        };
+        let mut positions = common
+            .players
+            .keys()
+            .copied()
+            .filter(|position| !common.is_ai_position(*position))
+            .collect::<Vec<_>>();
+        positions.sort_unstable();
+        let mut user_ids_by_position = HashMap::with_capacity(positions.len());
+        let mut user_ids = Vec::with_capacity(positions.len());
+        for position in positions {
+            let Some(&user_id) = entry
+                .official_user_ids_by_position
+                .get(&position)
+                .filter(|id| **id > 0)
+            else {
+                tracing::warn!(
+                    room_key,
+                    position,
+                    "official match participant has no authorized user ID"
+                );
+                return;
+            };
+            user_ids_by_position.insert(position, user_id);
+            user_ids.push(user_id);
+        }
+        drop(common);
+        let password = room_key.to_owned();
+        let own_user_id = owner.user_id;
+        self.spawn_official_match_task(
+            room_key,
+            async move {
+                let id = create(own_user_id, user_ids, password).await?;
+                Some((id, user_ids_by_position))
+            },
+            finish,
+        );
+    }
+
+    fn spawn_official_match_task<End>(
+        &mut self,
+        room_key: &str,
+        create: impl std::future::Future<Output = Option<(i32, HashMap<usize, i32>)>> + Send + 'static,
+        finish: impl FnOnce(i32) -> End + Send + 'static,
+    ) where
+        End: std::future::Future<Output = ()> + Send + 'static,
+    {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let password = room_key.to_owned();
-        let Some(handle) = OfficialMatchHandle::spawn(
-            &runtime,
-            self.official_tasks.clone(),
-            async move { create(sessions, password).await },
-            finish,
-        ) else {
+        let Some(handle) =
+            OfficialMatchHandle::spawn(&runtime, self.official_tasks.clone(), create, finish)
+        else {
             return;
         };
         if let Some(entry) = self.rooms.get_mut(room_key) {
