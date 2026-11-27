@@ -1809,7 +1809,7 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_current_hand_player_can_be_replaced_by_a_different_name() {
+    fn late_join_preserves_the_disconnected_players_seat() {
         let mut handler = HoldemGameHandler::default();
         let mut room = RoomService::default();
         for session_id in 1..=2 {
@@ -1838,11 +1838,16 @@ mod tests {
             .insert(1, TexasHoldEmAutoStrategy::CHECK_CALL);
 
         room.disconnect(2);
-        let replaced = join_with_hook(&mut handler, &mut room, 3, "replacement");
+        let joined = join_with_hook(&mut handler, &mut room, 3, "spectator");
+        assert_eq!(join_response(&joined, 3).self_position, 2);
+        let snapshot = table_snapshot(&joined, 3);
+        assert!(!snapshot.is_participating);
+        assert!(snapshot.my_cards.is_empty());
 
-        let response = join_response(&replaced, 3);
+        let rejoined = join_with_hook(&mut handler, &mut room, 4, "u2");
+        let response = join_response(&rejoined, 4);
         assert_eq!(response.self_position, 1);
-        let snapshot = table_snapshot(&replaced, 3);
+        let snapshot = table_snapshot(&rejoined, 4);
         assert!(snapshot.is_participating);
         assert_eq!(snapshot.self_position, 1);
         assert_eq!(snapshot.my_cards, expected_cards);
@@ -1853,20 +1858,16 @@ mod tests {
                 .hand_players
                 .get(&1)
                 .map(String::as_str),
-            Some("replacement")
+            Some("u2")
         );
-        assert!(
+        assert_eq!(
             handler
                 .auto_strategies
                 .lock()
                 .unwrap()
                 .get("room")
-                .is_none_or(|strategies| !strategies.contains_key(&1))
-        );
-        assert!(
-            room.room_members("room")
-                .iter()
-                .all(|(_, name, _, _)| name != "u2")
+                .and_then(|strategies| strategies.get(&1).copied()),
+            Some(TexasHoldEmAutoStrategy::CHECK_CALL)
         );
     }
 
