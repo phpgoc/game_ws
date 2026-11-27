@@ -54,8 +54,10 @@ async fn deliver(dispatch: ws_common::Dispatch, senders: &SessionSenders) {
     }
 }
 
-fn loop_stop_requested(state: &Arc<std::sync::Mutex<ShenyangMahjongLoopState>>) -> bool {
-    state.lock().unwrap().stop_requested()
+fn should_stop(state: &ShenyangMahjongLoopState) -> bool {
+    let common = state.base.lock().unwrap();
+    common.stop_requested()
+        || (state.phase == ShenyangMahjongPhase::Settlement && common.players.len() != 4)
 }
 
 fn perform_auto_discard_or_settle(
@@ -92,11 +94,6 @@ fn room_uses_common_state(
 ) -> bool {
     room.room_common_state(room_key)
         .is_some_and(|current| Arc::ptr_eq(&current, common))
-}
-
-fn settlement_should_stop(state: &Arc<std::sync::Mutex<ShenyangMahjongLoopState>>) -> bool {
-    let state = state.lock().unwrap();
-    state.players_snapshot().len() != 4 || state.stop_requested()
 }
 
 #[cfg(test)]
@@ -209,20 +206,39 @@ pub(crate) fn resolve_timeout(
     true
 }
 
+fn advance_play(
+    room: &RoomService,
+    room_key: &str,
+    state: &mut ShenyangMahjongLoopState,
+    configs: &HashMap<String, i32>,
+    dispatch: &mut ws_common::Dispatch,
+) {
+    if maybe_resolve_ai_claims(room, room_key, state, configs, dispatch)
+        || maybe_play_ai_turn(room, room_key, state, configs, dispatch)
+        || resolve_timeout(room, room_key, state, configs, dispatch)
+    {
+        return;
+    }
+    let countdown = state.turn_countdown();
+    if countdown > 0 {
+        state.set_turn_countdown(countdown - 1);
+    }
+}
+
 async fn sleep_or_stop(
     state: &Arc<std::sync::Mutex<ShenyangMahjongLoopState>>,
     duration: Duration,
 ) -> bool {
     let mut remaining = duration.as_millis();
     while remaining > 0 {
-        if loop_stop_requested(state) {
+        if should_stop(&state.lock().unwrap()) {
             return true;
         }
         let step = remaining.min(100) as u64;
         tokio::time::sleep(Duration::from_millis(step)).await;
         remaining -= u128::from(step);
     }
-    loop_stop_requested(state)
+    should_stop(&state.lock().unwrap())
 }
 
 pub(crate) fn start_game_loop(
@@ -243,156 +259,90 @@ pub(crate) fn start_game_loop(
             .unwrap_or_default();
 
         loop {
-            if loop_stop_requested(&state) {
-                break;
-            }
-            if state.lock().unwrap().is_paused() {
+            let (phase, paused) = {
+                let game = state.lock().unwrap();
+                if should_stop(&game) {
+                    break;
+                }
+                (game.phase, game.is_paused())
+            };
+            if paused {
                 if sleep_or_stop(&state, Duration::from_secs(1)).await {
                     break;
                 }
                 continue;
             }
-            let phase = { state.lock().unwrap().phase };
-            match phase {
-                ShenyangMahjongPhase::Start => {
-                    if state.lock().unwrap().stop_requested() {
-                        break;
-                    }
-                    {
-                        let mut guard = state.lock().unwrap();
-                        guard.deal_new_round();
-                        guard.set_turn_countdown(current_play_time(&configs));
-                    }
-                    let mut dispatch = ws_common::Dispatch::default();
-                    {
-                        let room = room_service.lock().await;
-                        if !room_uses_common_state(&room, &room_key, &common) {
-                            break;
-                        }
-                        let guard = state.lock().unwrap();
+            let wait = match phase {
+                ShenyangMahjongPhase::Start => Duration::ZERO,
+                ShenyangMahjongPhase::Play => Duration::from_secs(1),
+                ShenyangMahjongPhase::Settlement => Duration::from_secs(settlement_time(&configs)),
+            };
+            if !wait.is_zero() && sleep_or_stop(&state, wait).await {
+                break;
+            }
+
+            let room = room_service.lock().await;
+            if !room_uses_common_state(&room, &room_key, &common) {
+                break;
+            }
+            let mut dispatch = ws_common::Dispatch::default();
+            {
+                let mut game = state.lock().unwrap();
+                if should_stop(&game) {
+                    break;
+                }
+                if game.phase != phase || game.is_paused() {
+                    continue;
+                }
+                match phase {
+                    ShenyangMahjongPhase::Start => {
+                        game.deal_new_round();
+                        game.set_turn_countdown(current_play_time(&configs));
                         push_phase_change(
                             &room,
                             &room_key,
-                            &guard,
+                            &game,
                             &mut dispatch,
-                            guard.phase,
-                            guard.current_position,
-                            guard.turn_countdown(),
+                            game.phase,
+                            game.current_position,
+                            game.turn_countdown(),
                         );
-                        push_private_deal_events(&room, &room_key, &guard, &configs, &mut dispatch);
+                        push_private_deal_events(&room, &room_key, &game, &configs, &mut dispatch);
                         push_room_event(
                             &room,
                             &room_key,
-                            &guard,
+                            &game,
                             &mut dispatch,
                             WsCode::CHANGE_DEAL as i32,
                             serde_json::json!({
-                                "position": guard.current_position as i32,
-                                "turn_countdown": guard.turn_countdown() as i32,
+                                "position": game.current_position as i32,
+                                "turn_countdown": game.turn_countdown() as i32,
                             }),
                         );
                     }
-                    deliver(dispatch, &senders).await;
-                }
-                ShenyangMahjongPhase::Play => {
-                    if sleep_or_stop(&state, Duration::from_secs(1)).await {
-                        break;
+                    ShenyangMahjongPhase::Play => {
+                        advance_play(&room, &room_key, &mut game, &configs, &mut dispatch);
                     }
-                    if state.lock().unwrap().is_paused() {
-                        continue;
-                    }
-
-                    let mut ai_dispatch = ws_common::Dispatch::default();
-                    let ai_acted = {
-                        let room = room_service.lock().await;
-                        if !room_uses_common_state(&room, &room_key, &common) {
-                            break;
-                        }
-                        let mut guard = state.lock().unwrap();
-                        if maybe_resolve_ai_claims(
-                            &room,
-                            &room_key,
-                            &mut guard,
-                            &configs,
-                            &mut ai_dispatch,
-                        ) {
-                            true
-                        } else {
-                            maybe_play_ai_turn(
-                                &room,
-                                &room_key,
-                                &mut guard,
-                                &configs,
-                                &mut ai_dispatch,
-                            )
-                        }
-                    };
-                    if ai_acted {
-                        deliver(ai_dispatch, &senders).await;
-                        continue;
-                    }
-
-                    let mut dispatch = ws_common::Dispatch::default();
-                    let timed_out = {
-                        let room = room_service.lock().await;
-                        if !room_uses_common_state(&room, &room_key, &common) {
-                            break;
-                        }
-                        let mut guard = state.lock().unwrap();
-                        resolve_timeout(&room, &room_key, &mut guard, &configs, &mut dispatch)
-                    };
-                    if timed_out {
-                        deliver(dispatch, &senders).await;
-                        continue;
-                    }
-
-                    {
-                        let guard = state.lock().unwrap();
-                        if guard.stop_requested() {
-                            break;
-                        }
-                        if guard.phase != ShenyangMahjongPhase::Play || guard.is_paused() {
-                            continue;
-                        }
-                        let countdown = guard.turn_countdown();
-                        if countdown > 0 {
-                            guard.set_turn_countdown(countdown - 1);
-                        }
-                    }
-                }
-                ShenyangMahjongPhase::Settlement => {
-                    if settlement_should_stop(&state) {
-                        break;
-                    }
-                    if sleep_or_stop(&state, Duration::from_secs(settlement_time(&configs))).await
-                        || settlement_should_stop(&state)
-                    {
-                        break;
-                    }
-                    {
-                        let mut guard = state.lock().unwrap();
-                        redeal_after_settlement_with_configs(&mut guard, &configs);
-                    }
-                    let mut dispatch = ws_common::Dispatch::default();
-                    {
-                        let room = room_service.lock().await;
-                        if !room_uses_common_state(&room, &room_key, &common) {
-                            break;
-                        }
-                        let guard = state.lock().unwrap();
+                    ShenyangMahjongPhase::Settlement => {
+                        redeal_after_settlement_with_configs(&mut game, &configs);
                         push_phase_change(
                             &room,
                             &room_key,
-                            &guard,
+                            &game,
                             &mut dispatch,
-                            guard.phase,
-                            guard.current_position,
-                            guard.turn_countdown(),
+                            game.phase,
+                            game.current_position,
+                            game.turn_countdown(),
                         );
                     }
-                    deliver(dispatch, &senders).await;
                 }
             }
+            // 与前台请求一致，保留房间服务锁直至消息入队。牌局锁已释放，
+            // 发送只写有界队列，慢连接不会阻塞其他成员。
+            if !dispatch.messages.is_empty() {
+                deliver(dispatch, &senders).await;
+            }
+            drop(room);
         }
 
         let should_cleanup = {
@@ -419,6 +369,10 @@ pub(crate) fn start_game_loop(
 #[cfg(test)]
 #[path = "game_loop/coverage_tests.rs"]
 mod coverage_tests;
+
+#[cfg(test)]
+#[path = "game_loop/ordering_tests.rs"]
+mod ordering_tests;
 
 #[cfg(test)]
 mod tests {

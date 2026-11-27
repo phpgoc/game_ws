@@ -5,6 +5,7 @@ use std::{
 };
 
 use serde_json::json;
+use share_type_public::games::shenyang_mahjong::ShenyangMahjongPhase;
 use share_type_public::{CommonEvent, GameId, Routes, WsCode, WsJoinRequest};
 use tokio::sync::Mutex as AsyncMutex;
 use ws_common::{
@@ -19,8 +20,8 @@ use crate::game_state::{
 };
 
 use super::{
-    apply_timeout_control, auto_discard_tile, deliver, loop_stop_requested, room_uses_common_state,
-    settlement_should_stop, should_resolve_timed_out_claims, sleep_or_stop, start_game_loop,
+    apply_timeout_control, auto_discard_tile, deliver, room_uses_common_state,
+    should_resolve_timed_out_claims, should_stop, sleep_or_stop, start_game_loop,
     timed_out_positions,
 };
 
@@ -50,7 +51,9 @@ fn state_with_players(player_count: usize) -> ShenyangMahjongLoopState {
     ShenyangMahjongLoopState::new(common)
 }
 
-fn loop_room() -> (
+pub(super) fn loop_room(
+    settlement_seconds: i32,
+) -> (
     Arc<AsyncMutex<RoomService>>,
     Arc<Mutex<ShenyangMahjongLoopState>>,
     LoopStateRegistry,
@@ -65,6 +68,13 @@ fn loop_room() -> (
         )
         .expect("join room for loop coverage");
     }
+    room.update_room_settings(
+        1,
+        &share_type_public::WsSettingPayload {
+            current_configs: HashMap::from([("settlement_time".into(), settlement_seconds)]),
+        },
+    )
+    .unwrap();
     let common = room.room_common_state("room").expect("room common state");
     let state = Arc::new(Mutex::new(ShenyangMahjongLoopState::new(common)));
     room.set_room_game_state(
@@ -166,14 +176,15 @@ fn room_state_checks_require_the_current_room_instance() {
 
 #[test]
 fn settlement_stops_for_incomplete_or_stopped_rooms() {
-    let incomplete = Arc::new(Mutex::new(state_with_players(3)));
-    assert!(settlement_should_stop(&incomplete));
+    let mut incomplete = state_with_players(3);
+    incomplete.phase = ShenyangMahjongPhase::Settlement;
+    assert!(should_stop(&incomplete));
 
-    let active = Arc::new(Mutex::new(state_with_players(4)));
-    assert!(!settlement_should_stop(&active));
-    active.lock().unwrap().request_stop();
-    assert!(settlement_should_stop(&active));
-    assert!(loop_stop_requested(&active));
+    let mut active = state_with_players(4);
+    active.phase = ShenyangMahjongPhase::Settlement;
+    assert!(!should_stop(&active));
+    active.request_stop();
+    assert!(should_stop(&active));
 }
 
 #[tokio::test]
@@ -215,7 +226,7 @@ fn automatic_discard_returns_none_for_empty_hands() {
 
 #[tokio::test]
 async fn game_loop_deals_the_first_round_and_cleans_up_its_registered_state() {
-    let (room_service, state, loop_states) = loop_room();
+    let (room_service, state, loop_states) = loop_room(5);
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
 
     start_game_loop(
@@ -250,7 +261,7 @@ async fn game_loop_deals_the_first_round_and_cleans_up_its_registered_state() {
 
 #[tokio::test]
 async fn game_loop_marks_a_timed_out_nonmember_away_before_stopping() {
-    let (room_service, state, loop_states) = loop_room();
+    let (room_service, state, loop_states) = loop_room(5);
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
 
     start_game_loop(
