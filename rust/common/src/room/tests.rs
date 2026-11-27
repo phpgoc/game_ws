@@ -491,7 +491,7 @@ fn clear_game_state_if_same_restores_room_acceptance() {
         }),
     );
 
-    service.clear_room_game_state_if_same(&room_key, &common);
+    assert!(service.clear_room_game_state_if_same(&room_key, &common));
     let join_after_clear = service
         .handle_common_request(
             3,
@@ -1271,7 +1271,7 @@ fn last_disconnect_releases_name_and_old_cleanup_cannot_clear_recreated_room() {
     );
     // Simulate the old loop's final cleanup after a new room with the same
     // name has already been created.
-    service.clear_room_game_state_if_same("recreated-room", &old_common);
+    assert!(!service.clear_room_game_state_if_same("recreated-room", &old_common));
 
     let rejected = join_room(
         &mut service,

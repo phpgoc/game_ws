@@ -322,8 +322,9 @@ impl GameHandler for WhoIsLandlordHandler {
             let stopped = base.lock().is_ok_and(|base| base.stop_requested());
             if stopped
                 && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    service.clear_room_game_state_if_same(&key, &base);
-                    service.broadcast_connected(&key, WsCode::GAME_OVER as i32, (), dispatch);
+                    if service.clear_room_game_state_if_same(&key, &base) {
+                        service.broadcast_connected(&key, WsCode::GAME_OVER as i32, (), dispatch);
+                    }
                 }))
                 .is_err()
             {

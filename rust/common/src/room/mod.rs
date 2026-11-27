@@ -215,22 +215,25 @@ impl RoomService {
     }
 
     /// 清除 game state，但只在当前房间仍然是同一个 common state 时执行。
-    /// 避免旧 loop 退出时误清理同名新房间的状态。
+    /// 返回是否清理成功，供调用方决定是否发送当前房间的清桌事件。
     pub fn clear_room_game_state_if_same(
         &mut self,
         room_key: &str,
         common: &Arc<std::sync::Mutex<crate::game_state::CommonGameState>>,
-    ) {
-        if let Some(entry) = self.rooms.get_mut(room_key) {
-            let current = entry.state.shared_common_state();
-            if Arc::ptr_eq(&current, common) {
-                if let Some(official_match) = &entry.official_match {
-                    official_match.finish();
-                }
-                entry.state = Box::new(crate::game_state::SharedGameState::from_common(current));
-                entry.official_match = None;
-            }
+    ) -> bool {
+        let Some(entry) = self.rooms.get_mut(room_key) else {
+            return false;
+        };
+        let current = entry.state.shared_common_state();
+        if !Arc::ptr_eq(&current, common) {
+            return false;
         }
+        if let Some(official_match) = &entry.official_match {
+            official_match.finish();
+        }
+        entry.state = Box::new(crate::game_state::SharedGameState::from_common(current));
+        entry.official_match = None;
+        true
     }
 
     /// 为新建立的 WebSocket 连接创建会话记录。

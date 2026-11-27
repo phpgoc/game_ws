@@ -44,6 +44,50 @@ fn join(
         json!({"name":name,"password":"test-room","game_id":12}),
     )
 }
+
+#[test]
+fn retired_game_does_not_broadcast_to_a_recreated_room() {
+    let mut handler = WhoIsLandlordHandler::default();
+    let mut service = RoomService::default();
+    for session in 1..=3 {
+        let joined = join(&mut handler, &mut service, session, &format!("p{session}"));
+        assert!(response(
+            &joined,
+            Routes::JOIN as i32,
+            WsResponseCode::JOINED
+        ));
+    }
+    let started = request(
+        &mut handler,
+        &mut service,
+        1,
+        Routes::START as i32,
+        json!({}),
+    );
+    assert!(response(&started, Routes::START as i32, WsResponseCode::OK));
+    let old_common = service.room_common_state("test-room").unwrap();
+    for session in (1..=3).rev() {
+        service.disconnect(session);
+    }
+    assert!(old_common.lock().unwrap().stop_requested());
+    assert!(service.room_common_state("test-room").is_none());
+    assert!(handler.state("test-room").is_some());
+
+    let recreated = join(&mut handler, &mut service, 100, "new-owner");
+    assert!(response(
+        &recreated,
+        Routes::JOIN as i32,
+        WsResponseCode::JOINED
+    ));
+    assert!(!recreated.messages.iter().any(|message| matches!(
+        &message.payload,
+        OutboundPayload::Event(event) if event.code == WsCode::GAME_OVER as i32
+    )));
+    let current = service.room_common_state("test-room").unwrap();
+    assert!(!Arc::ptr_eq(&old_common, &current));
+    assert!(!current.lock().unwrap().stop_requested());
+    assert!(handler.state("test-room").is_none());
+}
 #[test]
 fn room_requires_three_players_owner_start_and_reports_ai_capability() {
     let mut handler = WhoIsLandlordHandler::default();
