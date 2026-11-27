@@ -576,6 +576,10 @@ impl GameHandler for ShenyangMahjongGameHandler {
         cfg!(feature = "official")
     }
 
+    fn allows_game_request_while_paused(&self, route: i32) -> bool {
+        route == ShenyangMahjongRoutes::SYNC_TABLE as i32
+    }
+
     #[cfg(feature = "official")]
     fn authorize_join(
         &self,

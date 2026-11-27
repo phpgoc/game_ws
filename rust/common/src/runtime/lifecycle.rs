@@ -85,6 +85,7 @@ pub(super) fn handle_game_request(
         } else if room
             .room_key_of(session_id)
             .is_some_and(|key| room.is_room_paused(&key))
+            && !handler.allows_game_request_while_paused(request.route)
         {
             return room.error_response(
                 session_id,

@@ -171,6 +171,13 @@ pub trait GameHandler: Send + 'static {
     fn supports_ai_players(&self) -> bool {
         false
     }
+
+    /// 游戏可显式允许暂停期间读取牌桌状态等恢复请求。
+    /// 游戏处理器仍负责检查会话及请求内容。
+    fn allows_game_request_while_paused(&self, _route: i32) -> bool {
+        false
+    }
+
     /// 创建游戏状态。
     /// 在首个 JOIN 建房成功后立即调用，并将当前成员 populate 进去。
     fn build_game_state(&self) -> Box<dyn crate::game_state::GameState>;

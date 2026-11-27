@@ -21,6 +21,9 @@ use ws_common::{
 
 type Client = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+#[path = "integration_flow/paused_sync.rs"]
+mod paused_sync;
+
 #[cfg(feature = "official")]
 struct TestAiShenyangMahjongHandler {
     game: ShenyangMahjongGameHandler,
@@ -75,6 +78,10 @@ impl GameHandler for TestAiShenyangMahjongHandler {
 
     fn supports_ai_players(&self) -> bool {
         self.game.supports_ai_players()
+    }
+
+    fn allows_game_request_while_paused(&self, route: i32) -> bool {
+        self.game.allows_game_request_while_paused(route)
     }
 
     fn build_game_state(&self) -> Box<dyn GameState> {
