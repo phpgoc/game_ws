@@ -529,6 +529,52 @@ async fn background_context_initializes_and_skips_an_empty_room_registry() {
     tokio::time::sleep(Duration::from_millis(20)).await;
 }
 
+#[tokio::test]
+async fn background_turn_is_queued_before_the_next_room_request_can_commit() {
+    let mut handler = HoldemGameHandler::default();
+    let mut room = RoomService::default();
+    for session in 1..=2 {
+        room.handle_common_request(
+            session,
+            &join_request(&format!("p{session}")),
+            handler.game_id(),
+            || handler.build_room_settings(),
+        );
+    }
+    handler.handle_start(&mut room, 1);
+    let state = handler.state("room").expect("active hand");
+    let before = state.lock().unwrap().turn_countdown();
+    let room = Arc::new(tokio::sync::Mutex::new(room));
+    let (sender, mut frames, _) = session_sender_channel(8);
+    let senders = Arc::new(tokio::sync::Mutex::new(HashMap::from([(1, sender)])));
+    let blocked = senders.lock().await;
+    handler.set_context(Arc::clone(&senders), Arc::clone(&room));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while state.lock().unwrap().turn_countdown() == before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("background tick advances the countdown");
+    let state_unlocked = state.try_lock().is_ok();
+    let room_held = room.try_lock().is_err();
+    drop(blocked);
+
+    let frame = tokio::time::timeout(Duration::from_secs(2), frames.recv())
+        .await
+        .expect("background turn arrives")
+        .expect("client receives a frame");
+    let event: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(event["code"], WsCode::CHANGE_DEAL as i32);
+    assert_eq!(event["data"]["turn_countdown"], before - 1);
+    assert!(state_unlocked, "hand lock must be released before sending");
+    assert!(
+        room_held,
+        "turn update and enqueue must be ordered together"
+    );
+}
+
 #[test]
 fn table_snapshots_ignore_sessions_that_are_not_in_the_room() {
     let handler = HoldemGameHandler::default();

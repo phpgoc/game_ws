@@ -1273,8 +1273,10 @@ impl GameHandler for HoldemGameHandler {
                 if dispatch.messages.is_empty() {
                     continue;
                 }
-                drop(room);
+                // State changes and frames are committed in the same order as
+                // foreground requests. The hand locks are already released.
                 deliver_dispatch(dispatch, &senders).await;
+                drop(room);
             }
         });
     }
