@@ -677,6 +677,67 @@ fn finish_placement_spends_a_higher_card_to_block_a_waiting_one_card_opponent() 
     panic!("seed={seed} did not reach the audited finish-placement prefix");
 }
 
+#[test]
+fn after_opponent_finishes_first_the_ai_blocks_a_sweep_with_a_higher_lead() {
+    let seed = 60000;
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut r = Room::new(
+        "finish-placement-block-sweep".into(),
+        std::array::from_fn(|p| format!("p{p}")),
+        1,
+        &mut rng,
+    );
+    r.dealer = 0;
+    r.levels = [3, 11];
+    r.deal(&mut rng);
+
+    for _ in 0..65 {
+        let p = r.current;
+        let action = if p.is_multiple_of(2) {
+            crate::ai::choose_before_sweep_defense(&r.ai_observation(p)).unwrap()
+        } else {
+            r.choose(p, false)
+        };
+        assert!(r.apply_turn(p, action));
+    }
+    assert_eq!(r.finished, [3]);
+    assert_eq!(r.current, 2);
+    assert!(r.last.is_none());
+    assert_eq!(r.players[2].hand, [41, 21]);
+    assert_eq!(r.players[1].hand.len(), 1);
+    let old = crate::ai::choose_before_sweep_defense(&r.ai_observation(2)).unwrap();
+    assert_eq!(normalized(old.clone()), Some((4, 1)));
+    let original = finish_placement_continuation(r.clone(), 2, old, true);
+    assert_eq!(original.finish_order, [3, 1]);
+    assert_eq!(original.tribute_count, 2);
+
+    let selected = crate::ai::choose(&r.ai_observation(2)).unwrap();
+    assert_eq!(normalized(selected.clone()), Some((10, 1)));
+
+    // 在对家的暗牌里有一张能压 10 的 J。换给敌方后公开观察相同，
+    // AI 仍选 10，但这一份相容分牌里敌方可以包揽前两名。
+    let mut other_deal = r.clone();
+    let displaced = other_deal.players[1].hand[0];
+    let jack = other_deal.players[0]
+        .hand
+        .iter_mut()
+        .find(|card| **card == 48)
+        .unwrap();
+    *jack = displaced;
+    other_deal.players[1].hand[0] = 48;
+    assert_eq!(other_deal.state_for(2), r.state_for(2));
+    assert_eq!(
+        crate::ai::choose(&other_deal.ai_observation(2)),
+        Some(selected.clone())
+    );
+    let covered = finish_placement_continuation(other_deal, 2, selected.clone(), true);
+    assert_eq!(covered.finish_order, [3, 1]);
+
+    let changed = finish_placement_continuation(r, 2, selected, true);
+    assert_eq!(changed.finish_order, [3, 2, 1]);
+    assert_eq!(changed.tribute_count, 1);
+}
+
 fn round(
     seed: u64,
     decks: i32,
@@ -849,6 +910,8 @@ fn evaluate_public_counting_matches() {
     );
 }
 
+type SmartPolicy = fn(&crate::ai_input::AiObservation<'_>) -> Option<NiangniangAction>;
+
 fn match_with_finish_placement_strategy(
     seed: u64,
     decks: i32,
@@ -856,7 +919,7 @@ fn match_with_finish_placement_strategy(
     dealer: usize,
     opponent: Opponent,
     mixed: bool,
-    placement_update: bool,
+    policy: SmartPolicy,
 ) -> (bool, NiangniangRoundResult, Vec<u128>) {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut r = Room::new(
@@ -883,12 +946,8 @@ fn match_with_finish_placement_strategy(
             } else {
                 let start = Instant::now();
                 let observation = r.ai_observation(p);
-                let action = if placement_update {
-                    crate::ai::choose(&observation)
-                } else {
-                    crate::ai::choose_before_placement_update(&observation)
-                }
-                .expect("valid public observation during complete match");
+                let action =
+                    policy(&observation).expect("valid public observation during complete match");
                 elapsed.push(start.elapsed().as_nanos());
                 action
             }
@@ -912,6 +971,19 @@ fn match_with_finish_placement_strategy(
 #[test]
 #[ignore = "release 下评估第一名后的出牌修复，使用独立配对种子"]
 fn evaluate_finish_placement_update_matches() {
+    compare_finish_placement_matches(
+        crate::ai::choose_before_placement_update,
+        crate::ai::choose_before_sweep_defense,
+    );
+}
+
+#[test]
+#[ignore = "release 下用独立配对种子检验阻止对手包揽前两名"]
+fn evaluate_sweep_defense_matches() {
+    compare_finish_placement_matches(crate::ai::choose_before_sweep_defense, crate::ai::choose);
+}
+
+fn compare_finish_placement_matches(baseline: SmartPolicy, candidate: SmartPolicy) {
     let first: u64 = std::env::var("NIANGNIANG_AI_FIRST_SEED")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -932,10 +1004,10 @@ fn evaluate_finish_placement_update_matches() {
                     for team in 0..2 {
                         let dealer = (seed as usize + team) % 4;
                         let old = match_with_finish_placement_strategy(
-                            seed, decks, team, dealer, opponent, mixed, false,
+                            seed, decks, team, dealer, opponent, mixed, baseline,
                         );
                         let new = match_with_finish_placement_strategy(
-                            seed, decks, team, dealer, opponent, mixed, true,
+                            seed, decks, team, dealer, opponent, mixed, candidate,
                         );
                         elapsed.extend(old.2.iter().copied());
                         elapsed.extend(new.2.iter().copied());
