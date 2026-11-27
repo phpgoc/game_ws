@@ -225,6 +225,9 @@ fn find_claimable_meld(
     // exercises the same claim-window routing and response resolution path.
     let next_hand = opponent_hands.first()?;
     dealer_tiles.iter().copied().find_map(|tile| {
+        if !matches!(tile, 1..=9 | 11..=19 | 21..=29) {
+            return None;
+        }
         [
             [tile - 2, tile - 1],
             [tile - 1, tile + 1],
@@ -234,10 +237,21 @@ fn find_claimable_meld(
         .find_map(|consume| {
             consume
                 .iter()
-                .all(|candidate| next_hand.contains(candidate))
+                .all(|candidate| candidate / 10 == tile / 10 && next_hand.contains(candidate))
                 .then_some((tile, 1, 3, consume.to_vec()))
         })
     })
+}
+
+#[cfg(not(feature = "official"))]
+#[test]
+fn claim_fixture_only_treats_suited_sequences_as_chi() {
+    let opponents = [vec![32, 33, 2, 3]];
+    assert_eq!(find_claimable_meld(&[31], &opponents), None);
+    assert_eq!(
+        find_claimable_meld(&[31, 1], &opponents),
+        Some((1, 1, 3, vec![2, 3]))
+    );
 }
 
 async fn recv_json(client: &mut Client, label: &str) -> Value {
