@@ -19,7 +19,9 @@ use crate::game::{
     resolve_claim_window, settle_draw, settlement_time,
 };
 use crate::game_state::{ClaimResponse, ShenyangMahjongLoopState};
-use share_type_public::games::shenyang_mahjong::ShenyangMahjongPhase;
+use share_type_public::games::shenyang_mahjong::{
+    ShenyangMahjongPhase, WsShenyangMahjongActionContext,
+};
 
 fn auto_discard_tile(state: &ShenyangMahjongLoopState, position: usize) -> Option<i32> {
     // 托管优先弃出最后摸到的牌；若该牌已被动作消耗，则退回到手牌最后一张，
@@ -225,6 +227,82 @@ fn advance_play(
     }
 }
 
+struct LoopWindow {
+    phase: ShenyangMahjongPhase,
+    action: WsShenyangMahjongActionContext,
+    pause_revision: u64,
+}
+
+impl LoopWindow {
+    fn current(state: &ShenyangMahjongLoopState) -> Self {
+        Self {
+            phase: state.phase,
+            action: state.action_context(),
+            pause_revision: state.pause_revision,
+        }
+    }
+}
+
+fn advance_window(
+    room: &RoomService,
+    room_key: &str,
+    game: &mut ShenyangMahjongLoopState,
+    configs: &HashMap<String, i32>,
+    dispatch: &mut ws_common::Dispatch,
+    scheduled: &LoopWindow,
+) {
+    // 弃牌、杠后补牌、抢牌结算等都可能在睡眠或等待服务锁时开启下一手。
+    if game.phase != scheduled.phase
+        || game.is_paused()
+        || game.pause_revision != scheduled.pause_revision
+        || !game.is_current_action_context(&scheduled.action)
+    {
+        return;
+    }
+    match scheduled.phase {
+        ShenyangMahjongPhase::Start => {
+            game.deal_new_round();
+            game.set_turn_countdown(current_play_time(configs));
+            push_phase_change(
+                room,
+                room_key,
+                game,
+                dispatch,
+                game.phase,
+                game.current_position,
+                game.turn_countdown(),
+            );
+            push_private_deal_events(room, room_key, game, configs, dispatch);
+            push_room_event(
+                room,
+                room_key,
+                game,
+                dispatch,
+                WsCode::CHANGE_DEAL as i32,
+                serde_json::json!({
+                    "position": game.current_position as i32,
+                    "turn_countdown": game.turn_countdown() as i32,
+                }),
+            );
+        }
+        ShenyangMahjongPhase::Play => {
+            advance_play(room, room_key, game, configs, dispatch);
+        }
+        ShenyangMahjongPhase::Settlement => {
+            redeal_after_settlement_with_configs(game, configs);
+            push_phase_change(
+                room,
+                room_key,
+                game,
+                dispatch,
+                game.phase,
+                game.current_position,
+                game.turn_countdown(),
+            );
+        }
+    }
+}
+
 async fn sleep_or_stop(
     state: &Arc<std::sync::Mutex<ShenyangMahjongLoopState>>,
     duration: Duration,
@@ -259,12 +337,12 @@ pub(crate) fn start_game_loop(
             .unwrap_or_default();
 
         loop {
-            let (phase, paused) = {
+            let (scheduled, paused) = {
                 let game = state.lock().unwrap();
                 if should_stop(&game) {
                     break;
                 }
-                (game.phase, game.is_paused())
+                (LoopWindow::current(&game), game.is_paused())
             };
             if paused {
                 if sleep_or_stop(&state, Duration::from_secs(1)).await {
@@ -272,7 +350,7 @@ pub(crate) fn start_game_loop(
                 }
                 continue;
             }
-            let wait = match phase {
+            let wait = match scheduled.phase {
                 ShenyangMahjongPhase::Start => Duration::ZERO,
                 ShenyangMahjongPhase::Play => Duration::from_secs(1),
                 ShenyangMahjongPhase::Settlement => Duration::from_secs(settlement_time(&configs)),
@@ -291,51 +369,14 @@ pub(crate) fn start_game_loop(
                 if should_stop(&game) {
                     break;
                 }
-                if game.phase != phase || game.is_paused() {
-                    continue;
-                }
-                match phase {
-                    ShenyangMahjongPhase::Start => {
-                        game.deal_new_round();
-                        game.set_turn_countdown(current_play_time(&configs));
-                        push_phase_change(
-                            &room,
-                            &room_key,
-                            &game,
-                            &mut dispatch,
-                            game.phase,
-                            game.current_position,
-                            game.turn_countdown(),
-                        );
-                        push_private_deal_events(&room, &room_key, &game, &configs, &mut dispatch);
-                        push_room_event(
-                            &room,
-                            &room_key,
-                            &game,
-                            &mut dispatch,
-                            WsCode::CHANGE_DEAL as i32,
-                            serde_json::json!({
-                                "position": game.current_position as i32,
-                                "turn_countdown": game.turn_countdown() as i32,
-                            }),
-                        );
-                    }
-                    ShenyangMahjongPhase::Play => {
-                        advance_play(&room, &room_key, &mut game, &configs, &mut dispatch);
-                    }
-                    ShenyangMahjongPhase::Settlement => {
-                        redeal_after_settlement_with_configs(&mut game, &configs);
-                        push_phase_change(
-                            &room,
-                            &room_key,
-                            &game,
-                            &mut dispatch,
-                            game.phase,
-                            game.current_position,
-                            game.turn_countdown(),
-                        );
-                    }
-                }
+                advance_window(
+                    &room,
+                    &room_key,
+                    &mut game,
+                    &configs,
+                    &mut dispatch,
+                    &scheduled,
+                );
             }
             // 与前台请求一致，保留房间服务锁直至消息入队。牌局锁已释放，
             // 发送只写有界队列，慢连接不会阻塞其他成员。
@@ -373,6 +414,10 @@ mod coverage_tests;
 #[cfg(test)]
 #[path = "game_loop/ordering_tests.rs"]
 mod ordering_tests;
+
+#[cfg(test)]
+#[path = "game_loop/timer_tests.rs"]
+mod timer_tests;
 
 #[cfg(test)]
 mod tests {

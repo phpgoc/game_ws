@@ -100,6 +100,7 @@ pub struct ShenyangMahjongLoopState {
         >,
     >,
     action_context: WsShenyangMahjongActionContext,
+    pub(crate) pause_revision: u64,
     context_sessions: HashSet<SessionId>,
     /// 通用房间状态；连接、离线和托管标志由它统一维护。
     pub base: Arc<Mutex<CommonGameState>>,
@@ -247,6 +248,13 @@ impl ShenyangMahjongGameState {
 impl GameState for ShenyangMahjongGameState {
     fn can_accept_players(&self) -> bool {
         false
+    }
+
+    fn pause(&mut self) {
+        let mut state = self.inner.lock().unwrap();
+        state.base.lock().unwrap().pause();
+        // 即使暂停和恢复都发生在一次睡眠内，暂停前的计时也不能继续扣减。
+        state.pause_revision = state.pause_revision.wrapping_add(1);
     }
 
     fn shared_common_state(&self) -> Arc<Mutex<CommonGameState>> {
@@ -475,6 +483,7 @@ impl ShenyangMahjongLoopState {
         };
         Self {
             action_context: Self::new_action_context(),
+            pause_revision: 0,
             event_streams: Mutex::new(HashMap::new()),
             context_sessions: HashSet::new(),
             base,
@@ -606,13 +615,20 @@ impl ShenyangMahjongLoopState {
         self.action_context.clone()
     }
 
+    pub(crate) fn is_current_action_context(
+        &self,
+        context: &WsShenyangMahjongActionContext,
+    ) -> bool {
+        context == &self.action_context
+    }
+
     pub fn accepts_action_context(
         &mut self,
         session_id: SessionId,
         context: Option<&WsShenyangMahjongActionContext>,
     ) -> bool {
         match context {
-            Some(context) if context == &self.action_context => {
+            Some(context) if self.is_current_action_context(context) => {
                 let players = self.players_snapshot();
                 self.context_sessions
                     .retain(|session| players.values().any(|(current, _)| current == session));
