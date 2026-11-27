@@ -54,7 +54,8 @@ impl ActiveRoom {
                 stopped: base.stop_requested,
                 can_act: !base.stop_requested
                     && !base.paused
-                    && (0..4).all(|position| base.players.contains_key(&position)),
+                    && (0..round.core.player_count())
+                        .all(|position| base.players.contains_key(&position)),
             }
         };
         Some(visit(service, &mut round, status))

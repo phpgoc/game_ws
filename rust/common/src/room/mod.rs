@@ -2215,6 +2215,21 @@ impl RoomService {
                 }
             }
         }
+        if entry.game_id == GameId::NIANGNIANG {
+            use share_type_public::games::niangniang::{PLAYER_COUNT_SETTING, valid_player_count};
+
+            if let Some(&count) = payload.current_configs.get(PLAYER_COUNT_SETTING) {
+                let count = count as usize;
+                if !valid_player_count(count) {
+                    return Err("Niangniang requires four or six players".to_string());
+                }
+                if entry.state.players().keys().any(|&seat| seat >= count) {
+                    return Err("Seats outside the new limit are occupied".to_string());
+                }
+                entry.min_players = count;
+                entry.max_players = count;
+            }
+        }
         for (key, val) in &payload.current_configs {
             entry.configs.insert(key.clone(), *val);
             // 同步更新 param_descriptions 中的 default

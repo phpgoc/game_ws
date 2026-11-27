@@ -10,7 +10,7 @@ pub(super) fn request(
     let request = share_type_public::WsRequest { route, data };
     if let Some(mut dispatch) =
         service.handle_common_request(session, &request, GameId::NIANGNIANG, || {
-            (GameSettings::new(4, 4), HashMap::new())
+            handler.build_room_settings()
         })
     {
         handler.after_common_request(service, session, &request, &mut dispatch);
@@ -335,4 +335,117 @@ fn completed_match_does_not_reveal_previous_hand_to_new_roster() {
         |m| matches!(&m.payload, OutboundPayload::Event(e) if e.code == WsCode::GAME_OVER as i32)
     ));
     assert!(!handler.states.lock().unwrap().contains_key("test-room"));
+}
+
+#[test]
+fn six_player_setting_controls_admission_start_and_reconnect() {
+    let mut handler = NiangniangHandler::default();
+    let mut service = RoomService::default();
+    for session in 1..=4 {
+        assert!(response(
+            &join(&mut handler, &mut service, session, &format!("p{session}")),
+            Routes::JOIN as i32,
+            WsResponseCode::JOINED,
+        ));
+    }
+    assert!(response(
+        &join(&mut handler, &mut service, 5, "p5"),
+        Routes::JOIN as i32,
+        WsResponseCode::NO_PERMISSION,
+    ));
+    let setting = Routes::SETTING as i32;
+    for (session, count, code) in [
+        (1, 5, WsResponseCode::ERROR_FORMAT),
+        (2, 6, WsResponseCode::NO_PERMISSION),
+        (1, 6, WsResponseCode::OK),
+    ] {
+        assert!(response(
+            &request(
+                &mut handler,
+                &mut service,
+                session,
+                setting,
+                json!({
+                    "current_configs": {"player_count":count},
+                })
+            ),
+            setting,
+            code,
+        ));
+    }
+    let start = Routes::START as i32;
+    assert!(response(
+        &request(&mut handler, &mut service, 1, start, json!({})),
+        start,
+        WsResponseCode::NOT_IN_RANGE,
+    ));
+    for session in 5..=6 {
+        assert!(response(
+            &join(&mut handler, &mut service, session, &format!("p{session}")),
+            Routes::JOIN as i32,
+            WsResponseCode::JOINED,
+        ));
+    }
+    assert!(response(
+        &request(
+            &mut handler,
+            &mut service,
+            1,
+            setting,
+            json!({
+                "current_configs": {"player_count":4, "deck_count":2},
+            })
+        ),
+        setting,
+        WsResponseCode::ERROR_FORMAT,
+    ));
+    assert_eq!(service.room_configs("test-room").unwrap()["deck_count"], 1);
+    let started = request(&mut handler, &mut service, 1, start, json!({}));
+    assert!(response(&started, start, WsResponseCode::OK));
+    let states = started
+        .messages
+        .iter()
+        .filter_map(|m| match &m.payload {
+            OutboundPayload::Event(e) if e.code == NiangniangWsCode::STATE as i32 => Some((
+                m.recipient,
+                serde_json::from_value::<NiangniangStateEvent>(e.data.clone()).unwrap(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(states.len(), 6);
+    for (recipient, state) in &states {
+        assert_eq!(state.self_position as u64, recipient - 1);
+        assert_eq!(state.players.len(), 6);
+        assert_eq!(state.hand.len(), 9);
+    }
+    assert!(response(
+        &request(
+            &mut handler,
+            &mut service,
+            1,
+            setting,
+            json!({
+                "current_configs": {"player_count":6, "deck_count":2},
+            })
+        ),
+        setting,
+        WsResponseCode::ERROR_FORMAT,
+    ));
+    service.disconnect(6);
+    let rejoin = join(&mut handler, &mut service, 99, "p6");
+    assert!(response(
+        &rejoin,
+        Routes::JOIN as i32,
+        WsResponseCode::JOINED
+    ));
+    let (_, before) = states
+        .iter()
+        .find(|(recipient, _)| *recipient == 6)
+        .unwrap();
+    assert!(rejoin.messages.iter().any(|m| m.recipient == 99
+        && matches!(&m.payload,
+            OutboundPayload::Event(e) if e.code == NiangniangWsCode::STATE as i32
+                && e.data["self_position"] == 5 && e.data["hand"] == json!(before.hand)
+        )));
 }

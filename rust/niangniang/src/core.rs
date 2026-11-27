@@ -16,7 +16,7 @@ struct Player {
 #[derive(Debug)]
 pub(crate) struct Room {
     id: String,
-    players: [Player; 4],
+    players: Vec<Player>,
     pub(crate) phase: NiangniangPhase,
     decks: i32,
     round: i32,
@@ -66,36 +66,46 @@ fn legal_play(cards: &[i32], hand: &[i32], level: i32, previous: &[i32]) -> bool
 }
 
 /// 当前动作后的下一位和是否清空桌面。已走完的座位不再响应，盖牌重置过牌由调用方处理。
-pub(crate) fn next_seat(position: usize, owner: usize, finished: u8, passed: u8) -> (usize, bool) {
-    let next = (1..=4)
-        .map(|offset| (position + offset) % 4)
+fn next_seat(
+    player_count: usize,
+    position: usize,
+    owner: usize,
+    finished: u8,
+    passed: u8,
+) -> (usize, bool) {
+    let next = (1..=player_count)
+        .map(|offset| (position + offset) % player_count)
         .find(|p| finished & (1 << p) == 0)
         .expect("at least one active player");
-    let closed = next == owner || (finished | passed | (1 << owner)) & 0b1111 == 0b1111;
+    let seats = (1 << player_count) - 1;
+    let closed = next == owner || (finished | passed | (1 << owner)) & seats == seats;
     if !closed || finished & (1 << owner) == 0 {
         return (if closed { owner } else { next }, closed);
     }
-    let partner = (owner + 2) % 4;
-    (
-        if finished & (1 << partner) == 0 {
-            partner
-        } else {
-            next
-        },
-        true,
-    )
+    let partner = (2..player_count)
+        .step_by(2)
+        .map(|offset| (owner + offset) % player_count)
+        .find(|p| finished & (1 << p) == 0);
+    (partner.unwrap_or(next), true)
 }
 
-pub(crate) fn terminal_tribute(first: usize, finished: u8) -> Option<i32> {
-    let count = finished.count_ones();
-    if finished & (1 << ((first + 2) % 4)) != 0 {
-        return Some(tribute_for_place(count as usize - 1));
+fn terminal_tribute(player_count: usize, order: &[usize]) -> Option<i32> {
+    let [first, second, ..] = order else {
+        return None;
+    };
+    let team = first % 2;
+    if player_count == DEFAULT_PLAYER_COUNT {
+        if second % 2 == team {
+            return Some(2);
+        }
+        return order.get(2).map(|third| i32::from(third % 2 == team));
     }
-    (count == 3).then_some(0)
-}
-
-fn tribute_for_place(zero_based_place: usize) -> i32 {
-    3_usize.saturating_sub(zero_based_place) as i32
+    if second % 2 == team {
+        return order
+            .get(2)
+            .map(|third| if third % 2 == team { 3 } else { 2 });
+    }
+    order.get(4).map(|fifth| i32::from(fifth % 2 == team))
 }
 
 fn seat_mask(seats: &[usize]) -> u8 {
@@ -105,20 +115,25 @@ fn seat_mask(seats: &[usize]) -> u8 {
 impl Room {
     pub(crate) fn new<R: rand::Rng + ?Sized>(
         id: String,
-        names: [String; 4],
+        names: impl IntoIterator<Item = String>,
         decks: i32,
         rng: &mut R,
     ) -> Self {
-        let mut room = Self {
-            id,
-            players: std::array::from_fn(|p| Player {
-                name: names[p].clone(),
+        let players: Vec<_> = names
+            .into_iter()
+            .map(|name| Player {
+                name,
                 hand: Vec::new(),
                 connected: true,
                 away: false,
                 intelligent: false,
                 prefer_ai: false,
-            }),
+            })
+            .collect();
+        assert!(valid_player_count(players.len()));
+        let mut room = Self {
+            id,
+            players,
             phase: NiangniangPhase::PLAY,
             decks: decks.clamp(1, 2),
             round: 0,
@@ -139,6 +154,10 @@ impl Room {
         room.deal(rng);
         room
     }
+    pub(crate) fn player_count(&self) -> usize {
+        self.players.len()
+    }
+
     fn deal<R: rand::Rng + ?Sized>(&mut self, rng: &mut R) {
         self.invalidate_automatic_turn();
         self.round += 1;
@@ -156,14 +175,15 @@ impl Room {
         }
         let mut cards: Vec<i32> = (1..=54 * self.decks).collect();
         cards.shuffle(rng);
+        let count = self.player_count();
         for (i, card) in cards.into_iter().enumerate() {
-            self.players[(self.dealer + i) % 4].hand.push(card);
+            self.players[(self.dealer + i) % count].hand.push(card);
         }
-        // 每组贡牌在换牌前取极值；两组涉及的座位互不重叠。
-        let count = self.result.as_ref().map_or(0, |r| r.tribute_count);
-        for index in 0..count {
-            let to = (self.dealer + index as usize * 2) % 4;
-            let from = (to + 3) % 4;
+        // 每组贡牌在换牌前取极值，各组涉及的座位互不重叠。
+        let tribute_count = self.result.as_ref().map_or(0, |r| r.tribute_count);
+        for index in 0..tribute_count {
+            let to = (self.dealer + index as usize * 2) % count;
+            let from = (to + count - 1) % count;
             let tribute = *self.players[from]
                 .hand
                 .iter()
@@ -218,7 +238,7 @@ impl Room {
     }
     pub(crate) fn apply(&mut self, p: usize, action: NiangniangAction) -> bool {
         if let NiangniangAction::SetAuto { intelligent } = action {
-            if p >= 4 || !cfg!(feature = "official") {
+            if p >= self.player_count() || !cfg!(feature = "official") {
                 return false;
             }
             if self.players[p].prefer_ai != intelligent {
@@ -227,7 +247,7 @@ impl Room {
             }
             return true;
         }
-        if p >= 4 || self.players[p].away || self.players[p].intelligent {
+        if p >= self.player_count() || self.players[p].away || self.players[p].intelligent {
             return false;
         }
         self.apply_turn(p, action)
@@ -256,8 +276,7 @@ impl Room {
                 self.passed.clear();
                 if self.players[p].hand.is_empty() {
                     self.finished.push(p);
-                    if terminal_tribute(self.finished[0], seat_mask(&self.finished)).is_some() {
-                        self.finish_round();
+                    if self.finish_round() {
                         return true;
                     }
                 }
@@ -279,22 +298,32 @@ impl Room {
     }
     fn advance_turn(&mut self, p: usize) {
         let owner = self.last.as_ref().unwrap().0;
-        let (next, closed) =
-            next_seat(p, owner, seat_mask(&self.finished), seat_mask(&self.passed));
+        let (next, closed) = next_seat(
+            self.player_count(),
+            p,
+            owner,
+            seat_mask(&self.finished),
+            seat_mask(&self.passed),
+        );
         self.current = next;
         if closed {
             self.last = None;
             self.passed.clear();
         }
     }
-    fn finish_round(&mut self) {
+    fn finish_round(&mut self) -> bool {
+        let count = self.player_count();
+        let Some(tribute_count) = terminal_tribute(count, &self.finished) else {
+            return false;
+        };
         let first = self.finished[0];
-        let partner = (first + 2) % 4;
-        if self.finished.len() == 3 && !self.finished.contains(&partner) {
-            self.finished.push(partner);
+        // 四人原规则只在队友垫底时补全名次。六人有效第四名确定时也只剩一人。
+        if self.finished.len() == count - 1
+            && (count == MAX_PLAYER_COUNT || tribute_count == 0)
+            && let Some(last) = (0..count).find(|seat| !self.finished.contains(seat))
+        {
+            self.finished.push(last);
         }
-        let place = self.finished.iter().position(|p| *p == partner).unwrap();
-        let tribute_count = tribute_for_place(place);
         let dealer_won = first % 2 == self.dealer % 2;
         let advanced = if dealer_won { tribute_count } else { 0 };
         if dealer_won && self.level == 14 && advanced > 0 {
@@ -311,9 +340,10 @@ impl Room {
             dealer_won,
             advanced,
             tribute_count,
-            next_dealer_position: ((self.dealer + if dealer_won { 2 } else { 1 }) % 4) as i32,
+            next_dealer_position: ((self.dealer + if dealer_won { 2 } else { 1 }) % count) as i32,
             finish_order: self.finished.iter().map(|p| *p as i32).collect(),
         });
+        true
     }
     #[cfg(test)]
     fn choose(&self, p: usize, intelligent: bool) -> NiangniangAction {

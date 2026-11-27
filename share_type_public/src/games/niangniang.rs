@@ -2,6 +2,14 @@ use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use typeshare::typeshare;
 
+pub const DEFAULT_PLAYER_COUNT: usize = 4;
+pub const MAX_PLAYER_COUNT: usize = 6;
+pub const PLAYER_COUNT_SETTING: &str = "player_count";
+
+pub fn valid_player_count(count: usize) -> bool {
+    matches!(count, DEFAULT_PLAYER_COUNT | MAX_PLAYER_COUNT)
+}
+
 #[typeshare]
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize_repr, Deserialize_repr)]
@@ -69,7 +77,7 @@ pub struct NiangniangRoundResult {
     pub advanced: i32,
     pub tribute_count: i32,
     pub next_dealer_position: i32,
-    /// 两名队友先出完即结算，此时其余两人的名次不作虚构。
+    /// 贡数确定后即结算。尚未出完的玩家最多补全最后一名。
     pub finish_order: Vec<i32>,
 }
 #[typeshare]

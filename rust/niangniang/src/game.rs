@@ -61,7 +61,7 @@ fn event<T: serde::Serialize>(dispatch: &mut Dispatch, recipient: SessionId, cod
 }
 fn snapshot(service: &RoomService, key: &str, round: &mut Round, dispatch: &mut Dispatch) {
     round.snapshot_pending = false;
-    for position in 0..4 {
+    for position in 0..round.core.player_count() {
         let state = round.core.state_for(position);
         for recipient in service.connected_session_ids_for_position(key, position) {
             event(dispatch, recipient, NiangniangWsCode::STATE as i32, &state);
@@ -150,10 +150,15 @@ impl NiangniangHandler {
         let Some(common) = service.room_common_state(&key) else {
             return Dispatch::default();
         };
+        let configs = service.room_configs(&key).unwrap_or_default();
+        let player_count = configs
+            .get(PLAYER_COUNT_SETTING)
+            .map_or(DEFAULT_PLAYER_COUNT, |&count| count as usize);
         {
             let base = common.lock().unwrap();
-            if base.players.len() != 4
-                || !(0..4).all(|p| base.players.contains_key(&p))
+            if !valid_player_count(player_count)
+                || base.players.len() != player_count
+                || !(0..player_count).all(|p| base.players.contains_key(&p))
                 || !base.disconnected_positions.is_empty()
                 || (!cfg!(feature = "official") && !base.ai_positions.is_empty())
             {
@@ -178,10 +183,7 @@ impl NiangniangHandler {
                 return dispatch;
             }
         }
-        let decks = service
-            .room_configs(&key)
-            .and_then(|c| c.get("deck_count").copied())
-            .unwrap_or(1);
+        let decks = configs.get("deck_count").copied().unwrap_or(1);
         service.clear_room_game_state(&key);
         // A fresh common handle prevents delayed work from a previous round touching this one.
         let common = service
@@ -189,7 +191,9 @@ impl NiangniangHandler {
             .expect("existing room");
         let names = {
             let base = common.lock().unwrap();
-            std::array::from_fn(|p| base.player_name(p))
+            (0..player_count)
+                .map(|p| base.player_name(p))
+                .collect::<Vec<_>>()
         };
         let core = Room::new(key.clone(), names, decks, &mut rand::rng());
         let round = Arc::new(Mutex::new(Round {
@@ -243,21 +247,32 @@ impl GameHandler for NiangniangHandler {
         Box::new(SharedGameState::new())
     }
     fn build_room_settings(&self) -> ws_common::SettingsBuilderResult {
-        {
-            let mut settings = GameSettings::new(4, 4);
-            settings.values.insert("deck_count".to_owned(), 1);
-            (
-                settings,
-                HashMap::from([(
+        let mut settings = GameSettings::new(DEFAULT_PLAYER_COUNT, DEFAULT_PLAYER_COUNT);
+        settings.values.insert("deck_count".to_owned(), 1);
+        settings
+            .values
+            .insert(PLAYER_COUNT_SETTING.to_owned(), DEFAULT_PLAYER_COUNT as i32);
+        (
+            settings,
+            HashMap::from([
+                (
                     "deck_count".to_owned(),
                     share_type_public::GameParam::Range(share_type_public::GameParamRange {
                         default: 1,
                         min: 1,
                         max: 2,
                     }),
-                )]),
-            )
-        }
+                ),
+                (
+                    PLAYER_COUNT_SETTING.to_owned(),
+                    share_type_public::GameParam::Range(share_type_public::GameParamRange {
+                        default: DEFAULT_PLAYER_COUNT as i32,
+                        min: DEFAULT_PLAYER_COUNT as i32,
+                        max: MAX_PLAYER_COUNT as i32,
+                    }),
+                ),
+            ]),
+        )
     }
     fn authorize_join(
         &self,

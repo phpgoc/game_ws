@@ -5,7 +5,7 @@ mod ai;
 fn room(decks: i32) -> Room {
     Room::new(
         "test".into(),
-        std::array::from_fn(|p| format!("p{p}")),
+        (0..4).map(|p| format!("p{p}")),
         decks,
         &mut StdRng::seed_from_u64(7),
     )
@@ -227,7 +227,7 @@ fn complete_seeded_matches_terminate_without_losing_cards_or_illegal_actions() {
             let mut rng = StdRng::seed_from_u64(seed);
             let mut r = Room::new(
                 "sim".into(),
-                std::array::from_fn(|p| format!("{p}")),
+                (0..4).map(|p| format!("{p}")),
                 decks,
                 &mut rng,
             );
@@ -258,4 +258,130 @@ fn complete_seeded_matches_terminate_without_losing_cards_or_illegal_actions() {
             );
         }
     }
+}
+
+#[test]
+fn six_player_deals_are_even_and_cover_all_physical_cards() {
+    for decks in 1..=2 {
+        let r = six_player_room(decks);
+        for p in 0..6 {
+            assert_eq!(r.state_for(p).players.len(), 6);
+            assert_eq!(r.state_for(p).hand.len(), (9 * decks) as usize);
+        }
+        let mut cards: Vec<_> = r.players.iter().flat_map(|p| p.hand.clone()).collect();
+        cards.sort_unstable();
+        assert_eq!(cards, (1..=54 * decks).collect::<Vec<_>>());
+    }
+}
+
+fn six_player_room(decks: i32) -> Room {
+    Room::new(
+        "six".into(),
+        (0..6).map(|p| format!("p{p}")),
+        decks,
+        &mut StdRng::seed_from_u64(7),
+    )
+}
+
+#[test]
+fn six_player_placements_only_count_effective_places_or_a_top_three_sweep() {
+    for (order, expected_at, count) in [
+        ([0, 2, 4, 1, 3, 5], 3, 3),
+        ([0, 2, 1, 4, 3, 5], 3, 2),
+        ([0, 1, 2, 3, 4, 5], 5, 1),
+        ([0, 1, 3, 2, 4, 5], 5, 1),
+        ([0, 1, 2, 4, 3, 5], 5, 0),
+        ([0, 1, 4, 2, 3, 5], 5, 0),
+    ] {
+        for rotation in 0..6 {
+            let order = order.map(|p| (p + rotation) % 6);
+            for dealer_won in [false, true] {
+                let mut r = six_player_room(1);
+                r.dealer = (rotation + usize::from(!dealer_won)) % 6;
+                r.level = 11;
+                r.levels = [11, 11];
+                for previous in 0..expected_at {
+                    r.finished = order[..previous].to_vec();
+                    assert!(!r.finish_round(), "{order:?}");
+                    assert!(r.result.is_none());
+                }
+                r.finished = order[..expected_at].to_vec();
+                assert!(r.finish_round());
+                let result = r.result.as_ref().unwrap();
+                assert_eq!(result.winning_team, (rotation % 2) as i32);
+                assert_eq!(result.dealer_won, dealer_won);
+                assert_eq!(result.tribute_count, count);
+                assert_eq!(result.advanced, if dealer_won { count } else { 0 });
+                assert_eq!(
+                    result.finish_order.len(),
+                    if expected_at == 5 { 6 } else { 3 }
+                );
+                if expected_at == 5 {
+                    assert_eq!(result.finish_order[5], order[5] as i32);
+                }
+                let next = (r.dealer + if dealer_won { 2 } else { 1 }) % 6;
+                assert_eq!(result.next_dealer_position, next as i32);
+                assert!(r.next_round(&mut StdRng::seed_from_u64(8)));
+                assert_eq!(r.tributes.len(), count as usize);
+                for (i, t) in r.tributes.iter().enumerate() {
+                    let to = (next + 2 * i) % 6;
+                    let from = (to + 5) % 6;
+                    assert_eq!((t.from_position, t.to_position), (from as i32, to as i32));
+                    assert!(r.players[to].hand.contains(&t.tribute_card));
+                    assert!(r.players[from].hand.contains(&t.return_card));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn six_player_dealer_must_win_with_tribute_while_playing_ace() {
+    let mut r = six_player_room(2);
+    r.level = 13;
+    r.levels = [13, 14];
+    r.finished = vec![0, 2, 4];
+    assert!(r.finish_round());
+    assert_eq!(r.levels, [14, 14]);
+    assert_eq!(r.phase, NiangniangPhase::ROUND_OVER);
+    r.level = 14;
+    r.finished = vec![1, 3, 5];
+    assert!(r.finish_round());
+    assert_eq!(r.phase, NiangniangPhase::ROUND_OVER);
+    r.finished = vec![0, 1, 2, 4, 3];
+    assert!(r.finish_round());
+    assert_eq!(r.phase, NiangniangPhase::ROUND_OVER);
+    r.finished = vec![0, 2, 4];
+    assert!(r.finish_round());
+    assert_eq!(r.phase, NiangniangPhase::MATCH_OVER);
+    assert_eq!(r.winner, Some(0));
+}
+
+#[test]
+fn six_player_turn_wraps_and_finished_leader_hands_off_to_next_active_teammate() {
+    let mut r = six_player_room(1);
+    r.level = 9;
+    for (player, hand) in r.players.iter_mut().zip([
+        vec![1],
+        vec![2, 8],
+        vec![],
+        vec![4, 10],
+        vec![5, 11],
+        vec![6, 12],
+    ]) {
+        player.hand = hand;
+    }
+    // First out is the opposing team, so the round continues through the fifth place.
+    r.finished = vec![1, 2];
+    r.players[1].hand.clear();
+    assert!(play(&mut r, 0, &[1]));
+    for position in [3, 4, 5] {
+        assert!(r.apply(position, NiangniangAction::Pass));
+    }
+    assert_eq!(r.current, 4);
+    assert!(r.last.is_none());
+    assert!(play(&mut r, 4, &[5]));
+    assert_eq!(r.current, 5);
+    assert!(r.apply(5, NiangniangAction::Pass));
+    assert_eq!(r.current, 3);
 }
