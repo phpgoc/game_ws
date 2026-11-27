@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use share_type_public::{DominoesActionSource, DominoesPhase};
-use tokio::sync::Mutex as AsyncMutex;
-use ws_common::{Dispatch, RoomService, SessionSenders};
+use share_type_public::{DominoesActionSource, DominoesPhase, WsDominoesLegalPlay};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use ws_common::{CommonGameState, Dispatch, RoomService, SessionSenders};
 
 use crate::action;
 use crate::core::{DISCONNECTED_TURN_SECONDS, DominoesRoundState};
@@ -16,10 +16,12 @@ const LOOP_POLL: Duration = Duration::from_millis(100);
 const COUNTDOWN_TICK: Duration = Duration::from_secs(1);
 const AI_TURN_SECONDS: u32 = 1;
 
+mod automatic;
+
 fn room_matches_common(
     room_service: &RoomService,
     room_key: &str,
-    expected_common: &Arc<Mutex<ws_common::CommonGameState>>,
+    expected_common: &Arc<Mutex<CommonGameState>>,
 ) -> bool {
     room_service
         .room_common_state(room_key)
@@ -37,16 +39,24 @@ fn state_should_stop(state: &DominoesRoundState) -> bool {
 fn automatic_source_and_cap(state: &DominoesRoundState) -> (Option<DominoesActionSource>, u32) {
     let common = state.base.lock().expect("dominoes common state lock");
     let position = state.current_position;
-    if common.is_ai_position(position) {
-        return (Some(DominoesActionSource::NativeAi), AI_TURN_SECONDS);
-    }
-    if common.is_ai_takeover_position(position) {
-        return (Some(DominoesActionSource::AiTakeover), AI_TURN_SECONDS);
+    let source = automatic_source(&common, position);
+    if source.is_some() {
+        return (source, AI_TURN_SECONDS);
     }
     if common.is_away(position) || common.is_disconnected(position) {
         return (None, DISCONNECTED_TURN_SECONDS);
     }
     (None, state.remaining_seconds)
+}
+
+fn automatic_source(common: &CommonGameState, position: usize) -> Option<DominoesActionSource> {
+    if common.is_ai_position(position) {
+        Some(DominoesActionSource::NativeAi)
+    } else if common.is_ai_takeover_position(position) {
+        Some(DominoesActionSource::AiTakeover)
+    } else {
+        None
+    }
 }
 
 fn is_paused(state: &DominoesRoundState) -> bool {
@@ -86,12 +96,13 @@ fn remove_registry_state(room_key: &str, state: &StateHandle, states: &StateRegi
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum LoopStep {
     Stop,
     Again,
     Poll,
     Countdown(i32),
+    Decide(automatic::Decision),
 }
 
 /// 调用方持有房间锁和牌局锁；状态变更、快照及私牌属于同一次提交。
@@ -163,24 +174,19 @@ fn advance_loop(
                 }
             }
             DominoesPhase::Play => {
-                let source = source.unwrap_or(DominoesActionSource::Timeout);
-                match action::automatic_turn(state, source, |state, position, legal_plays| {
-                    if source == DominoesActionSource::Timeout {
-                        legal_plays[0]
-                    } else {
-                        crate::ai::choose_play(state, position, legal_plays)
-                    }
-                }) {
-                    Ok(outcome) => {
-                        append_action_outcome(room_service, room_key, outcome, dispatch);
-                        return LoopStep::Again;
-                    }
-                    Err(error) => ws_common::dlog!(
-                        ws_common::tracing::Level::WARN,
-                        "[dominoes] automatic turn failed: {}",
-                        error.message()
-                    ),
+                if source.is_some()
+                    && let Some(decision) = automatic::Decision::new(state)
+                {
+                    return LoopStep::Decide(decision);
                 }
+                return commit_automatic_play(
+                    state,
+                    room_service,
+                    room_key,
+                    source.unwrap_or(DominoesActionSource::Timeout),
+                    None,
+                    dispatch,
+                );
             }
             DominoesPhase::RoundOver => {
                 if state.start_next_round().is_ok() {
@@ -205,6 +211,70 @@ fn advance_loop(
     LoopStep::Countdown(state.turn_revision)
 }
 
+fn commit_automatic_play(
+    state: &mut DominoesRoundState,
+    room: &RoomService,
+    room_key: &str,
+    source: DominoesActionSource,
+    selected: Option<WsDominoesLegalPlay>,
+    dispatch: &mut Dispatch,
+) -> LoopStep {
+    match action::automatic_turn(state, source, |_, _, legal| selected.unwrap_or(legal[0])) {
+        Ok(outcome) => {
+            append_action_outcome(room, room_key, outcome, dispatch);
+            LoopStep::Again
+        }
+        Err(error) => {
+            ws_common::dlog!(
+                ws_common::tracing::Level::WARN,
+                "[dominoes] automatic turn failed: {}",
+                error.message()
+            );
+            state.remaining_seconds = 1;
+            append_snapshot_and_turn(room, room_key, &state.table_snapshot(), dispatch);
+            LoopStep::Countdown(state.turn_revision)
+        }
+    }
+}
+
+struct GameLoop {
+    key: String,
+    state: StateHandle,
+    service: Arc<AsyncMutex<RoomService>>,
+    senders: SessionSenders,
+    common: Arc<Mutex<CommonGameState>>,
+}
+
+impl GameLoop {
+    async fn advance(
+        &self,
+        tick_revision: Option<i32>,
+        slots: Arc<Semaphore>,
+        choose: impl FnOnce(&DominoesRoundState, usize, &[WsDominoesLegalPlay]) -> WsDominoesLegalPlay
+        + Send
+        + 'static,
+    ) -> LoopStep {
+        let room = self.service.lock().await;
+        if !room_matches_common(&room, &self.key, &self.common) {
+            return LoopStep::Stop;
+        }
+        let mut dispatch = Dispatch::default();
+        let step = {
+            let mut state = self.state.lock().expect("dominoes state lock");
+            advance_loop(&mut state, &room, &self.key, tick_revision, &mut dispatch)
+        };
+        // 先让已提交的事件入队，再允许前台请求或下一次托管提交。
+        if !dispatch.messages.is_empty() {
+            send_dispatch(dispatch, &self.senders).await;
+        }
+        drop(room);
+        match step {
+            LoopStep::Decide(decision) => self.finish_decision(decision, slots, choose).await,
+            step => step,
+        }
+    }
+}
+
 pub(crate) fn start_game_loop(
     room_key: String,
     state: StateHandle,
@@ -213,26 +283,25 @@ pub(crate) fn start_game_loop(
     states: StateRegistry,
 ) {
     tokio::spawn(async move {
-        let expected_common = Arc::clone(&state.lock().expect("dominoes state lock").base);
+        let common = Arc::clone(&state.lock().expect("dominoes state lock").base);
+        let game = GameLoop {
+            key: room_key,
+            state,
+            service: room_service,
+            senders,
+            common,
+        };
+        let slots = automatic::calculation_slots();
         let mut tick_revision = None;
         loop {
-            let room = room_service.lock().await;
-            if !room_matches_common(&room, &room_key, &expected_common) {
-                break;
-            }
-            let mut dispatch = Dispatch::default();
-            let step = {
-                let mut state = state.lock().expect("dominoes state lock");
-                advance_loop(&mut state, &room, &room_key, tick_revision, &mut dispatch)
-            };
-            // 与通用请求相同，消息全部写入有界队列后才允许下一次房间操作。
-            // 不持有同步牌局锁跨越 await，也不在房间锁内等待网络或倒计时。
-            if !dispatch.messages.is_empty() {
-                send_dispatch(dispatch, &senders).await;
-            }
-            drop(room);
-            tick_revision = None;
-            match step {
+            match game
+                .advance(
+                    tick_revision.take(),
+                    Arc::clone(&slots),
+                    crate::ai::choose_play,
+                )
+                .await
+            {
                 LoopStep::Stop => break,
                 LoopStep::Again => {}
                 LoopStep::Poll => tokio::time::sleep(LOOP_POLL).await,
@@ -240,9 +309,10 @@ pub(crate) fn start_game_loop(
                     tokio::time::sleep(COUNTDOWN_TICK).await;
                     tick_revision = Some(revision);
                 }
+                LoopStep::Decide(_) => unreachable!("advance resolves AI decisions"),
             }
         }
-        remove_registry_state(&room_key, &state, &states);
+        remove_registry_state(&game.key, &game.state, &states);
     });
 }
 

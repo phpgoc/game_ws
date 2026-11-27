@@ -8,14 +8,20 @@ use super::*;
 #[path = "tests/ordering.rs"]
 mod ordering;
 
+#[path = "tests/automatic.rs"]
+mod automatic;
+
 fn step(state: &mut DominoesRoundState, tick: Option<i32>) -> LoopStep {
-    advance_loop(
-        state,
-        &RoomService::default(),
-        "test",
-        tick,
-        &mut Dispatch::default(),
-    )
+    let room = RoomService::default();
+    let mut dispatch = Dispatch::default();
+    match advance_loop(state, &room, "test", tick, &mut dispatch) {
+        LoopStep::Decide(decision) => {
+            let source = automatic_source_and_cap(state).0.unwrap();
+            let selected = decision.calculate(crate::ai::choose_play);
+            commit_automatic_play(state, &room, "test", source, Some(selected), &mut dispatch)
+        }
+        step => step,
+    }
 }
 
 #[test]
@@ -24,11 +30,11 @@ fn pause_freezes_countdown_and_automatic_actions() {
     state.remaining_seconds = 0;
     let revision = state.turn_revision;
     state.base.lock().unwrap().paused = true;
-    assert_eq!(step(&mut state, Some(revision)), LoopStep::Poll);
+    assert!(matches!(step(&mut state, Some(revision)), LoopStep::Poll));
     assert!(state.placements.is_empty());
     assert_eq!(state.remaining_seconds, 0);
     state.base.lock().unwrap().paused = false;
-    assert_eq!(step(&mut state, None), LoopStep::Again);
+    assert!(matches!(step(&mut state, None), LoopStep::Again));
     assert_eq!(state.placements.len(), 1);
 }
 
@@ -48,15 +54,15 @@ fn old_countdown_does_not_consume_time_from_a_new_turn() {
         .expect("真实发牌中下家有牌可出的开局");
     let new_revision = state.turn_revision;
     assert_ne!(revision, new_revision);
-    assert_eq!(
+    assert!(matches!(
         step(&mut state, Some(revision)),
-        LoopStep::Countdown(new_revision)
-    );
+        LoopStep::Countdown(current) if current == new_revision
+    ));
     assert_eq!(state.remaining_seconds, 30);
-    assert_eq!(
+    assert!(matches!(
         step(&mut state, Some(new_revision)),
-        LoopStep::Countdown(new_revision)
-    );
+        LoopStep::Countdown(current) if current == new_revision
+    ));
     assert_eq!(state.remaining_seconds, 29);
 }
 
@@ -69,10 +75,10 @@ fn ai_waits_one_tick_then_uses_the_same_action_pipeline() {
         .unwrap()
         .mark_ai_position(state.current_position);
     let revision = state.turn_revision;
-    assert_eq!(step(&mut state, None), LoopStep::Countdown(revision));
+    assert!(matches!(step(&mut state, None), LoopStep::Countdown(current) if current == revision));
     assert_eq!(state.remaining_seconds, 1);
     assert!(state.placements.is_empty());
-    assert_eq!(step(&mut state, Some(revision)), LoopStep::Again);
+    assert!(matches!(step(&mut state, Some(revision)), LoopStep::Again));
     assert_eq!(state.placements.len(), 1);
 }
 
@@ -103,7 +109,7 @@ fn a_forced_playable_draw_restores_the_full_human_turn() {
     let original_hand = state.hands[&position].clone();
     let original_boneyard_count = state.boneyard.len();
     let revision = state.turn_revision;
-    assert_eq!(step(&mut state, Some(revision)), LoopStep::Again);
+    assert!(matches!(step(&mut state, Some(revision)), LoopStep::Again));
     assert_eq!(state.current_position, position);
     assert!(
         original_hand
@@ -211,7 +217,7 @@ fn game_over_state_stops_the_background_loop() {
     assert!(state_should_stop(&state));
     for _ in 0..3 {
         let revision = state.turn_revision;
-        assert_eq!(step(&mut state, Some(revision)), LoopStep::Stop);
+        assert!(matches!(step(&mut state, Some(revision)), LoopStep::Stop));
     }
     assert_eq!(
         state.start_next_round(),
@@ -234,7 +240,7 @@ fn round_over_countdown_starts_the_next_round_without_resetting_match_scores() {
     let round = state.round;
     let revision = state.turn_revision;
 
-    assert_eq!(step(&mut state, Some(revision)), LoopStep::Again);
+    assert!(matches!(step(&mut state, Some(revision)), LoopStep::Again));
 
     assert_eq!(state.phase, DominoesPhase::Play);
     assert_eq!(state.round, round + 1);
