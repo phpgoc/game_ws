@@ -6,7 +6,6 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 const TICK: Duration = Duration::from_millis(700);
-const RECHECK: Duration = Duration::from_millis(100);
 
 #[derive(Clone)]
 struct ActiveRoom {
@@ -100,39 +99,26 @@ impl ActiveRoom {
         calculate: impl FnOnce(&AutomaticTurn) -> NiangniangAction + Send + 'static,
     ) -> Option<NiangniangAction> {
         let token = turn.token;
-        let work = async {
-            let permit = slots.acquire_owned().await.ok()?;
-            if !self.is_current(token).await {
-                return None;
-            }
-            tokio::task::spawn_blocking(move || {
-                // 取消等待无法结束 blocking 工作，许可跟随计算线程直到退出。
-                let _permit = permit;
-                match catch_unwind(AssertUnwindSafe(|| calculate(&turn))) {
-                    Ok(action) if turn.accepts(&action) => action,
-                    _ => {
-                        ws_common::tracing::warn!(
-                            "invalid or failed niangniang AI; using fallback"
-                        );
-                        turn.fallback()
+        let fallback = turn.fallback();
+        let ws_common::AutomaticCalculation::Current(action) =
+            ws_common::calculate_automatic_action(
+                slots,
+                || self.is_current(token),
+                move || {
+                    let action = calculate(&turn);
+                    if turn.accepts(&action) {
+                        Some(action)
+                    } else {
+                        ws_common::tracing::warn!("invalid niangniang AI action; using fallback");
+                        None
                     }
-                }
-            })
+                },
+            )
             .await
-            .map_err(|error| ws_common::tracing::warn!(%error, "niangniang AI worker failed"))
-            .ok()
+        else {
+            return None;
         };
-        tokio::pin!(work);
-        loop {
-            tokio::select! {
-                action = &mut work => return action,
-                _ = tokio::time::sleep(RECHECK) => {
-                    if !self.is_current(token).await {
-                        return None;
-                    }
-                }
-            }
-        }
+        Some(action.unwrap_or(fallback))
     }
 
     async fn apply_action(&self, token: TurnToken, action: NiangniangAction) -> bool {

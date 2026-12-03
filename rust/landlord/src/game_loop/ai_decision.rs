@@ -89,48 +89,21 @@ async fn prepare_with(
         },
         bid: None,
     };
-    let pending_state = Arc::clone(state);
-    let pending_observation = observation.clone();
-    let work = async move {
-        let permit = slots.acquire_owned().await.ok()?;
-        {
-            let state = pending_state.lock().unwrap();
-            if !active_ai_turn(&state)
-                || AiObservation::from_state(&state, pending_observation.position).as_ref()
-                    != Some(&pending_observation)
-            {
-                return None;
-            }
-        }
-        tokio::task::spawn_blocking(move || {
-            // 即使房间停止并丢弃结果，计算结束前仍占用许可，不能突破上限。
-            let _permit = permit;
-            calculate(observation)
-        })
-        .await
-        .map_err(|error| {
-            ws_common::dlog!(
-                ws_common::tracing::Level::WARN,
-                "[landlord] AI calculation failed: {}",
-                error
-            );
-        })
-        .ok()
-    };
-    tokio::pin!(work);
-    let (bid, play) = loop {
-        tokio::select! {
-            result = &mut work => break result?,
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                if !prepared.is_current(&state.lock().unwrap()) { return None; }
-            }
-        }
+    let ws_common::AutomaticCalculation::Current(result) = ws_common::calculate_automatic_action(
+        slots,
+        || std::future::ready(prepared.is_current(&state.lock().unwrap())),
+        move || Some(calculate(observation)),
+    )
+    .await
+    else {
+        return None;
     };
     let state = state.lock().unwrap();
     if !prepared.is_current(&state) {
         return None;
     }
-    let valid = match prepared.phase {
+    let strategy_returned = result.is_some();
+    let strategy_action = result.filter(|(bid, play)| match prepared.phase {
         LandlordPhase::CallLandlord => {
             bid.is_some_and(|score| score <= 3 && (score == 0 || u32::from(score) > state.score))
                 && play.is_none()
@@ -142,18 +115,25 @@ async fn prepare_with(
                 })
         }
         _ => false,
-    };
-    if !valid {
-        ws_common::dlog!(
-            ws_common::tracing::Level::WARN,
-            "[landlord] rejecting invalid AI calculation result"
-        );
+    });
+    if strategy_returned && strategy_action.is_none() {
+        ws_common::tracing::warn!("invalid landlord AI action; using fallback");
+    }
+    let use_strategy = strategy_action.is_some();
+    let (bid, play) = strategy_action.unwrap_or_else(|| match prepared.phase {
+        LandlordPhase::CallLandlord => (Some(0), None),
+        _ => (None, Some(choose_timeout_play(&state, prepared.position))),
+    });
+    if play.as_deref().is_some_and(|cards| {
+        !crate::play_validator::validate_play_request(&state, prepared.position, cards)
+    }) {
         return None;
     }
     prepared.bid = bid;
-    prepared.plan.bomb_signal = play
-        .as_deref()
-        .is_some_and(|cards| should_signal_ai_bomb(&state, prepared.position, cards));
+    prepared.plan.bomb_signal = use_strategy
+        && play
+            .as_deref()
+            .is_some_and(|cards| should_signal_ai_bomb(&state, prepared.position, cards));
     prepared.plan.delay = if prepared.plan.bomb_signal {
         AI_BOMB_SIGNAL_DELAY
     } else {

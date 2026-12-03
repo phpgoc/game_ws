@@ -97,6 +97,15 @@ impl AutomaticTurn {
         brain_action(&self.hand, &self.last_play)
     }
 
+    pub(crate) fn timeout_action(&self) -> WhoIsLandlordAction {
+        // 领牌只找最小单张，跟牌可过。兜底不枚举整手的组合。
+        if self.last_play.is_empty() {
+            self.basic_action()
+        } else {
+            WhoIsLandlordAction::Pass
+        }
+    }
+
     pub(crate) fn accepts(&self, action: &WhoIsLandlordAction) -> bool {
         match action {
             WhoIsLandlordAction::Play { cards } => self.legal_play(cards),

@@ -645,3 +645,31 @@ async fn background_presence_keeps_service_locked_until_its_state_is_queued() {
         "a newer request must wait until the older presence snapshot is queued"
     );
 }
+
+#[tokio::test]
+async fn unavailable_calculation_pool_uses_the_legal_timeout_action() {
+    let fixture = Fixture::new();
+    let turn = fixture.turn();
+    let expected = turn.timeout_action();
+    assert!(turn.accepts(&expected));
+    let slots = Arc::new(Semaphore::new(1));
+    slots.close();
+    let prepared = prepare_with(&fixture.active, turn, slots, |_| {
+        panic!("calculation must not run on a closed pool")
+    })
+    .await
+    .unwrap();
+    assert_eq!(prepared.action, expected);
+    assert!(fixture.apply(&prepared).await);
+    assert!(!fixture.apply(&prepared).await);
+}
+
+#[test]
+fn timeout_action_can_pass_a_combination_without_searching_for_a_response() {
+    let fixture = Fixture::new();
+    let mut turn = fixture.turn();
+    turn.last_play = vec![1, 14];
+    turn.last_play_position = Some((turn.position + 1) % 3);
+    assert_eq!(turn.timeout_action(), WhoIsLandlordAction::Pass);
+    assert!(turn.accepts(&turn.timeout_action()));
+}

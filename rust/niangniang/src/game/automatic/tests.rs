@@ -246,3 +246,25 @@ async fn invalid_or_panicking_worker_uses_the_same_legal_fallback() {
     assert!(active.apply_action(token, recovered).await);
     assert!(!active.apply_action(token, invalid).await);
 }
+
+#[tokio::test]
+async fn saturated_calculation_pool_uses_the_legal_action_for_the_current_turn() {
+    let fixture = Fixture::new();
+    let turn = fixture.turn();
+    let token = turn.token;
+    let fallback = turn.fallback();
+    let slots = Arc::new(Semaphore::new(1));
+    let permit = slots.acquire().await.unwrap();
+    let action = tokio::time::timeout(
+        Duration::from_secs(4),
+        fixture.active.prepare_action(turn, slots.clone(), |_| {
+            panic!("calculation must not run without a slot")
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(action, fallback);
+    assert!(fixture.active.apply_action(token, action).await);
+    drop(permit);
+}

@@ -234,19 +234,17 @@ async fn changed_public_turns_pause_and_manual_reclaim_invalidate_prepared_actio
 }
 
 #[tokio::test]
-async fn public_entry_matches_the_formal_policy_and_rejects_illegal_calculation_results() {
+async fn public_entry_matches_the_formal_policy_and_falls_back_for_illegal_results() {
     let state = ai_state();
     let expected = crate::ai::choose_play(&state.lock().unwrap(), 0);
     let prepared = prepare_ai_action(&state).await.unwrap();
     assert_eq!(prepared.plan.play.as_ref(), Some(&expected));
-    assert!(
-        prepare_with(&state, Arc::new(tokio::sync::Semaphore::new(1)), |_| (
-            None,
-            Some(vec![54])
-        ))
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let fallback = prepare_with(&state, slots.clone(), |_| (None, Some(vec![54])))
         .await
-        .is_none()
-    );
+        .unwrap();
+    assert_eq!(fallback.plan.play, Some(vec![1]));
+    assert!(!fallback.plan.bomb_signal);
     {
         let mut state = state.lock().unwrap();
         state.phase = LandlordPhase::CallLandlord;
@@ -254,20 +252,49 @@ async fn public_entry_matches_the_formal_policy_and_rejects_illegal_calculation_
     }
     let expected = crate::ai::choose_bid(&state.lock().unwrap(), 0);
     assert_eq!(prepare_ai_action(&state).await.unwrap().bid, Some(expected));
-    assert!(
-        prepare_with(&state, Arc::new(tokio::sync::Semaphore::new(1)), |_| (
-            Some(2),
-            None
-        ))
+    for invalid in [2, 4] {
+        let fallback = prepare_with(&state, slots.clone(), move |_| (Some(invalid), None))
+            .await
+            .unwrap();
+        assert_eq!(fallback.bid, Some(0));
+        assert!(fallback.plan.play.is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_timed_out_landlord_is_committed_once_with_the_timeout_play() {
+    use crate::game_loop::automatic::{Context, Step, WaitingTurn};
+    let (room, state, _) = crate::game_loop::coverage_tests::loop_room();
+    let common = state.lock().unwrap().base.clone();
+    common.lock().unwrap().mark_ai_takeover_position(0);
+    {
+        let mut state = state.lock().unwrap();
+        state.phase = LandlordPhase::Play;
+        state.landlord_position = Some(0);
+        state.hands.insert(0, vec![1, 2]);
+    }
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let release = Release::new();
+    let task = controlled_calculation(&state, slots.clone(), &release).await;
+    let prepared = tokio::time::timeout(Duration::from_secs(4), task)
         .await
-        .is_none()
-    );
-    assert!(
-        prepare_with(&state, Arc::new(tokio::sync::Semaphore::new(1)), |_| (
-            Some(4),
-            None
-        ))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(slots.available_permits(), 0);
+    let senders = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let context = Context::new("room", &state, &room, &senders, &common);
+    let turn = WaitingTurn {
+        phase: LandlordPhase::Play,
+        position: 0,
+    };
+    assert_eq!(context.commit(turn, Some(prepared)).await, Step::Continue);
+    release.unblock();
+    let _permit = tokio::time::timeout(Duration::from_secs(2), slots.acquire())
         .await
-        .is_none()
-    );
+        .unwrap()
+        .unwrap();
+    let state = state.lock().unwrap();
+    assert!(state.action_received());
+    assert_eq!(state.current_play, vec![1]);
 }

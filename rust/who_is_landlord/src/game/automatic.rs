@@ -7,7 +7,6 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 const TICK: Duration = Duration::from_millis(350);
-const RECHECK: Duration = Duration::from_millis(100);
 
 struct PreparedAction {
     turn: AutomaticTurn,
@@ -98,46 +97,29 @@ async fn prepare_with(
     slots: Arc<Semaphore>,
     calculate: impl FnOnce(&AutomaticTurn) -> WhoIsLandlordAction + Send + 'static,
 ) -> Option<PreparedAction> {
-    let pending_turn = turn.clone();
-    let work = async move {
-        let permit = slots.acquire_owned().await.ok()?;
-        if !is_current(active, &pending_turn).await {
-            return None;
-        }
-        tokio::task::spawn_blocking(move || {
-            // 丢弃等待结果不会停止 blocking 工作，许可必须一直跟随计算线程。
-            let _permit = permit;
-            match catch_unwind(AssertUnwindSafe(|| calculate(&pending_turn))) {
-                Ok(action) if pending_turn.accepts(&action) => action,
-                _ => {
-                    ws_common::tracing::warn!(
-                        "invalid or failed who-is-landlord AI; using basic policy"
-                    );
-                    pending_turn.basic_action()
-                }
+    let observation = turn.clone();
+    let ws_common::AutomaticCalculation::Current(action) = ws_common::calculate_automatic_action(
+        slots,
+        || is_current(active, &turn),
+        move || {
+            let action = calculate(&observation);
+            if observation.accepts(&action) {
+                Some(action)
+            } else {
+                ws_common::tracing::warn!("invalid who-is-landlord AI action; using fallback");
+                None
             }
-        })
-        .await
-        .map_err(|error| {
-            ws_common::tracing::warn!(%error, "who-is-landlord AI worker failed");
-        })
-        .ok()
+        },
+    )
+    .await
+    else {
+        return None;
     };
-    tokio::pin!(work);
-    loop {
-        tokio::select! {
-            result = &mut work => {
-                let action = result?;
-                return is_current(active, &turn)
-                    .await.then_some(PreparedAction { turn, action });
-            }
-            _ = tokio::time::sleep(RECHECK) => {
-                if !is_current(active, &turn).await {
-                    return None;
-                }
-            }
-        }
+    if !is_current(active, &turn).await {
+        return None;
     }
+    let action = action.unwrap_or_else(|| turn.timeout_action());
+    Some(PreparedAction { turn, action })
 }
 
 async fn apply_prepared(

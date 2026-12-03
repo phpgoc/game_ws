@@ -93,37 +93,15 @@ impl GameLoop {
         + 'static,
     ) -> LoopStep {
         let turn = decision.turn;
-        let work = async {
-            let permit = slots.acquire_owned().await.ok()?;
-            if !self.is_current_turn(turn).await {
-                return None;
-            }
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    // 异步等待结束后，许可依然跟随实际运行的计算线程。
-                    let _permit = permit;
-                    decision.calculate(choose)
-                })
-                .await,
+        let ws_common::AutomaticCalculation::Current(selected) =
+            ws_common::calculate_automatic_action(
+                slots,
+                || self.is_current_turn(turn),
+                move || Some(decision.calculate(choose)),
             )
-        };
-        tokio::pin!(work);
-        let selected = loop {
-            tokio::select! {
-                result = &mut work => match result {
-                    Some(Ok(play)) => break Some(play),
-                    Some(Err(error)) => {
-                        ws_common::tracing::warn!(%error, "dominoes AI worker failed");
-                        break None;
-                    }
-                    None => return LoopStep::Again,
-                },
-                _ = tokio::time::sleep(LOOP_POLL) => {
-                    if !self.is_current_turn(turn).await {
-                        return LoopStep::Again;
-                    }
-                }
-            }
+            .await
+        else {
+            return LoopStep::Again;
         };
         let room = self.service.lock().await;
         if !room_matches_common(&room, &self.key, &self.common) {

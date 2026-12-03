@@ -225,3 +225,29 @@ async fn panicking_or_invalid_ai_uses_the_first_legal_play() {
         assert_eq!(game.state.lock().unwrap().placements.len(), 1);
     }
 }
+
+#[tokio::test]
+async fn slow_choice_falls_back_and_cannot_apply_after_the_turn_advances() {
+    let (game, mut receiver) = table();
+    let first = {
+        let state = game.state.lock().unwrap();
+        state.legal_plays(state.current_position)[0]
+    };
+    let slots = Arc::new(Semaphore::new(1));
+    let (release, task, late) = blocked_choice(game.clone(), slots.clone()).await;
+    assert_ne!(late, first);
+    assert!(matches!(
+        timeout(Duration::from_secs(4), task)
+            .await
+            .unwrap()
+            .unwrap(),
+        LoopStep::Again
+    ));
+    assert_eq!(slots.available_permits(), 0);
+    let play = event(receiver.try_recv().unwrap());
+    assert_eq!(play["code"], DominoesWsCode::PLAY_TILE as i32);
+    assert_eq!(play["data"]["placement"]["tile"]["id"], first.tile_id);
+    release.send(()).unwrap();
+    let _permit = timeout(DEADLINE, slots.acquire()).await.unwrap().unwrap();
+    assert_eq!(game.state.lock().unwrap().placements.len(), 1);
+}
