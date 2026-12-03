@@ -267,7 +267,9 @@ impl GameHandler for NiangniangHandler {
     }
     fn build_room_settings(&self) -> ws_common::SettingsBuilderResult {
         let mut settings = GameSettings::new(DEFAULT_PLAYER_COUNT, DEFAULT_PLAYER_COUNT);
-        settings.values.insert("deck_count".to_owned(), 1);
+        settings
+            .values
+            .insert("deck_count".to_owned(), MIN_DECK_COUNT);
         settings
             .values
             .insert(PLAYER_COUNT_SETTING.to_owned(), DEFAULT_PLAYER_COUNT as i32);
@@ -277,9 +279,9 @@ impl GameHandler for NiangniangHandler {
                 (
                     "deck_count".to_owned(),
                     share_type_public::GameParam::Range(share_type_public::GameParamRange {
-                        default: 1,
-                        min: 1,
-                        max: 2,
+                        default: MIN_DECK_COUNT,
+                        min: MIN_DECK_COUNT,
+                        max: MAX_DECK_COUNT,
                     }),
                 ),
                 (

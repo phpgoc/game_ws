@@ -28,7 +28,7 @@ fn play(r: &mut Room, p: usize, cards: &[i32]) -> bool {
 }
 #[test]
 fn deals_all_cards_with_unique_physical_ids_and_private_views() {
-    for decks in 1..=2 {
+    for decks in MIN_DECK_COUNT..=MAX_DECK_COUNT {
         let r = room(decks);
         let cards = r
             .players
@@ -40,10 +40,11 @@ fn deals_all_cards_with_unique_physical_ids_and_private_views() {
         counts.sort();
         assert_eq!(
             counts,
-            if decks == 1 {
-                vec![13, 13, 14, 14]
-            } else {
-                vec![27; 4]
+            match decks {
+                1 => vec![13, 13, 14, 14],
+                2 => vec![27; 4],
+                3 => vec![40, 40, 41, 41],
+                _ => unreachable!(),
             }
         );
         for p in 0..4 {
@@ -262,7 +263,7 @@ fn complete_seeded_matches_terminate_without_losing_cards_or_illegal_actions() {
 
 #[test]
 fn six_player_deals_are_even_and_cover_all_physical_cards() {
-    for decks in 1..=2 {
+    for decks in MIN_DECK_COUNT..=MAX_DECK_COUNT {
         let r = six_player_room(decks);
         for p in 0..6 {
             assert_eq!(r.state_for(p).players.len(), 6);

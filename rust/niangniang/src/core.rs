@@ -135,7 +135,7 @@ impl Room {
             id,
             players,
             phase: NiangniangPhase::PLAY,
-            decks: decks.clamp(1, 2),
+            decks: decks.clamp(MIN_DECK_COUNT, MAX_DECK_COUNT),
             round: 0,
             dealer: 0,
             levels: [3, 3],
@@ -173,7 +173,7 @@ impl Room {
         for player in &mut self.players {
             player.hand.clear();
         }
-        let mut cards: Vec<i32> = (1..=54 * self.decks).collect();
+        let mut cards: Vec<i32> = (1..=CARDS_PER_DECK * self.decks).collect();
         cards.shuffle(rng);
         let count = self.player_count();
         for (i, card) in cards.into_iter().enumerate() {

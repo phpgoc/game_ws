@@ -4,6 +4,10 @@ use typeshare::typeshare;
 
 pub const DEFAULT_PLAYER_COUNT: usize = 4;
 pub const MAX_PLAYER_COUNT: usize = 6;
+pub const MIN_DECK_COUNT: i32 = 1;
+pub const MAX_DECK_COUNT: i32 = 3;
+pub const CARDS_PER_DECK: i32 = 54;
+
 pub const PLAYER_COUNT_SETTING: &str = "player_count";
 
 pub fn valid_player_count(count: usize) -> bool {
