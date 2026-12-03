@@ -17,7 +17,7 @@ use crate::rules::{XI_GANG_WINDS, is_valid_meld, remove_tiles, sort_tiles, xi_ga
 
 const WALL_SEED_ENV: &str = "SHENYANG_MAHJONG_WALL_SEED";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimResponse {
     /// 玩家明确放弃当前弃牌的吃碰杠胡机会。
     Pass,

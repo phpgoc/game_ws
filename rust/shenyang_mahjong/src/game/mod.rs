@@ -446,7 +446,7 @@ fn can_added_gang(hand: &[i32], melds: &[WsShenyangMahjongMeld], target_tile: i3
             == 1
 }
 
-fn can_claim_hu_with_configs(
+pub(crate) fn can_claim_hu_with_configs(
     state: &ShenyangMahjongLoopState,
     position: usize,
     tile: i32,

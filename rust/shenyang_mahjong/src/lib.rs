@@ -1,14 +1,11 @@
 //! 沈阳麻将的服务端规则、状态机和 WebSocket 适配层。
 //!
 //! 这个 crate 被两种运行方式复用：官方服务端会启用 `official` 特性，
-//! 自建/测试服务端则使用本地的 AI fallback。牌局规则只依赖共享协议中的
+//! 自建服务端则由裁判处理超时动作。牌局规则只依赖共享协议中的
 //! 牌面和动作类型，避免把浏览器 UI 的状态反向带入服务端。
 
 #[cfg(feature = "official")]
 #[path = "../../../../ai/shenyang_mahjong/src/embedded/mod.rs"]
-mod ai;
-#[cfg(not(feature = "official"))]
-#[path = "ai_fallback.rs"]
 mod ai;
 #[cfg(feature = "e2e-wall")]
 mod e2e_wall;

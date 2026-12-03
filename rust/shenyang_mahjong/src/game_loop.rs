@@ -12,7 +12,8 @@ use share_type_public::{WsCode, WsPositionEvent};
 use tokio::sync::Mutex;
 use ws_common::{RoomService, SessionSenders};
 
-use crate::ai::{maybe_play_ai_turn, maybe_resolve_ai_claims};
+#[cfg(feature = "official")]
+mod automatic;
 use crate::game::{
     LoopStateRegistry, current_play_time, perform_discard, push_phase_change,
     push_private_deal_events, push_room_event, redeal_after_settlement_with_configs,
@@ -98,6 +99,18 @@ fn room_uses_common_state(
         .is_some_and(|current| Arc::ptr_eq(&current, common))
 }
 
+fn loop_is_registered(
+    loops: &LoopStateRegistry,
+    key: &str,
+    state: &Arc<std::sync::Mutex<ShenyangMahjongLoopState>>,
+) -> bool {
+    loops
+        .lock()
+        .unwrap()
+        .get(key)
+        .is_some_and(|current| Arc::ptr_eq(current, state))
+}
+
 #[cfg(test)]
 fn should_resolve_timed_out_claims(state: &ShenyangMahjongLoopState) -> bool {
     state.turn_countdown() == 0 && state.claim_window.is_some()
@@ -145,34 +158,18 @@ fn apply_timeout_control(
     newly_away
 }
 
-pub(crate) fn resolve_timeout(
+fn mark_timeout_control(
     room: &RoomService,
     room_key: &str,
     state: &mut ShenyangMahjongLoopState,
-    configs: &HashMap<String, i32>,
     dispatch: &mut ws_common::Dispatch,
-) -> bool {
-    // 请求处理和这里持有同一房间/牌局锁。等待锁期间最后一个响应可能已经
-    // 结算、补牌或开启新窗口，不能继续执行等待之前观察到的超时。
-    if state.phase != ShenyangMahjongPhase::Play
-        || state.stop_requested()
-        || state.is_paused()
-        || state.turn_countdown() != 0
-    {
-        return false;
+) {
+    if state.turn_countdown() != 0 || state.claim_window.is_some() {
+        return;
     }
-    let authorizations = timed_out_positions(state)
-        .into_iter()
-        .map(|position| {
-            // RoomService 的 GameState 包装会重入牌局锁；这里读取已确认属于
-            // 当前房间的同一份 CommonGameState，不释放锁也不重复查询资格。
-            (
-                position,
-                state.base.lock().unwrap().is_member_position(position),
-            )
-        })
-        .collect::<Vec<_>>();
-    for (position, is_ai_takeover) in apply_timeout_control(state, &authorizations) {
+    let position = state.current_position;
+    let authorized = state.base.lock().unwrap().is_member_position(position);
+    for (position, is_ai_takeover) in apply_timeout_control(state, &[(position, authorized)]) {
         push_room_event(
             room,
             room_key,
@@ -185,25 +182,56 @@ pub(crate) fn resolve_timeout(
             },
         );
     }
-    if state.claim_window.is_some() {
-        let _ = maybe_resolve_ai_claims(room, room_key, state, configs, dispatch);
-        if let Some(claim_window) = state.claim_window.as_mut() {
-            for position in claim_window.eligible_positions.clone() {
-                claim_window
+}
+
+fn finish_claims(
+    room: &RoomService,
+    room_key: &str,
+    state: &mut ShenyangMahjongLoopState,
+    configs: &HashMap<String, i32>,
+    dispatch: &mut ws_common::Dispatch,
+) {
+    let expired = state.turn_countdown() == 0;
+    if let Some(window) = state.claim_window.as_mut() {
+        if expired {
+            for position in &window.eligible_positions {
+                window
                     .responses
-                    .entry(position)
+                    .entry(*position)
                     .or_insert(ClaimResponse::Pass);
             }
+        }
+        if window
+            .eligible_positions
+            .iter()
+            .all(|p| window.responses.contains_key(p))
+        {
             resolve_claim_window(room, room_key, state, configs, dispatch);
         }
+    }
+}
+
+pub(crate) fn resolve_timeout(
+    room: &RoomService,
+    room_key: &str,
+    state: &mut ShenyangMahjongLoopState,
+    configs: &HashMap<String, i32>,
+    dispatch: &mut ws_common::Dispatch,
+) -> bool {
+    if state.phase != ShenyangMahjongPhase::Play
+        || state.stop_requested()
+        || state.is_paused()
+        || state.turn_countdown() != 0
+    {
+        return false;
+    }
+    mark_timeout_control(room, room_key, state, dispatch);
+    if state.claim_window.is_some() {
+        finish_claims(room, room_key, state, configs, dispatch);
     } else {
         let position = state.current_position;
-        if !maybe_play_ai_turn(room, room_key, state, configs, dispatch) {
-            let tile = auto_discard_tile(state, position);
-            let _ = perform_auto_discard_or_settle(
-                room, room_key, state, configs, dispatch, position, tile,
-            );
-        }
+        let tile = auto_discard_tile(state, position);
+        perform_auto_discard_or_settle(room, room_key, state, configs, dispatch, position, tile);
     }
     true
 }
@@ -215,10 +243,7 @@ fn advance_play(
     configs: &HashMap<String, i32>,
     dispatch: &mut ws_common::Dispatch,
 ) {
-    if maybe_resolve_ai_claims(room, room_key, state, configs, dispatch)
-        || maybe_play_ai_turn(room, room_key, state, configs, dispatch)
-        || resolve_timeout(room, room_key, state, configs, dispatch)
-    {
+    if resolve_timeout(room, room_key, state, configs, dispatch) {
         return;
     }
     let countdown = state.turn_countdown();
@@ -241,6 +266,13 @@ impl LoopWindow {
             pause_revision: state.pause_revision,
         }
     }
+
+    fn matches(&self, state: &ShenyangMahjongLoopState) -> bool {
+        state.phase == self.phase
+            && !state.is_paused()
+            && state.pause_revision == self.pause_revision
+            && state.is_current_action_context(&self.action)
+    }
 }
 
 fn advance_window(
@@ -252,11 +284,7 @@ fn advance_window(
     scheduled: &LoopWindow,
 ) {
     // 弃牌、杠后补牌、抢牌结算等都可能在睡眠或等待服务锁时开启下一手。
-    if game.phase != scheduled.phase
-        || game.is_paused()
-        || game.pause_revision != scheduled.pause_revision
-        || !game.is_current_action_context(&scheduled.action)
-    {
+    if !scheduled.matches(game) {
         return;
     }
     match scheduled.phase {
@@ -360,23 +388,38 @@ pub(crate) fn start_game_loop(
             }
 
             let room = room_service.lock().await;
-            if !room_uses_common_state(&room, &room_key, &common) {
+            if !room_uses_common_state(&room, &room_key, &common)
+                || !loop_is_registered(&loop_states, &room_key, &state)
+            {
                 break;
             }
             let mut dispatch = ws_common::Dispatch::default();
+            #[cfg(feature = "official")]
+            let mut pending = None;
             {
                 let mut game = state.lock().unwrap();
                 if should_stop(&game) {
                     break;
                 }
-                advance_window(
-                    &room,
-                    &room_key,
-                    &mut game,
-                    &configs,
-                    &mut dispatch,
-                    &scheduled,
-                );
+                #[cfg(feature = "official")]
+                if scheduled.matches(&game) && scheduled.phase == ShenyangMahjongPhase::Play {
+                    mark_timeout_control(&room, &room_key, &mut game, &mut dispatch);
+                    pending = automatic::Pending::new(&game, &configs);
+                }
+                #[cfg(feature = "official")]
+                let run_tick = pending.is_none();
+                #[cfg(not(feature = "official"))]
+                let run_tick = true;
+                if run_tick {
+                    advance_window(
+                        &room,
+                        &room_key,
+                        &mut game,
+                        &configs,
+                        &mut dispatch,
+                        &scheduled,
+                    );
+                }
             }
             // 与前台请求一致，保留房间服务锁直至消息入队。牌局锁已释放，
             // 发送只写有界队列，慢连接不会阻塞其他成员。
@@ -384,8 +427,28 @@ pub(crate) fn start_game_loop(
                 deliver(dispatch, &senders).await;
             }
             drop(room);
+            #[cfg(feature = "official")]
+            if let Some(pending) = pending {
+                let live = automatic::Live {
+                    room_service: &room_service,
+                    room_key: &room_key,
+                    state: &state,
+                    common: &common,
+                    loops: &loop_states,
+                    configs: &configs,
+                    senders: &senders,
+                };
+                live.finish(
+                    pending,
+                    automatic::calculation_slots(),
+                    crate::ai::AutomaticJob::decide,
+                )
+                .await;
+            }
         }
 
+        // 与请求处理使用同一锁顺序，避免旧循环清除共享同一 CommonGameState 的新牌局。
+        let mut room = room_service.lock().await;
         let should_cleanup = {
             let mut states = loop_states.lock().unwrap();
             if states
@@ -399,10 +462,7 @@ pub(crate) fn start_game_loop(
             }
         };
         if should_cleanup {
-            room_service
-                .lock()
-                .await
-                .clear_room_game_state_if_same(&room_key, &common);
+            room.clear_room_game_state_if_same(&room_key, &common);
         }
     });
 }
