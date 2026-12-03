@@ -571,6 +571,102 @@ async fn background_task_prunes_retired_table_data_without_an_active_hand() {
 }
 
 #[test]
+#[test]
+fn invalid_raise_leaves_the_live_hand_and_turn_unchanged() {
+    let handler = HoldemGameHandler::default();
+    let mut room = RoomService::default();
+    join_two_player_table(&handler, &mut room, 1);
+    handler.handle_start(&mut room, 1);
+    let active = handler.state("room").expect("started holdem state");
+    let (session, stack, call, minimum) = {
+        let state = active.lock().unwrap();
+        let position = state.current_position;
+        let session = state.base.lock().unwrap().players[&position].0;
+        (
+            session,
+            state.chip_count(position),
+            state.call_amount(position),
+            state.min_raise,
+        )
+    };
+    assert!(call > 0 && stack - call >= minimum);
+    let snapshot = || {
+        let state = active.lock().unwrap();
+        (
+            state.current_position,
+            state.phase,
+            state.turn_countdown(),
+            state.current_bet,
+            state.pot,
+            state.chips.clone(),
+            state.round_bets.clone(),
+            state.contributions.clone(),
+            state.acted.clone(),
+            state.all_in.clone(),
+        )
+    };
+    let before = snapshot();
+    for amount in [stack - call + 1, i32::MAX] {
+        let dispatch = handler.handle_play(
+            &mut room,
+            session,
+            serde_json::json!({
+                "action": TexasHoldEmAction::RAISE,
+                "amount": amount,
+            }),
+        );
+        assert_eq!(dispatch.messages.len(), 1);
+        let response = &dispatch.messages[0];
+        assert_eq!(response.recipient, session);
+        assert!(matches!(
+            &response.payload,
+            OutboundPayload::Response(ws_common::RequestResponse::WithoutData(response))
+                if response.route == Routes::PLAY as i32
+                    && matches!(response.code, share_type_public::WsResponseCode::NO_PERMISSION)
+        ));
+        assert_eq!(snapshot(), before);
+    }
+    let dispatch = handler.handle_play(
+        &mut room,
+        session,
+        serde_json::json!({
+            "action": TexasHoldEmAction::RAISE,
+            "amount": stack - call,
+        }),
+    );
+    assert!(dispatch.messages.iter().any(|message| matches!(
+        &message.payload,
+        OutboundPayload::Event(event) if event.code == WsCode::PLAY as i32
+    )));
+    assert_eq!(
+        before.5.values().sum::<i32>() + before.4,
+        snapshot().5.values().sum::<i32>() + snapshot().4
+    );
+}
+
+#[test]
+fn bet_or_raise_must_be_funded_but_explicit_short_all_in_is_legal() {
+    for (action, existing, stack) in [
+        (TexasHoldEmAction::BET, 0, 5),
+        (TexasHoldEmAction::RAISE, 10, 15),
+    ] {
+        let mut state = new_state();
+        state.current_bet = existing;
+        state.min_raise = 10;
+        state.chips.insert(0, stack);
+        assert!(apply_action(&mut state, 0, request(action, 10)).is_none());
+        assert_eq!(state.chip_count(0), stack);
+        assert_eq!(state.current_bet, existing);
+        assert_eq!(state.pot, 0);
+        assert!(state.acted.is_empty() && state.all_in.is_empty());
+
+        let event = apply_action(&mut state, 0, request(TexasHoldEmAction::ALL_IN, 0)).unwrap();
+        assert!(event.all_in);
+        assert_eq!(event.amount, stack);
+        assert_eq!(state.current_bet, stack);
+    }
+}
+
 fn room_handlers_reject_malformed_plays_and_a_table_below_minimum_size() {
     let handler = HoldemGameHandler::default();
     let mut room = RoomService::default();

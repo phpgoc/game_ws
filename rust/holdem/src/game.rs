@@ -118,44 +118,35 @@ fn apply_action(
             s.acted.insert(position);
         }
         TexasHoldEmAction::BET => {
-            if s.current_bet != 0 || payload.amount < s.big_blind {
+            if s.current_bet != 0
+                || payload.amount <= 0
+                || payload.amount < s.big_blind
+                || payload.amount > s.chip_count(position)
+            {
                 return None;
             }
             let paid = s.commit(position, payload.amount);
-            if paid <= 0 {
-                return None;
-            }
             s.current_bet = s.bet_of(position);
             s.min_raise = paid.max(s.big_blind);
             s.acted.clear();
             s.acted.insert(position);
         }
         TexasHoldEmAction::RAISE => {
+            // Validate the exact commitment before moving chips. A player
+            // with less than a full raise must choose ALL_IN explicitly.
+            let total = call_amount.checked_add(payload.amount)?;
             if s.current_bet == 0
                 || !s.can_raise(position)
+                || payload.amount <= 0
                 || payload.amount < s.min_raise
-                || s.chip_count(position) <= call_amount
+                || total > s.chip_count(position)
             {
                 return None;
             }
-            let previous_min_raise = s.min_raise;
-            let paid = s.commit(position, call_amount + payload.amount);
-            if paid <= call_amount {
-                return None;
-            }
-            let new_bet = s.bet_of(position);
-            if new_bet <= s.current_bet {
-                return None;
-            }
-            let raise_size = new_bet - s.current_bet;
-            s.current_bet = new_bet;
-            // An all-in that does not reach the previous minimum raise is an
-            // under-raise. It increases the amount to call but does not
-            // reopen betting for players who have already acted.
-            if raise_size >= previous_min_raise {
-                s.min_raise = raise_size.max(s.big_blind);
-                s.acted.clear();
-            }
+            s.commit(position, total);
+            s.current_bet = s.bet_of(position);
+            s.min_raise = payload.amount.max(s.big_blind);
+            s.acted.clear();
             s.acted.insert(position);
         }
         TexasHoldEmAction::ALL_IN => {
