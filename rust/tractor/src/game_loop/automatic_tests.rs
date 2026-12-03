@@ -183,10 +183,29 @@ async fn reconnect_and_room_replacement_discard_in_flight_play() {
                 let replacement = room.reset_room_common_state_for_new_game(ROOM_KEY).unwrap();
                 assert!(!Arc::ptr_eq(&table.common, &replacement));
             } else {
+                let mut join = join_request("u1");
+                let joined = room
+                    .handle_common_request(
+                        1,
+                        &join,
+                        GameId::TRACTOR,
+                        crate::game_setting::build_tractor_settings,
+                    )
+                    .unwrap();
+                for item in joined.messages {
+                    if item.recipient == 1
+                        && let ws_common::OutboundPayload::Response(
+                            ws_common::RequestResponse::WithData(response),
+                        ) = item.payload
+                        && let Some(token) = response.data.get("rejoin_token")
+                    {
+                        join.data["rejoin_token"] = token.clone();
+                    }
+                }
                 room.disconnect(1);
                 room.handle_common_request(
                     5,
-                    &join_request("u1"),
+                    &join,
                     GameId::TRACTOR,
                     crate::game_setting::build_tractor_settings,
                 )
@@ -246,4 +265,37 @@ async fn failed_bury_does_not_leave_an_unannounced_trump_selection() {
     assert!(state.rules.trump_suit.is_none());
     assert!(state.declaration.is_none());
     assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn unavailable_calculation_slots_still_advance_the_turn() {
+    for closed in [false, true] {
+        let table = table(TractorPhase::Play);
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = slots.acquire().await.unwrap();
+        if closed {
+            slots.close();
+        }
+        let invoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let step = timeout(
+            Duration::from_secs(5),
+            table.step_with_automatic(slots.clone(), {
+                let invoked = invoked.clone();
+                move |_, _| {
+                    invoked.store(true, std::sync::atomic::Ordering::Relaxed);
+                    None
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(step, Step::Wait(_)));
+        drop(permit);
+        assert!(!invoked.load(std::sync::atomic::Ordering::Relaxed));
+        let state = table.state.lock().unwrap();
+        assert_eq!(state.current_trick.len(), 1);
+        assert_eq!(state.current_trick[0].cards, vec![2]);
+        assert_eq!(state.hands[&0], vec![3, 4]);
+        assert_eq!(state.current_position, 1);
+    }
 }

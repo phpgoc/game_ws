@@ -120,36 +120,15 @@ impl Loop {
         + Send
         + 'static,
     ) {
-        let work = async {
-            let permit = slots.acquire_owned().await.ok()?;
-            if !self.is_current(turn).await {
-                return None;
-            }
-            let action = tokio::task::spawn_blocking(move || {
-                // 即使房间离开，运行中的计算仍需占用许可。
-                let _permit = permit;
-                calculate(turn, snapshot)
-            })
+        let ws_common::AutomaticCalculation::Current(action) =
+            ws_common::calculate_automatic_action(
+                slots,
+                || self.is_current(turn),
+                move || calculate(turn, snapshot),
+            )
             .await
-            .unwrap_or_else(|error| {
-                ws_common::tracing::warn!(%error, "tractor automatic action calculation failed");
-                None
-            });
-            Some(action)
-        };
-        tokio::pin!(work);
-        let action = loop {
-            tokio::select! {
-                result = &mut work => {
-                    let Some(action) = result else { return };
-                    break action;
-                }
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                    if !self.is_current(turn).await {
-                        return;
-                    }
-                }
-            }
+        else {
+            return;
         };
         let room = self.service.lock().await;
         if room_uses_common_state(&room, &self.key, &self.common) {

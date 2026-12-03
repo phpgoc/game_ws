@@ -372,3 +372,45 @@ async fn failed_bury_calculation_uses_legal_fallback_and_rolls_back_trump_if_bur
         }
     }
 }
+
+#[tokio::test]
+async fn slow_worker_falls_back_and_keeps_its_slot_until_it_finishes() {
+    let table = Arc::new(playing());
+    let slots = Arc::new(Semaphore::new(1));
+    let (started, wait_started) = oneshot::channel();
+    let (release, wait_release) = oneshot::channel::<()>();
+    let task = tokio::spawn({
+        let table = table.clone();
+        let slots = slots.clone();
+        async move {
+            table
+                .step_with_automatic(slots, move |_, _| {
+                    started.send(()).unwrap();
+                    wait_release.blocking_recv().ok()?;
+                    Some(automatic::Action::Play(vec![2]))
+                })
+                .await
+        }
+    });
+    let test_timeout = Duration::from_secs(5);
+    tokio::time::timeout(test_timeout, wait_started)
+        .await
+        .unwrap()
+        .unwrap();
+    let step = tokio::time::timeout(test_timeout, task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(step, Step::Wait(_)));
+    assert_eq!(slots.available_permits(), 0);
+    assert_eq!(table.state.lock().unwrap().hands[&0], vec![2]);
+    release.send(()).unwrap();
+    let _permit = tokio::time::timeout(test_timeout, slots.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    let state = table.state.lock().unwrap();
+    assert_eq!(state.play_history.len(), 1);
+    assert_eq!(state.play_history[0].cards, vec![1]);
+    assert_eq!(state.current_position, 1);
+}

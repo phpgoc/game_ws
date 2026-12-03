@@ -21,6 +21,7 @@ macro_rules! dlog {
 }
 
 mod android;
+mod automatic;
 mod cli;
 mod client;
 mod game_setting;
@@ -31,6 +32,7 @@ mod room;
 mod runtime;
 mod transport;
 
+pub use automatic::{AutomaticCalculation, calculate_automatic_action};
 pub use client::{WsClientEvent, WsClientHandle, WsClientSendError, connect_ws_client};
 pub use game_setting::GameSettings;
 pub use game_state::{CommonGameState, GameState, SharedGameState};
