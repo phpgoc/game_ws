@@ -31,6 +31,10 @@ type LoopStateRegistry = Arc<std::sync::Mutex<HashMap<String, LoopStateHandle>>>
 #[path = "game/pruning_tests.rs"]
 mod pruning_tests;
 
+#[cfg(test)]
+#[path = "game/manual_control_tests.rs"]
+mod manual_control_tests;
+
 fn loop_state_matches_common(
     loop_state: &LoopStateHandle,
     common: &Arc<std::sync::Mutex<ws_common::CommonGameState>>,
@@ -67,6 +71,14 @@ fn validate_play_request_inner(s: &LandlordLoopState, position: usize, cards: &[
         return false;
     }
     validate_play_request(s, position, cards)
+}
+
+fn human_action_allowed(state: &LandlordLoopState, position: usize) -> bool {
+    let base = state.base.lock().unwrap();
+    !base.is_away(position)
+        && !base.is_disconnected(position)
+        && !base.is_ai_position(position)
+        && !base.is_ai_takeover_position(position)
 }
 
 // ─── START ────────────────────────────────────────────────────────────
@@ -307,7 +319,10 @@ impl LandlordGameHandler {
         let name;
         {
             let mut s = loop_state.lock().unwrap();
-            if s.phase != LandlordPhase::CallLandlord || s.action_received() {
+            if s.phase != LandlordPhase::CallLandlord
+                || s.action_received()
+                || !human_action_allowed(&s, pos)
+            {
                 return room_service.error_response(
                     session_id,
                     LandlordRoutes::CALL_LANDLORD as i32,
@@ -407,7 +422,10 @@ impl LandlordGameHandler {
         let name;
         {
             let mut s = loop_state.lock().unwrap();
-            if s.action_received() || !validate_play_request_inner(&s, pos, &cards) {
+            if s.action_received()
+                || !human_action_allowed(&s, pos)
+                || !validate_play_request_inner(&s, pos, &cards)
+            {
                 return room_service.error_response(
                     session_id,
                     Routes::PLAY as i32,
