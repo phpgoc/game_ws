@@ -207,6 +207,7 @@ pub struct GameRegistry {
     slots: Vec<Arc<GameSlot>>,
     allow_unbound_single_game_requests: bool,
     inbound_budget: Arc<Semaphore>,
+    outbound_budget: Arc<Semaphore>,
 }
 
 impl Default for GameRegistry {
@@ -216,6 +217,7 @@ impl Default for GameRegistry {
             slots: Vec::new(),
             allow_unbound_single_game_requests: false,
             inbound_budget: inbound_queue::runtime_budget(),
+            outbound_budget: message_queue::runtime_budget(),
         }
     }
 }
@@ -403,6 +405,7 @@ pub fn session_sender_channel(
     (SessionSender::new(tx, disconnect), rx, disconnected)
 }
 
+#[cfg(test)]
 fn runtime_session_sender_channel(
     capacity: usize,
 ) -> (
@@ -410,8 +413,24 @@ fn runtime_session_sender_channel(
     mpsc::Receiver<message_queue::QueuedMessage>,
     watch::Receiver<bool>,
 ) {
+    runtime_session_sender_channel_with_budget(capacity, message_queue::runtime_budget())
+}
+
+fn runtime_session_sender_channel_with_budget(
+    capacity: usize,
+    total_budget: Arc<Semaphore>,
+) -> (
+    SessionSender,
+    mpsc::Receiver<message_queue::QueuedMessage>,
+    watch::Receiver<bool>,
+) {
     let (disconnect, disconnected) = watch::channel(false);
-    let (tx, rx) = message_queue::message_channel(capacity, MAX_OUTBOUND_BYTES, disconnect.clone());
+    let (tx, rx) = message_queue::message_channel_with_budget(
+        capacity,
+        MAX_OUTBOUND_BYTES,
+        disconnect.clone(),
+        total_budget,
+    );
     (
         SessionSender {
             tx: SessionQueue::Budgeted(tx),
@@ -507,8 +526,10 @@ async fn handle_connection(
         ) => result?,
     };
     let (sink, mut source) = ws.split();
-    let (session_sender, rx, mut disconnect_rx) =
-        runtime_session_sender_channel(OUTBOUND_QUEUE_CAPACITY);
+    let (session_sender, rx, mut disconnect_rx) = runtime_session_sender_channel_with_budget(
+        OUTBOUND_QUEUE_CAPACITY,
+        Arc::clone(&registry.outbound_budget),
+    );
     let heartbeat_tx = session_sender.clone();
     let writer_disconnect = session_sender.disconnect.clone();
     let reader_disconnect = session_sender.disconnect.clone();

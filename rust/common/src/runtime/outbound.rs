@@ -16,6 +16,7 @@ pub(super) async fn write_messages<S>(
     while let Some(QueuedMessage {
         message: frame,
         _budget,
+        _total_budget,
     }) = receiver.recv().await
     {
         if !matches!(

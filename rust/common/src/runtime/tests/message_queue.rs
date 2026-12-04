@@ -9,6 +9,11 @@ use std::{
     time::Duration,
 };
 
+#[path = "message_queue/shared.rs"]
+mod shared;
+#[path = "message_queue/websocket.rs"]
+mod websocket;
+
 #[tokio::test]
 async fn in_flight_message_keeps_its_budget_until_dropped() {
     let (disconnect, disconnected) = watch::channel(false);
