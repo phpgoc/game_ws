@@ -283,7 +283,7 @@ impl GameHandler for WhoIsLandlordHandler {
         };
         {
             let base = common.lock().unwrap();
-            if base.paused || base.stop_requested {
+            if !Arc::ptr_eq(&common, &round.base) || base.paused || base.stop_requested {
                 return service.error_response(
                     session,
                     request.route,
@@ -362,3 +362,7 @@ mod tests;
 #[cfg(test)]
 #[path = "game/pruning_tests.rs"]
 mod pruning_tests;
+
+#[cfg(test)]
+#[path = "game/identity_tests.rs"]
+mod identity_tests;
