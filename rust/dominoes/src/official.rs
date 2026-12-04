@@ -161,37 +161,30 @@ pub fn settle_round(
     let result = result.clone();
     official_match.spawn_settlement(move |official_match| async move {
         let Some(info) = official_match.wait().await else {
-            return;
+            return Ok(());
         };
         let game_match_id = info.id;
         let winner_user_id = info.user_id(result.winner_position);
         let player_scores =
             player_scores_for_official_users(&result, |position| info.user_id(position));
         if player_scores.is_empty() {
-            return;
+            return Ok(());
         }
         let blocked = result.blocked;
         let round_score = i64::from(result.round_score.max(0));
 
-        if let Err(error) = data::service::game_round::dominoes_settlement(
-            data::input::GameRoundDominoesSettleInput {
-                game_match_id,
-                round,
-                winner_user_id,
-                rule,
-                blocked,
-                round_score,
-                player_scores,
-            },
-        )
+        data::service::game_round::dominoes_settlement(data::input::GameRoundDominoesSettleInput {
+            game_match_id,
+            round,
+            winner_user_id,
+            rule,
+            blocked,
+            round_score,
+            player_scores,
+        })
         .await
-        {
-            ws_common::dlog!(
-                ws_common::tracing::Level::ERROR,
-                "[dominoes][official] round stats failed: {}",
-                error
-            );
-        }
+        .map_err(anyhow::Error::from)
+        .map_err(|error| error.context(format!("dominoes match {game_match_id} round {round}")))
     });
 }
 
@@ -208,3 +201,7 @@ pub fn settle_round(
 #[cfg(all(test, feature = "official"))]
 #[path = "official/tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "official"))]
+#[path = "official/settlement_error_tests.rs"]
+mod settlement_error_tests;

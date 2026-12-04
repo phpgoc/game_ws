@@ -103,7 +103,7 @@ pub fn settle_round(
     let scores = state.scores.clone();
     official_match.spawn_settlement(move |official_match| async move {
         let Some(info) = official_match.wait().await else {
-            return;
+            return Ok(());
         };
         let game_match_id = info.id;
         let scores = scores
@@ -111,15 +111,10 @@ pub fn settle_round(
             .enumerate()
             .filter_map(|(position, score)| Some((info.user_id(position)?, i64::from(*score))))
             .collect::<Vec<_>>();
-        if let Err(error) =
-            data::service::who_is_landlord::settle(game_match_id, landlord_position, scores).await
-        {
-            ws_common::dlog!(
-                ws_common::tracing::Level::ERROR,
-                "[who_is_landlord] round stats failed: {}",
-                error
-            );
-        }
+        data::service::who_is_landlord::settle(game_match_id, landlord_position, scores)
+            .await
+            .map_err(anyhow::Error::from)
+            .map_err(|error| error.context(format!("who_is_landlord match {game_match_id}")))
     });
 }
 #[cfg(not(feature = "official"))]
@@ -129,3 +124,7 @@ pub fn settle_round(
     _state: &share_type_public::games::who_is_landlord::WhoIsLandlordStateEvent,
 ) {
 }
+
+#[cfg(all(test, feature = "official"))]
+#[path = "official/settlement_error_tests.rs"]
+mod settlement_error_tests;

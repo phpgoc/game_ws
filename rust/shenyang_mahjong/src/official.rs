@@ -127,7 +127,7 @@ pub fn settle_round(
 
     official_match.spawn_settlement(move |official_match| async move {
         let Some(info) = official_match.wait().await else {
-            return;
+            return Ok(());
         };
         let game_match_id = info.id;
         let winner_scores = winner_scores_by_position
@@ -141,7 +141,7 @@ pub fn settle_round(
             player_scores_for_official_users(&score_changes, |position| info.user_id(position));
         // None 只表示自摸/流局；AI 点炮使用 0 保留“荣和”来源。
         let discarder_user_id = from_position.map(|position| info.user_id(position).unwrap_or(0));
-        if let Err(err) = data::service::game_round::shenyang_mahjong_settlement(
+        data::service::game_round::shenyang_mahjong_settlement(
             data::input::GameRoundShenyangMahjongSettleInput {
                 round,
                 game_match_id,
@@ -153,13 +153,12 @@ pub fn settle_round(
             },
         )
         .await
-        {
-            ws_common::dlog!(
-                ws_common::tracing::Level::ERROR,
-                "[shenyang_mahjong][official] round stats failed: {}",
-                err
-            );
-        }
+        .map_err(anyhow::Error::from)
+        .map_err(|error| {
+            error.context(format!(
+                "shenyang_mahjong match {game_match_id} round {round}"
+            ))
+        })
     });
 }
 
@@ -265,6 +264,10 @@ where
 
 #[cfg(all(test, feature = "official"))]
 mod score_tests;
+
+#[cfg(all(test, feature = "official"))]
+#[path = "official/settlement_error_tests.rs"]
+mod settlement_error_tests;
 
 #[cfg(test)]
 mod tests {

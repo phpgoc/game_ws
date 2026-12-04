@@ -159,7 +159,7 @@ async fn official_task_failures_before_and_during_shutdown_are_reported_after_dr
         room.room_official_match("first").unwrap()
     };
     let (panic_started, panicking) = oneshot::channel();
-    assert!(first.spawn_settlement(move |_| async move {
+    assert!(first.spawn_settlement::<_, ()>(move |_| async move {
         panic_started.send(()).unwrap();
         panic!("early settlement failure");
     }));

@@ -88,15 +88,7 @@ pub fn settle_round(
             score,
             round,
         },
-        |input| async move {
-            if let Err(err) = data::service::game_round::landlord_settlement(input).await {
-                ws_common::dlog!(
-                    ws_common::tracing::Level::ERROR,
-                    "[landlord][official] round stats failed: {}",
-                    err
-                );
-            }
-        },
+        data::service::game_round::landlord_settlement,
     );
 }
 
@@ -109,7 +101,7 @@ struct RoundSettlement {
 }
 
 #[cfg(feature = "official")]
-fn settle_with<Fut>(
+fn settle_with<Fut, Output>(
     room: &RoomService,
     room_key: &str,
     expected_common: &std::sync::Arc<std::sync::Mutex<ws_common::CommonGameState>>,
@@ -117,7 +109,8 @@ fn settle_with<Fut>(
     persist: impl FnOnce(data::input::GameRoundLandlordSettleInput) -> Fut + Send + 'static,
 ) -> bool
 where
-    Fut: std::future::Future<Output = ()> + Send + 'static,
+    Fut: std::future::Future<Output = Output> + Send + 'static,
+    Output: ws_common::OfficialFinalizerOutput,
 {
     let Some(current_common) = room.room_common_state(room_key) else {
         return false;
@@ -133,7 +126,7 @@ where
 
     official_match.spawn_settlement(move |official_match| async move {
         let Some(info) = official_match.wait().await else {
-            return;
+            return Ok::<(), anyhow::Error>(());
         };
         let game_match_id = info.id;
         let landlord_user_id = info.user_id(landlord_position).unwrap_or(0);
@@ -144,7 +137,14 @@ where
             landlord_win: result.landlord_win,
             score: i64::from(result.score.max(1)),
         })
-        .await;
+        .await
+        .into_result()
+        .map_err(|error| {
+            error.context(format!(
+                "landlord match {game_match_id} round {}",
+                result.round
+            ))
+        })
     })
 }
 
@@ -163,3 +163,7 @@ pub fn settle_round(
 #[cfg(all(test, feature = "official"))]
 #[path = "official/settlement_tests.rs"]
 mod settlement_tests;
+
+#[cfg(all(test, feature = "official"))]
+#[path = "official/settlement_error_tests.rs"]
+mod settlement_error_tests;

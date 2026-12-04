@@ -92,13 +92,52 @@ async fn closed_task_scope_rejects_new_settlements_and_keeps_other_scopes_open()
 async fn settlement_panic_does_not_skip_other_accepted_tasks() {
     let tasks = OfficialTasks::default();
     let handle = ready(&tasks);
-    assert!(handle.spawn_settlement(|_| async { panic!("injected settlement panic") }));
+    assert!(handle.spawn_settlement::<_, ()>(|_| async { panic!("injected settlement panic") }));
     let (sent, result) = oneshot::channel();
     assert!(handle.spawn_settlement(|_| async move {
         sent.send(()).unwrap();
     }));
     drain_official_tasks(tasks.close()).await;
     result.await.unwrap();
+}
+
+#[tokio::test]
+async fn settlement_error_is_reported_after_other_accepted_tasks_finish() {
+    let tasks = OfficialTasks::default();
+    let handle = ready(&tasks);
+    assert!(handle.spawn_settlement(|_| async {
+        Err::<(), _>(std::io::Error::other("injected settlement write failure"))
+    }));
+    let (release, pending) = oneshot::channel();
+    let (sent, result) = oneshot::channel();
+    assert!(handle.spawn_settlement(move |_| async move {
+        pending.await.unwrap();
+        sent.send(()).unwrap();
+        Ok::<(), anyhow::Error>(())
+    }));
+    let drain = tokio::spawn(drain_official_tasks(tasks.close()));
+    tokio::task::yield_now().await;
+    assert!(!drain.is_finished());
+    release.send(()).unwrap();
+    assert_eq!(drain.await.unwrap(), 1);
+    result.await.unwrap();
+}
+
+#[tokio::test]
+async fn settlement_error_reaped_before_shutdown_is_still_reported_once() {
+    let tasks = OfficialTasks::default();
+    let handle = ready(&tasks);
+    let (failed, failure) = oneshot::channel();
+    assert!(handle.spawn_settlement(move |_| async move {
+        failed.send(()).unwrap();
+        Err::<(), _>(anyhow::anyhow!("early settlement write failure"))
+    }));
+    failure.await.unwrap();
+    // 单线程运行时先完成失败任务，再通过登记新任务回收它。
+    assert!(handle.spawn_settlement(|_| async { Ok::<(), anyhow::Error>(()) }));
+    assert_eq!(tasks.0.lock().unwrap().failed_tasks, 1);
+    assert_eq!(drain_official_tasks(tasks.close()).await, 1);
+    assert_eq!(drain_official_tasks(tasks.close()).await, 0);
 }
 
 struct DropSignal(Option<oneshot::Sender<()>>);

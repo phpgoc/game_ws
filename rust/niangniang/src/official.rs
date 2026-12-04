@@ -103,7 +103,7 @@ pub fn settle_round(
     let players = state.players.clone();
     official_match.spawn_settlement(move |official_match| async move {
         let Some(info) = official_match.wait().await else {
-            return;
+            return Ok(());
         };
         let game_match_id = info.id;
         let scores = players
@@ -115,13 +115,10 @@ pub fn settle_round(
                 ))
             })
             .collect::<Vec<_>>();
-        if let Err(error) = data::service::niangniang::settle(game_match_id, scores).await {
-            ws_common::dlog!(
-                ws_common::tracing::Level::ERROR,
-                "[niangniang] round stats failed: {}",
-                error
-            );
-        }
+        data::service::niangniang::settle(game_match_id, scores)
+            .await
+            .map_err(anyhow::Error::from)
+            .map_err(|error| error.context(format!("niangniang match {game_match_id}")))
     });
 }
 #[cfg(not(feature = "official"))]
@@ -131,3 +128,7 @@ pub fn settle_round(
     _state: &share_type_public::games::niangniang::NiangniangStateEvent,
 ) {
 }
+
+#[cfg(all(test, feature = "official"))]
+#[path = "official/settlement_error_tests.rs"]
+mod settlement_error_tests;

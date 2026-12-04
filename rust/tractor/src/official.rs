@@ -90,31 +90,24 @@ pub fn settle_round(
 
     official_match.spawn_settlement(move |official_match| async move {
         let Some(info) = official_match.wait().await else {
-            return;
+            return Ok(());
         };
         let game_match_id = info.id;
         // AI 胜方没有用户账号；0 只标识 AI，不会写入真人统计。
         let winner_user_id_1 = info.user_id(winners[0]).unwrap_or(0);
         let winner_user_id_2 = info.user_id(winners[1]).unwrap_or(0);
-        if let Err(err) = data::service::game_round::tractor_settlement(
-            data::input::GameRoundTractorSettleInput {
-                round,
-                game_match_id,
-                winner_user_id_1,
-                winner_user_id_2,
-                score: i64::from(score),
-                target_rank: target_rank as i32,
-                trump_suit: trump_suit.map(|suit| suit as i32),
-            },
-        )
+        data::service::game_round::tractor_settlement(data::input::GameRoundTractorSettleInput {
+            round,
+            game_match_id,
+            winner_user_id_1,
+            winner_user_id_2,
+            score: i64::from(score),
+            target_rank: target_rank as i32,
+            trump_suit: trump_suit.map(|suit| suit as i32),
+        })
         .await
-        {
-            ws_common::dlog!(
-                ws_common::tracing::Level::ERROR,
-                "[tractor][official] round stats failed: {}",
-                err
-            );
-        }
+        .map_err(anyhow::Error::from)
+        .map_err(|error| error.context(format!("tractor match {game_match_id} round {round}")))
     });
 }
 
@@ -129,3 +122,7 @@ pub fn settle_round(
     _round: i32,
 ) {
 }
+
+#[cfg(all(test, feature = "official"))]
+#[path = "official/settlement_error_tests.rs"]
+mod settlement_error_tests;

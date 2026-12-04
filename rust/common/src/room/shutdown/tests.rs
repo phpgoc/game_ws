@@ -109,7 +109,7 @@ async fn broken_common_state_callback_still_closes_task_admission_and_drains_off
     }));
     let (tasks, failures) = service.close_runtime_tasks();
     assert_eq!(failures, ["broken-common"]);
-    assert!(!handle.spawn_settlement(|_| async {
+    assert!(!handle.spawn_settlement::<_, ()>(|_| async {
         panic!("closed scope accepted work");
     }));
     tokio::time::timeout(

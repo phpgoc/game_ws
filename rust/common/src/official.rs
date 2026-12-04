@@ -70,7 +70,7 @@ pub(crate) async fn drain_official_tasks(mut drain: OfficialTaskDrain) -> usize 
     drain.failed_tasks
 }
 
-/// 收尾回调可返回数据库错误；无需持久化的回调仍可以返回 `()`。
+/// 官方任务回调可返回数据库错误；无需持久化的回调仍可以返回 `()`。
 pub trait OfficialFinalizerOutput {
     fn into_result(self) -> anyhow::Result<()>;
 }
@@ -169,12 +169,13 @@ impl OfficialMatchHandle {
     /// 派发属于当前房间服务的结算任务，正常停服会等待已接受的任务完成。
     /// 返回 false 表示停服已开始，或当前线程没有 Tokio 运行时，任务没有派发。
     /// 回调在任务接受后由后台任务调用，构造 Future 时的 panic 也由任务边界隔离。
-    pub fn spawn_settlement<Fut>(
+    pub fn spawn_settlement<Fut, Output>(
         &self,
         settlement: impl FnOnce(Self) -> Fut + Send + 'static,
     ) -> bool
     where
-        Fut: Future<Output = ()> + Send + 'static,
+        Fut: Future<Output = Output> + Send + 'static,
+        Output: OfficialFinalizerOutput,
     {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             tracing::error!("official settlement requires a Tokio runtime");
@@ -186,8 +187,10 @@ impl OfficialMatchHandle {
         };
         let handle = self.clone();
         OfficialTasks(tasks).spawn(&runtime, async move {
-            settlement(handle).await;
-            Ok(())
+            settlement(handle)
+                .await
+                .into_result()
+                .context("settle official round")
         })
     }
 
