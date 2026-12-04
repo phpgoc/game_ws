@@ -62,3 +62,7 @@
 **/replay_pid*
 
 **/.DS_Store
+
+# Python maintenance caches
+**/__pycache__/
+**/*.pyc

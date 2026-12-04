@@ -27,6 +27,11 @@
 
 ## 支持平台与发布规则
 
+维护脚本使用 Python 3.11+ 标准库，无需 pip、uv 或虚拟环境。
+**下载运行发布二进制和安装 Android APK 不需要 Python**；Docker 原生命令的 Python 只在构建镜像中安装。
+`ci/public.py` 与 `build_script/build.py` 完全独立于私有主项目。
+
+
 各游戏 crate 仍可单独编译测试；部署时推荐使用统一入口和独立 P2P 服务：
 
 - `ws_server`（斗地主、沈阳麻将、德州、拖拉机、升级、西洋骨牌、谁是地主、娘娘升级）
@@ -36,7 +41,7 @@
 
 | 目标平台 | 编译方式 | 公开 release |
 | --- | --- | --- |
-| Linux x86_64 musl | `build_script/build_all.sh` | 是，发布 `ws_server` 和 `p2p` 两个静态可执行文件 |
+| Linux x86_64 musl | `python3 build_script/build.py server` | 是，发布 `ws_server` 和 `p2p` 两个静态可执行文件 |
 | Windows x86_64 | 使用 `Dockerfile.windows` 交叉编译 GNU 版，或按本文 PowerShell 命令编译 MSVC 版 | 否 |
 | Android APK | 使用 Gradle 或 `Dockerfile.android` 自行编译 | 否 |
 | ARM64 Linux musl | 使用交叉工具链或 `Dockerfile.arm64` 自行编译 | 否 |
@@ -45,16 +50,16 @@
 `linux/amd64` 是为了让 Android SDK 与交叉编译器使用一致的容器架构；Apple Silicon
 会通过 Docker Desktop 的 amd64 模拟运行，因此首次构建会比 Intel/AMD 主机慢。
 
-`build_script/build_all.sh` 和 `build_script/build_in_docker.sh` 只负责正式发布的
+`python3 build_script/build.py server` 和 `python3 build_script/build.py docker` 只负责正式发布的
 两个 Linux x86_64 musl server，不构建 APK、Windows 或 ARM Linux 产物。
 
 独立检出开源仓库后，手动运行 Cargo 或 Gradle 命令前先准备不包含私有实现的依赖边界：
 
 ```sh
-./ci/prepare-public-build.sh
+python3 ci/public.py prepare
 ```
 
-Windows 用户可在 Git Bash 中执行 `bash ci/prepare-public-build.sh`。
+Windows 用户可执行 `py -3 ci/public.py prepare`，不要求 Git Bash 或符号链接权限。
 在完整 `lan_game` 仓库中构建时，脚本会直接使用已有的真实 sibling crate。
 
 ## 运行 Rust WS 服务
@@ -281,7 +286,7 @@ rustup target add x86_64-unknown-linux-musl
 在 `ws` 根目录构建两个发布文件：
 
 ```sh
-./build_script/build_all.sh
+python3 build_script/build.py server
 ```
 
 产物位置：
@@ -294,8 +299,17 @@ build_script/output/p2p
 不想在主机安装 Rust 和 musl 工具链时，可用 Docker 构建相同的两个文件：
 
 ```sh
-./build_script/build_in_docker.sh
+python3 build_script/build.py docker
 ```
+
+宿主只有 Docker 时也可直接执行：
+
+```sh
+mkdir -p build_script/output
+docker build --platform linux/amd64 -t lan-game-ws-builder -f build_script/Dockerfile .
+docker run --rm --platform linux/amd64 -v "$PWD/build_script/output:/workspace/build_script/output" lan-game-ws-builder
+```
+
 
 #### macOS 交叉编译 Linux musl
 
@@ -317,7 +331,7 @@ which x86_64-linux-musl-cc
 
 ```sh
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc \
-./build_script/build_all.sh
+python3 build_script/build.py server
 ```
 
 也可以写进本机 `~/.cargo/config.toml`，这样以后不用每次传环境变量：
@@ -327,7 +341,7 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc \
 linker = "x86_64-linux-musl-gcc"
 ```
 
-也可用 `./build_script/install_deps_mac.sh` 安装这套 x86_64 Linux 发布工具链。
+也可用 `python3 build_script/build.py deps-macos` 安装这套 x86_64 Linux 发布工具链。
 
 ### Android APK（用户自行编译）
 
@@ -467,7 +481,7 @@ UDP 49160-49200；公网部署还要配置路由器端口映射。
 ```text
 推荐 release 产物：Linux x86_64 musl 静态单文件。
 release 包范围：`ws_server`、`p2p`。
-build_all.sh 和 build_in_docker.sh 只生成上述两个 Linux x86_64 文件。
+`build.py server` 和 `build.py docker` 只生成上述两个 Linux x86_64 文件。
 Android APK、ARM64 Linux musl 与 Windows GNU 可以使用独立 Dockerfile，但只能由用户按文档自行构建，不进入 release。
 Windows 不作为推荐运行环境；Docker 交叉编译使用 x86_64-pc-windows-gnu，本机编译使用 x86_64-pc-windows-msvc + crt-static，并提醒防火墙、杀毒软件、端口开放和执行策略需要额外处理。
 ```

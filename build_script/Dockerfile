@@ -12,6 +12,7 @@ RUN apt-get update \
         ca-certificates \
         curl \
         musl-tools \
+        python3 \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
@@ -22,7 +23,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 WORKDIR /workspace
 COPY . .
 
-RUN /workspace/ci/prepare-public-build.sh \
-    && chmod +x /workspace/build_script/build_all.sh
+RUN python3 /workspace/ci/public.py prepare \
+    && python3 --version
 
-ENTRYPOINT ["/workspace/build_script/build_all.sh"]
+ENTRYPOINT ["python3", "/workspace/build_script/build.py", "server"]

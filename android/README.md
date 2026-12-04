@@ -48,10 +48,12 @@ cargo install cargo-ndk --version 4.1.2 --locked
 如果这是独立检出的 `game_ws` 仓库，先在 `ws` 根目录运行：
 
 ```sh
-./ci/prepare-public-build.sh
+python3 ci/public.py prepare
 ```
 
-Windows 用户可在 Git Bash 中执行 `bash ci/prepare-public-build.sh`。完整 `lan_game`
+仅源码构建维护工具需要 Python 3.11+；生成的 APK 和 Rust 服务运行时均不依赖 Python。
+
+Windows 用户可执行 `py -3 ci/public.py prepare`，无须 Git Bash。完整 `lan_game`
 仓库已经有真实 sibling crate，不需要创建 fixture。
 
 ## 选择 server
@@ -158,6 +160,6 @@ Docker 会缓存 JDK、SDK、NDK 和 Rust 工具链。编译全部 7 个 APK 时
 
 ## 发布规则
 
-Android APK 仅供用户自行构建，不进入官方 release。`build_script/build_all.sh` 和
-`build_script/build_in_docker.sh` 只生成统一的 `ws_server` 与独立 `p2p` 两个 Linux x86_64 musl server；
+Android APK 仅供用户自行构建，不进入官方 release。`python3 build_script/build.py server` 和
+`python3 build_script/build.py docker` 只生成统一的 `ws_server` 与独立 `p2p` 两个 Linux x86_64 musl server；
 `Dockerfile.android` 只在用户执行本文命令时构建所选 APK。

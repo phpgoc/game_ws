@@ -1,10 +1,19 @@
-FROM ghcr.io/rust-cross/rust-musl-cross:aarch64-musl AS builder
+FROM python:3.11-slim-bookworm AS public-source
 
 WORKDIR /workspace
 COPY . .
+RUN python3 ci/public.py prepare
 
-RUN ./ci/prepare-public-build.sh \
-    && cargo build \
+# cross 镜像的系统 Python 版本可能低于 3.11；边界准备在独立 Python 构建阶段完成。
+FROM ghcr.io/rust-cross/rust-musl-cross:aarch64-musl AS builder
+
+WORKDIR /workspace
+COPY --from=public-source /workspace/ /workspace/
+COPY --from=public-source /workspace/.github/fixtures/data/ /data/
+COPY --from=public-source /workspace/.github/fixtures/runtime_common/ /runtime_common/
+COPY --from=public-source /workspace/.github/fixtures/ai/ /ai/
+
+RUN cargo build \
         --release \
         --target aarch64-unknown-linux-musl \
         --manifest-path Cargo.toml \
