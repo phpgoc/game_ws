@@ -51,6 +51,7 @@ const ACCEPT_RETRY_MIN_DELAY: Duration = Duration::from_millis(100);
 const ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+mod heartbeat;
 mod inbound_queue;
 mod lifecycle;
 mod listener;
@@ -590,15 +591,7 @@ async fn handle_connection(
         }
         let _ = reader_disconnect.send(true);
     });
-    let heartbeat = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(heartbeat_interval);
-        loop {
-            ticker.tick().await;
-            if heartbeat_tx.send(Message::Ping(Vec::new().into())).is_err() {
-                break;
-            }
-        }
-    });
+    let heartbeat = tokio::spawn(heartbeat::run(heartbeat_tx, heartbeat_interval));
     let mut tasks = ConnectionTasks {
         reader,
         writer,
