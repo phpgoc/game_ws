@@ -59,15 +59,11 @@ impl ShenyangMahjongGameHandler {
         {
             let mut state = loop_state.lock().unwrap();
             if state.phase != ShenyangMahjongPhase::Play
+                || state.is_away(position)
+                || state.is_ai_controlled_position(position)
+                || state.is_disconnected(position)
                 || !state.accepts_action_context(session_id, payload.action_context.as_ref())
             {
-                return room_service.error_response(
-                    session_id,
-                    Routes::PLAY as i32,
-                    WsResponseCode::NO_PERMISSION,
-                );
-            }
-            if state.is_away(position) {
                 return room_service.error_response(
                     session_id,
                     Routes::PLAY as i32,
@@ -671,3 +667,7 @@ mod coverage_tests;
 #[cfg(test)]
 #[path = "handler/pruning_tests.rs"]
 mod pruning_tests;
+
+#[cfg(test)]
+#[path = "handler/manual_control_tests.rs"]
+mod manual_control_tests;
