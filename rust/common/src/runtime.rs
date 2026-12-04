@@ -58,6 +58,7 @@ mod listener;
 mod message_queue;
 mod outbound;
 mod shutdown;
+mod transport;
 pub use listener::GameRegistryListener;
 use outbound::write_messages;
 pub use shutdown::RuntimeShutdownSignal;
@@ -543,55 +544,63 @@ async fn handle_connection(
         .await
         .insert(session_id, session_sender.clone());
 
-    let writer = tokio::spawn(write_messages(sink, rx, writer_disconnect, WRITE_TIMEOUT));
+    let writer = transport::spawn(
+        write_messages(sink, rx, writer_disconnect, WRITE_TIMEOUT),
+        session_sender.disconnect.clone(),
+    );
     // 持续读取传输层，避免异步鉴权期间漏掉 Close / EOF；应用请求仍由主循环
     // 顺序执行，有界队列和读取侧限流防止等待上游时无限缓存请求。
-    let reader = tokio::spawn(async move {
-        let mut rate_limiter = MessageRateLimiter::new();
-        loop {
-            let frame = match tokio::time::timeout(idle_timeout, source.next()).await {
-                Ok(Some(Ok(frame))) => frame,
-                Ok(Some(Err(error))) => {
-                    debug!(session_id, peer = %peer, ?error, "connection reset, treating as disconnect");
-                    break;
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    debug!(session_id, peer = %peer, "idle timeout, closing connection");
-                    break;
-                }
-            };
-            if !rate_limiter.allow() {
-                warn!(
-                    target: "lan_game_security", session_id, peer = %peer,
-                    "inbound message rate limit exceeded"
-                );
-                let _ = reader_sender.send(Message::Close(Some(CloseFrame {
-                    code: CloseCode::Policy,
-                    reason: "message rate limit exceeded".into(),
-                })));
-                break;
-            }
-            match frame {
-                Message::Close(_) => break,
-                Message::Ping(_) | Message::Pong(_) => continue,
-                _ => {}
-            }
-            if let Err(error) = incoming_tx.try_send(frame) {
-                let reason = match error {
-                    inbound_queue::SendError::Full => "full",
-                    inbound_queue::SendError::Closed => "closed",
+    let reader = transport::spawn(
+        async move {
+            let mut rate_limiter = MessageRateLimiter::new();
+            loop {
+                let frame = match tokio::time::timeout(idle_timeout, source.next()).await {
+                    Ok(Some(Ok(frame))) => frame,
+                    Ok(Some(Err(error))) => {
+                        debug!(session_id, peer = %peer, ?error, "connection reset, treating as disconnect");
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        debug!(session_id, peer = %peer, "idle timeout, closing connection");
+                        break;
+                    }
                 };
-                warn!(
-                    target: "lan_game_security", session_id, peer = %peer, reason,
-                    "inbound request queue rejected frame"
-                );
-                break;
+                if !rate_limiter.allow() {
+                    warn!(
+                        target: "lan_game_security", session_id, peer = %peer,
+                        "inbound message rate limit exceeded"
+                    );
+                    let _ = reader_sender.send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Policy,
+                        reason: "message rate limit exceeded".into(),
+                    })));
+                    break;
+                }
+                match frame {
+                    Message::Close(_) => break,
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    _ => {}
+                }
+                if let Err(error) = incoming_tx.try_send(frame) {
+                    let reason = match error {
+                        inbound_queue::SendError::Full => "full",
+                        inbound_queue::SendError::Closed => "closed",
+                    };
+                    warn!(
+                        target: "lan_game_security", session_id, peer = %peer, reason,
+                        "inbound request queue rejected frame"
+                    );
+                    break;
+                }
             }
-        }
-        let _ = reader_disconnect.send(true);
-    });
-    let heartbeat = tokio::spawn(heartbeat::run(heartbeat_tx, heartbeat_interval));
+        },
+        reader_disconnect,
+    );
+    let heartbeat = transport::spawn(
+        heartbeat::run(heartbeat_tx, heartbeat_interval),
+        session_sender.disconnect.clone(),
+    );
     let mut tasks = ConnectionTasks {
         reader,
         writer,
