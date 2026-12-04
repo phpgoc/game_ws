@@ -12,6 +12,86 @@ fn room(key: &str) -> RoomService {
 }
 
 #[tokio::test]
+async fn authorized_roster_preserves_disconnected_humans_and_excludes_ai_for_every_official_game() {
+    for (game, seats) in [
+        (GameId::LANDLORD, 3),
+        (GameId::SHENYANG_MAHJONG, 4),
+        (GameId::TRACTOR, 4),
+        (GameId::UPGRADE, 4),
+        (GameId::DOMINOES, 4),
+        (GameId::WHO_IS_LANDLORD, 3),
+        (GameId::NIANGNIANG, 4),
+        (GameId::NIANGNIANG, 6),
+    ] {
+        let mut service = RoomService::with_ai_players_enabled(true);
+        let key = format!("bound-roster-{}-{seats}", game as i32);
+        let humans = seats - 1;
+        let mut expected_ids = HashMap::new();
+        for position in 0..humans {
+            let user_id = 100 - position as i32;
+            let session = position as u64 + 1;
+            let joined = service
+                .handle_common_request_with_game_identity(
+                    session,
+                    &WsRequest {
+                        route: Routes::JOIN as i32,
+                        data: json!({
+                            "name": format!("player-{position}"),
+                            "password": key,
+                            "game_id": game as i32,
+                            "session_id": format!("expired-after-join-{position}"),
+                        }),
+                    },
+                    |id| id == game,
+                    Some(user_id),
+                    || (GameSettings::new(1, seats), HashMap::new()),
+                )
+                .unwrap();
+            assert!(has_response(&joined, Routes::JOIN, WsResponseCode::JOINED));
+            expected_ids.insert(position, user_id);
+        }
+        let added = service
+            .handle_common_request(
+                1,
+                &WsRequest {
+                    route: Routes::ADD_AI as i32,
+                    data: json!({"count": 1}),
+                },
+                game,
+                || (GameSettings::new(1, seats), HashMap::new()),
+            )
+            .unwrap();
+        assert!(has_response(&added, Routes::ADD_AI, WsResponseCode::OK));
+        service.disconnect(humans as u64);
+        assert_eq!(service.room_members(&key).len(), seats);
+        let common = service.room_common_state(&key).unwrap();
+        assert!(common.lock().unwrap().is_disconnected(humans - 1));
+        let expected_users = (0..humans)
+            .map(|position| expected_ids[&position])
+            .collect::<Vec<_>>();
+        let (finished, finalizer) = tokio::sync::oneshot::channel();
+        service.spawn_room_official_match_for_players(
+            &key,
+            move |owner, users, _| async move {
+                assert_eq!(owner, 100);
+                assert_eq!(users, expected_users);
+                Ok::<_, anyhow::Error>(Some(101))
+            },
+            move |id| async move {
+                finished.send(id).unwrap();
+            },
+        );
+        let handle = service.room_official_match(&key).unwrap();
+        let (tasks, failures) = service.close_runtime_tasks();
+        assert!(failures.is_empty());
+        assert_eq!(crate::official::drain_official_tasks(tasks).await, 0);
+        let info = handle.wait().await.unwrap();
+        assert_eq!(info.user_ids_by_position, expected_ids, "{game:?}/{seats}");
+        assert_eq!(info.id, finalizer.await.unwrap());
+    }
+}
+
+#[tokio::test]
 async fn creation_future_constructor_runs_on_the_worker_instead_of_inline() {
     let service = Arc::new(tokio::sync::Mutex::new(room("deferred")));
     let calls = Arc::new(AtomicUsize::new(0));

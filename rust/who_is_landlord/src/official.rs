@@ -35,51 +35,24 @@ pub async fn authorize_join(session_id: String) -> ws_common::JoinAuthorization 
 
 #[cfg(feature = "official")]
 pub fn create_match(room_service: &mut RoomService, room_key: &str) {
-    use std::collections::HashMap;
-
     use share_type_public::GameId;
 
-    room_service.spawn_room_official_match(room_key, move |sessions, password| async move {
-        let mut user_ids = Vec::with_capacity(sessions.len());
-        let mut user_ids_by_position = HashMap::new();
-        for player in sessions {
-            match data::service::cache::get_session(&player.session_id).await {
-                Ok(user) => {
-                    user_ids.push(user.id);
-                    user_ids_by_position.insert(player.position, user.id);
-                }
-                Err(error @ data::error::DataError::NotFound(_)) => {
-                    ws_common::dlog!(
-                        ws_common::tracing::Level::WARN,
-                        "[who_is_landlord][official] skip match stats: invalid session at position {}: {}",
-                        player.position,
-                        error
-                    );
-                    return Ok(None);
-                }
-                Err(error) => {
-                    return Err(anyhow::Error::from(error).context("who_is_landlord match session lookup"));
-                }
-            }
-        }
-
-        let Some(own_user_id) = user_ids_by_position
-            .get(&0)
-            .copied()
-            .or(user_ids.first().copied()) else {
-            return Ok(None);
-        };
-        data::service::game_match::create(data::input::GameMatchCreateInput {
-            own_user_id,
-            game_id: GameId::WHO_IS_LANDLORD,
-            password,
-            user_ids,
-        })
-        .await
-        .map(|created| Some((created.game_match.id, user_ids_by_position)))
-        .map_err(anyhow::Error::from)
-        .map_err(|error| error.context("who_is_landlord match creation"))
-    }, data::service::game_match::finish);
+    room_service.spawn_room_official_match_for_players(
+        room_key,
+        |own_user_id, user_ids, password| async move {
+            data::service::game_match::create(data::input::GameMatchCreateInput {
+                own_user_id,
+                game_id: GameId::WHO_IS_LANDLORD,
+                password,
+                user_ids,
+            })
+            .await
+            .map(|created| Some(created.game_match.id))
+            .map_err(anyhow::Error::from)
+            .map_err(|error| error.context("who_is_landlord match creation"))
+        },
+        data::service::game_match::finish,
+    );
 }
 
 #[cfg(not(feature = "official"))]
