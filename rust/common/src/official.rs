@@ -12,6 +12,12 @@ pub(crate) struct OfficialTasks(Arc<std::sync::Mutex<OfficialTaskState>>);
 struct OfficialTaskState {
     closed: bool,
     tasks: tokio::task::JoinSet<()>,
+    failed_tasks: usize,
+}
+
+pub(crate) struct OfficialTaskDrain {
+    tasks: tokio::task::JoinSet<()>,
+    failed_tasks: usize,
 }
 
 impl OfficialTasks {
@@ -26,29 +32,35 @@ impl OfficialTasks {
             return false;
         }
         while let Some(result) = state.tasks.try_join_next() {
-            log_task_result(result);
+            count_task_failure(result, &mut state.failed_tasks);
         }
         state.tasks.spawn_on(future, runtime);
         true
     }
 
-    pub(crate) fn close(&self) -> tokio::task::JoinSet<()> {
+    pub(crate) fn close(&self) -> OfficialTaskDrain {
         let mut state = self.0.lock().unwrap();
         state.closed = true;
-        std::mem::take(&mut state.tasks)
+        OfficialTaskDrain {
+            tasks: std::mem::take(&mut state.tasks),
+            // 已回收的异常也要计入停服结果，不必保留每条错误。
+            failed_tasks: std::mem::take(&mut state.failed_tasks),
+        }
     }
 }
 
-fn log_task_result(result: Result<(), tokio::task::JoinError>) {
+fn count_task_failure(result: Result<(), tokio::task::JoinError>, failed_tasks: &mut usize) {
     if let Err(error) = result {
+        *failed_tasks = failed_tasks.saturating_add(1);
         tracing::error!(%error, "official background task failed");
     }
 }
 
-pub(crate) async fn drain_official_tasks(mut tasks: tokio::task::JoinSet<()>) {
-    while let Some(result) = tasks.join_next().await {
-        log_task_result(result);
+pub(crate) async fn drain_official_tasks(mut drain: OfficialTaskDrain) -> usize {
+    while let Some(result) = drain.tasks.join_next().await {
+        count_task_failure(result, &mut drain.failed_tasks);
     }
+    drain.failed_tasks
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

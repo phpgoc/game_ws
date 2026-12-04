@@ -109,10 +109,18 @@ async fn creation_constructor_panic_keeps_joined_websocket_and_other_rooms_usabl
         .unwrap();
     assert_eq!(handle.wait().await.unwrap().id, 202);
     stop.stop();
-    tokio::time::timeout(Duration::from_secs(2), task)
+    let result = tokio::time::timeout(Duration::from_secs(2), task)
         .await
         .unwrap()
-        .unwrap()
         .unwrap();
+    let error = result
+        .err()
+        .expect("shutdown must report failed match creation");
+    assert!(
+        error
+            .to_string()
+            .contains("1 official background task(s) failed"),
+        "{error:#}"
+    );
     assert_eq!(stats.client_count().await, 0);
 }

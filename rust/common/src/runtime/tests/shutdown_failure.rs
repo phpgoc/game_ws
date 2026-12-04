@@ -135,6 +135,103 @@ async fn stop_callback_panic_does_not_skip_other_games_or_official_drain() {
 }
 
 #[tokio::test]
+async fn official_task_failures_before_and_during_shutdown_are_reported_after_drain() {
+    use std::time::Duration;
+
+    let mut registry = super::super::GameRegistry::new();
+    registry
+        .register(ShutdownHandler(GameId::LANDLORD))
+        .unwrap();
+    registry
+        .register(ShutdownHandler(GameId::DOMINOES))
+        .unwrap();
+    let handles = [GameId::LANDLORD, GameId::DOMINOES].map(|game| {
+        registry
+            .slot_for_game_id(game)
+            .unwrap()
+            .room_service
+            .clone()
+    });
+    let first = {
+        let mut room = handles[0].lock().await;
+        add_room(&mut room, GameId::LANDLORD, "first");
+        room.set_room_official_match("first", 101, HashMap::new());
+        room.room_official_match("first").unwrap()
+    };
+    let (panic_started, panicking) = oneshot::channel();
+    assert!(first.spawn_settlement(move |_| async move {
+        panic_started.send(()).unwrap();
+        panic!("early settlement failure");
+    }));
+    // On this single-threaded runtime the failed worker has returned before
+    // this test resumes, so accepting another task reaps that failure.
+    panicking.await.unwrap();
+    let (release, pending) = oneshot::channel();
+    let (settled, settlement) = oneshot::channel();
+    assert!(first.spawn_settlement(move |_| async move {
+        pending.await.unwrap();
+        settled.send(()).unwrap();
+    }));
+    let (finalizer_started, finalizing) = oneshot::channel();
+    {
+        let mut room = handles[1].lock().await;
+        add_room(&mut room, GameId::DOMINOES, "second");
+        room.spawn_room_official_match(
+            "second",
+            |_, _| async { Some((102, HashMap::new())) },
+            move |_| async move {
+                finalizer_started.send(()).unwrap();
+                panic!("finalization failure during shutdown");
+            },
+        );
+    }
+
+    let (stop, signal) = runtime_stop_channel();
+    let (ready, listening) = std::sync::mpsc::sync_channel(1);
+    let mut task = tokio::spawn(crate::run_multi_game_runtime_until_stopped_with_ready(
+        RuntimeConfig {
+            service_name: "official-task-failure",
+            listen_addr: "127.0.0.1:0".into(),
+            idle_timeout: Duration::from_secs(60),
+            heartbeat_interval: Duration::from_secs(60),
+        },
+        registry,
+        signal,
+        ready,
+    ));
+    let stats = tokio::task::spawn_blocking(move || {
+        listening.recv_timeout(Duration::from_secs(2)).unwrap()
+    })
+    .await
+    .unwrap();
+    stop.stop();
+    tokio::time::timeout(Duration::from_secs(2), finalizing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !task.is_finished(),
+        "unrelated accepted work is still pending"
+    );
+    release.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), &mut task)
+        .await
+        .unwrap()
+        .unwrap();
+    let error = result
+        .err()
+        .expect("stopping with two failed official tasks must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("2 official background task(s) failed"),
+        "{error:#}"
+    );
+    settlement.await.unwrap();
+    assert!(TcpStream::connect(stats.listen_addr()).await.is_err());
+}
+
+#[tokio::test]
 async fn startup_failure_drains_official_work_before_returning_the_cause() {
     for (context_panics, expected) in [
         (false, "websocket ready receiver is disconnected"),

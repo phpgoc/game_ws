@@ -130,23 +130,32 @@ pub(super) async fn retire_failed_join(
 
 pub(super) async fn close_games(registry: &GameRegistry) -> anyhow::Result<()> {
     let mut official_tasks = Vec::with_capacity(registry.slots.len());
-    let mut failures = Vec::new();
+    let mut failed_rooms = Vec::new();
     for slot in &registry.slots {
-        let (tasks, failed_rooms) = slot.room_service.lock().await.close_runtime_tasks();
+        let (tasks, rooms) = slot.room_service.lock().await.close_runtime_tasks();
         official_tasks.push(tasks);
-        failures.extend(failed_rooms);
+        failed_rooms.extend(rooms);
     }
-    futures_util::future::join_all(
+    let failed_tasks = futures_util::future::join_all(
         official_tasks
             .into_iter()
             .map(crate::official::drain_official_tasks),
     )
-    .await;
-    anyhow::ensure!(
-        failures.is_empty(),
-        "game stop callback panicked in rooms: {}",
-        failures.join(", ")
-    );
+    .await
+    .into_iter()
+    .fold(0_usize, usize::saturating_add);
+
+    let mut failures = Vec::new();
+    if !failed_rooms.is_empty() {
+        failures.push(format!(
+            "game stop callback panicked in rooms: {}",
+            failed_rooms.join(", ")
+        ));
+    }
+    if failed_tasks != 0 {
+        failures.push(format!("{failed_tasks} official background task(s) failed"));
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
     Ok(())
 }
 
