@@ -1,3 +1,4 @@
+use anyhow::Context;
 use std::{
     collections::HashMap,
     future::Future,
@@ -11,12 +12,12 @@ pub(crate) struct OfficialTasks(Arc<std::sync::Mutex<OfficialTaskState>>);
 #[derive(Debug, Default)]
 struct OfficialTaskState {
     closed: bool,
-    tasks: tokio::task::JoinSet<()>,
+    tasks: tokio::task::JoinSet<anyhow::Result<()>>,
     failed_tasks: usize,
 }
 
 pub(crate) struct OfficialTaskDrain {
-    tasks: tokio::task::JoinSet<()>,
+    tasks: tokio::task::JoinSet<anyhow::Result<()>>,
     failed_tasks: usize,
 }
 
@@ -24,7 +25,7 @@ impl OfficialTasks {
     pub(crate) fn spawn(
         &self,
         runtime: &tokio::runtime::Handle,
-        future: impl Future<Output = ()> + Send + 'static,
+        future: impl Future<Output = anyhow::Result<()>> + Send + 'static,
     ) -> bool {
         let mut state = self.0.lock().unwrap();
         if state.closed {
@@ -49,11 +50,17 @@ impl OfficialTasks {
     }
 }
 
-fn count_task_failure(result: Result<(), tokio::task::JoinError>, failed_tasks: &mut usize) {
-    if let Err(error) = result {
-        *failed_tasks = failed_tasks.saturating_add(1);
-        tracing::error!(%error, "official background task failed");
-    }
+fn count_task_failure(
+    result: Result<anyhow::Result<()>, tokio::task::JoinError>,
+    failed_tasks: &mut usize,
+) {
+    let error = match result {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => error,
+        Err(error) => error.into(),
+    };
+    *failed_tasks = failed_tasks.saturating_add(1);
+    tracing::error!(error = %format_args!("{error:#}"), "official background task failed");
 }
 
 pub(crate) async fn drain_official_tasks(mut drain: OfficialTaskDrain) -> usize {
@@ -61,6 +68,23 @@ pub(crate) async fn drain_official_tasks(mut drain: OfficialTaskDrain) -> usize 
         count_task_failure(result, &mut drain.failed_tasks);
     }
     drain.failed_tasks
+}
+
+/// 收尾回调可返回数据库错误；无需持久化的回调仍可以返回 `()`。
+pub trait OfficialFinalizerOutput {
+    fn into_result(self) -> anyhow::Result<()>;
+}
+
+impl OfficialFinalizerOutput for () {
+    fn into_result(self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+impl<E: Into<anyhow::Error>> OfficialFinalizerOutput for Result<(), E> {
+    fn into_result(self) -> anyhow::Result<()> {
+        self.map_err(Into::into)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,12 +116,16 @@ pub struct OfficialMatchHandle {
 }
 
 impl OfficialMatchHandle {
-    pub(crate) fn spawn<End: Future<Output = ()> + Send + 'static>(
+    pub(crate) fn spawn<End, Output>(
         runtime: &tokio::runtime::Handle,
         tasks: OfficialTasks,
         create: impl Future<Output = Option<(i32, HashMap<usize, i32>)>> + Send + 'static,
         finish: impl FnOnce(i32) -> End + Send + 'static,
-    ) -> Option<Self> {
+    ) -> Option<Self>
+    where
+        End: Future<Output = Output> + Send + 'static,
+        Output: OfficialFinalizerOutput,
+    {
         let (complete, result) = watch::channel(None);
         let (finished, mut ending) = watch::channel(false);
         if !tasks.spawn(runtime, async move {
@@ -112,8 +140,12 @@ impl OfficialMatchHandle {
                         break;
                     }
                 }
-                finish(id).await;
+                finish(id)
+                    .await
+                    .into_result()
+                    .with_context(|| format!("finish official match {id}"))?;
             }
+            Ok(())
         }) {
             return None;
         }
@@ -153,7 +185,10 @@ impl OfficialMatchHandle {
             return false;
         };
         let handle = self.clone();
-        OfficialTasks(tasks).spawn(&runtime, async move { settlement(handle).await })
+        OfficialTasks(tasks).spawn(&runtime, async move {
+            settlement(handle).await;
+            Ok(())
+        })
     }
 
     /// 结束信号属于这场比赛；重复清理、延迟创建和同名新房间都不会改写目标。

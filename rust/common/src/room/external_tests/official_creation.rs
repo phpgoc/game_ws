@@ -60,7 +60,7 @@ async fn creation_future_constructor_runs_on_the_worker_instead_of_inline() {
 async fn creation_constructor_panic_is_isolated_and_wakes_waiters_without_breaking_other_matches() {
     let mut service = room("panic");
     let accepted = catch_unwind(AssertUnwindSafe(|| {
-        service.spawn_room_official_match(
+        service.spawn_room_official_match::<_, _, _, ()>(
             "panic",
             |_, _| -> std::future::Ready<Option<(i32, HashMap<usize, i32>)>> {
                 panic!("injected match creation constructor panic");
@@ -121,7 +121,7 @@ async fn repeated_creation_is_rejected_before_either_constructor_is_polled() {
         },
         |_| async {},
     );
-    service.spawn_room_official_match(
+    service.spawn_room_official_match::<_, _, _, ()>(
         "once",
         |_, _| -> std::future::Ready<Option<(i32, HashMap<usize, i32>)>> {
             panic!("duplicate constructor must not run");

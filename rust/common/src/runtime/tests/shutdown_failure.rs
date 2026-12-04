@@ -176,7 +176,7 @@ async fn official_task_failures_before_and_during_shutdown_are_reported_after_dr
     {
         let mut room = handles[1].lock().await;
         add_room(&mut room, GameId::DOMINOES, "second");
-        room.spawn_room_official_match(
+        room.spawn_room_official_match::<_, _, _, ()>(
             "second",
             |_, _| async { Some((102, HashMap::new())) },
             move |_| async move {

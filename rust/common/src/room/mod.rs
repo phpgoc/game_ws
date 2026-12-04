@@ -1984,14 +1984,15 @@ impl RoomService {
 
     /// 在房间锁外查询缓存和创建数据库记录；每场只派发一次，包括创建尚未完成时。
     /// 回调构造 Future 也在已接受的后台任务中执行；拒绝时不调用回调、不保存比赛句柄。
-    pub fn spawn_room_official_match<F, Fut, End>(
+    pub fn spawn_room_official_match<F, Fut, End, Output>(
         &mut self,
         room_key: &str,
         create: F,
         finish: impl FnOnce(i32) -> End + Send + 'static,
     ) where
         F: FnOnce(Vec<OfficialPlayerSession>, String) -> Fut + Send + 'static,
-        End: std::future::Future<Output = ()> + Send + 'static,
+        End: std::future::Future<Output = Output> + Send + 'static,
+        Output: crate::OfficialFinalizerOutput,
         Fut: std::future::Future<Output = Option<(i32, HashMap<usize, i32>)>> + Send + 'static,
     {
         if self.room_official_match(room_key).is_some() {
@@ -2010,7 +2011,7 @@ impl RoomService {
     }
 
     /// 以开局时已授权的真人座位绑定建局。断线保留的座位仍属于本场参与者。
-    pub fn spawn_room_official_match_for_players<F, Fut, End>(
+    pub fn spawn_room_official_match_for_players<F, Fut, End, Output>(
         &mut self,
         room_key: &str,
         create: F,
@@ -2018,7 +2019,8 @@ impl RoomService {
     ) where
         F: FnOnce(i32, Vec<i32>, String) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Option<i32>> + Send + 'static,
-        End: std::future::Future<Output = ()> + Send + 'static,
+        End: std::future::Future<Output = Output> + Send + 'static,
+        Output: crate::OfficialFinalizerOutput,
     {
         let Some(entry) = self.rooms.get(room_key) else {
             return;
@@ -2075,13 +2077,14 @@ impl RoomService {
         );
     }
 
-    fn spawn_official_match_task<End>(
+    fn spawn_official_match_task<End, Output>(
         &mut self,
         room_key: &str,
         create: impl std::future::Future<Output = Option<(i32, HashMap<usize, i32>)>> + Send + 'static,
         finish: impl FnOnce(i32) -> End + Send + 'static,
     ) where
-        End: std::future::Future<Output = ()> + Send + 'static,
+        End: std::future::Future<Output = Output> + Send + 'static,
+        Output: crate::OfficialFinalizerOutput,
     {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
