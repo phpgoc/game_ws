@@ -102,12 +102,13 @@ impl UpgradeGameHandler {
         (running && Arc::ptr_eq(&state_common, &room_common)).then_some(state)
     }
 
-    /// A human seat that is away or currently AI-controlled must not race the
-    /// game loop by sending a stale manual action. `BACK` clears these flags.
+    /// Manual requests must not race automatic control or a disconnected seat.
+    /// BACK restores an away human; a disconnected human must rejoin.
     fn human_action_allowed(state: &UpgradeStateHandle, position: usize) -> bool {
         let state = state.lock().unwrap();
         let base = state.base.lock().unwrap();
         !base.is_away(position)
+            && !base.is_disconnected(position)
             && !base.is_ai_position(position)
             && !base.is_ai_takeover_position(position)
     }
@@ -663,3 +664,7 @@ mod tests;
 #[cfg(test)]
 #[path = "game/coverage_tests.rs"]
 mod coverage_tests;
+
+#[cfg(test)]
+#[path = "game/manual_control_tests.rs"]
+mod manual_control_tests;
