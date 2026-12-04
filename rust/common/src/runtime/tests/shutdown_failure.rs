@@ -134,6 +134,116 @@ async fn stop_callback_panic_does_not_skip_other_games_or_official_drain() {
     assert_eq!(stats.client_count().await, 0);
 }
 
+#[tokio::test]
+async fn startup_failure_drains_official_work_before_returning_the_cause() {
+    for (context_panics, expected) in [
+        (false, "websocket ready receiver is disconnected"),
+        (true, "game context initialization panicked"),
+    ] {
+        let mut registry = super::super::GameRegistry::new();
+        registry
+            .register(ShutdownHandler(GameId::LANDLORD))
+            .unwrap();
+        if context_panics {
+            registry.register(ContextPanicsHandler).unwrap();
+        }
+        let room = registry
+            .slot_for_game_id(GameId::LANDLORD)
+            .unwrap()
+            .room_service
+            .clone();
+        let (settlement_started, started) = oneshot::channel();
+        let (release, pending) = oneshot::channel();
+        let (finalized, finished) = oneshot::channel();
+        let common = {
+            let mut room = room.lock().await;
+            add_room(&mut room, GameId::LANDLORD, "starting");
+            room.spawn_room_official_match(
+                "starting",
+                |_, _| async { Some((102, HashMap::new())) },
+                move |id| async move {
+                    let _ = finalized.send(id);
+                },
+            );
+            let handle = room.room_official_match("starting").unwrap();
+            assert!(handle.spawn_settlement(move |handle| async move {
+                assert_eq!(handle.wait().await.unwrap().id, 102);
+                settlement_started.send(()).unwrap();
+                pending.await.unwrap();
+            }));
+            let common = room.room_common_state("starting").unwrap();
+            if context_panics {
+                room.set_room_game_state(
+                    "starting",
+                    Box::new(StopFailure {
+                        common: common.clone(),
+                    }),
+                );
+            }
+            common
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), started)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (_stop, signal) = runtime_stop_channel();
+        let (ready, listening) = std::sync::mpsc::sync_channel(1);
+        let listening = if context_panics {
+            Some(listening)
+        } else {
+            drop(listening);
+            None
+        };
+        let mut task = tokio::spawn(super::super::run_game_registry_runtime_until_stopped_inner(
+            RuntimeConfig {
+                service_name: "startup-failure",
+                listen_addr: address.to_string(),
+                idle_timeout: std::time::Duration::from_secs(60),
+                heartbeat_interval: std::time::Duration::from_secs(60),
+            },
+            registry,
+            signal,
+            Some(ready),
+            Some(listener),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !common.lock().unwrap().stop_requested {
+                assert!(
+                    !task.is_finished(),
+                    "startup returned without stopping the room"
+                );
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("startup failure must stop the room");
+        assert!(
+            !task.is_finished(),
+            "startup must wait for the pending settlement"
+        );
+        let _rebound = TcpListener::bind(address)
+            .await
+            .expect("startup failure must release the listening port before draining");
+        release.send(()).unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
+            .await
+            .unwrap()
+            .unwrap();
+        let error = result.err().expect("startup failure must be returned");
+        assert!(error.to_string().contains(expected), "{error:#}");
+        assert_eq!(finished.await.unwrap(), 102);
+        if let Some(listening) = listening {
+            assert!(matches!(
+                listening.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ));
+        }
+    }
+}
+
 fn add_room(room: &mut RoomService, game: GameId, key: &str) {
     room.handle_common_request(1, &ClientRequest {
         route: share_type_public::Routes::JOIN as i32,
@@ -162,5 +272,29 @@ impl GameHandler for ShutdownHandler {
         _: ClientRequest,
     ) -> Dispatch {
         Dispatch::default()
+    }
+}
+
+struct ContextPanicsHandler;
+impl GameHandler for ContextPanicsHandler {
+    fn game_id(&self) -> GameId {
+        GameId::DOMINOES
+    }
+    fn build_game_state(&self) -> Box<dyn GameState> {
+        ShutdownHandler(GameId::DOMINOES).build_game_state()
+    }
+    fn build_room_settings(&self) -> SettingsBuilderResult {
+        ShutdownHandler(GameId::DOMINOES).build_room_settings()
+    }
+    fn set_context(&mut self, _: super::super::SessionSenders, _: Arc<Mutex<RoomService>>) {
+        panic!("injected startup context failure");
+    }
+    fn handle_game_request(
+        &mut self,
+        _: &mut RoomService,
+        _: SessionId,
+        _: ClientRequest,
+    ) -> Dispatch {
+        panic!("failed startup must not process requests");
     }
 }

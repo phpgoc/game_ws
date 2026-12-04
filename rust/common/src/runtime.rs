@@ -279,13 +279,15 @@ impl GameRegistry {
         Ok(())
     }
 
-    async fn set_context(&self, senders: SessionSenders) {
-        for slot in &self.slots {
-            slot.handler
-                .lock()
-                .await
-                .set_context(Arc::clone(&senders), Arc::clone(&slot.room_service));
+    async fn set_context(&self, senders: SessionSenders) -> anyhow::Result<()> {
+        for (index, slot) in self.slots.iter().enumerate() {
+            let mut handler = slot.handler.lock().await;
+            std::panic::catch_unwind(AssertUnwindSafe(|| {
+                handler.set_context(Arc::clone(&senders), Arc::clone(&slot.room_service));
+            }))
+            .map_err(|_| anyhow::anyhow!("game context initialization panicked in slot {index}"))?;
         }
+        Ok(())
     }
 
     fn slot_for_game_id(&self, game_id: share_type_public::GameId) -> Option<Arc<GameSlot>> {
@@ -1268,15 +1270,7 @@ async fn run_game_registry_runtime(
     let listen_addr = listener
         .local_addr()
         .context("read websocket listen address")?;
-    debug!(
-        service = config.service_name,
-        listen = %format!(" ws://{listen_addr}"),
-        registered_games = registry.slots_by_game_id.len(),
-        "ws server started"
-    );
-
     let senders: SessionSenders = Arc::new(Mutex::new(HashMap::new()));
-    registry.set_context(Arc::clone(&senders)).await;
     let stats = RuntimeStats {
         room_services: registry
             .slots
@@ -1286,18 +1280,37 @@ async fn run_game_registry_runtime(
         senders: Arc::clone(&senders),
         listen_addr,
     };
-    let registry = Arc::new(registry);
-
-    if let Some(ready) = ready {
-        ready.try_send(stats.clone()).map_err(|error| match error {
-            std::sync::mpsc::TrySendError::Full(_) => {
-                anyhow::anyhow!("websocket ready channel is full")
-            }
-            std::sync::mpsc::TrySendError::Disconnected(_) => {
-                anyhow::anyhow!("websocket ready receiver is disconnected")
-            }
-        })?;
+    let startup = async {
+        registry.set_context(Arc::clone(&senders)).await?;
+        if let Some(ready) = ready {
+            ready.try_send(stats.clone()).map_err(|error| match error {
+                std::sync::mpsc::TrySendError::Full(_) => {
+                    anyhow::anyhow!("websocket ready channel is full")
+                }
+                std::sync::mpsc::TrySendError::Disconnected(_) => {
+                    anyhow::anyhow!("websocket ready receiver is disconnected")
+                }
+            })?;
+        }
+        anyhow::Ok(())
     }
+    .await;
+    if let Err(startup_error) = startup {
+        // 初始化回调可能已登记房间和官方任务。先释放端口，再走正常清理，
+        // 避免提前返回给宿主，导致数据库在已登记的结算完成前关闭。
+        drop(listener);
+        if let Err(cleanup_error) = lifecycle::close_games(&registry).await {
+            error!(%startup_error, %cleanup_error, "websocket startup cleanup also failed");
+        }
+        return Err(startup_error);
+    }
+    debug!(
+        service = config.service_name,
+        listen = %format!(" ws://{listen_addr}"),
+        registered_games = registry.slots_by_game_id.len(),
+        "ws server started"
+    );
+    let registry = Arc::new(registry);
 
     let next_session = Arc::new(AtomicU64::new(1));
     let connection_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
