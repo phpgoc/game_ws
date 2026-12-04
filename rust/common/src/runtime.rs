@@ -753,8 +753,7 @@ async fn handle_connection(
                     .normalize_common_request(&mut request);
                 let valid_join = if let Some(join) = parsed_join.as_ref() {
                     let handler = slot.handler.lock().await;
-                    !join.name.is_empty()
-                        && !join.password.is_empty()
+                    crate::room::join_validation::is_valid(join)
                         && handler.accepts_game_id(join.game_id)
                 } else {
                     false
@@ -1639,3 +1638,7 @@ mod tests {
 #[cfg(test)]
 #[path = "runtime/tests.rs"]
 mod external_tests;
+
+#[cfg(test)]
+#[path = "runtime/tests/join_validation.rs"]
+mod join_validation_tests;

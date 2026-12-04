@@ -9,6 +9,7 @@ mod cleanup;
 mod departure;
 mod failure;
 mod initialization;
+pub(crate) mod join_validation;
 mod model;
 mod shutdown;
 
@@ -800,6 +801,7 @@ impl RoomService {
                 WsResponseCode::ERROR_FORMAT,
             );
         };
+        let fields_valid = join_validation::is_valid(&payload);
         let password = payload.password;
         let name = payload.name;
         let request_id = payload.request_id;
@@ -812,15 +814,7 @@ impl RoomService {
                 WsResponseCode::WRONG_GAME,
             );
         }
-        if password.is_empty()
-            || name.is_empty()
-            || password.len() > MAX_ROOM_KEY_BYTES
-            || name.len() > MAX_PLAYER_NAME_BYTES
-            || avatar_url.len() > MAX_AVATAR_URL_BYTES
-            || official_session_id
-                .as_ref()
-                .is_some_and(|value| value.len() > MAX_OFFICIAL_SESSION_ID_BYTES)
-        {
+        if !fields_valid {
             return self.error_response(
                 session_id,
                 Routes::JOIN as i32,
