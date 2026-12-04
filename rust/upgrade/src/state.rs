@@ -12,7 +12,7 @@ use share_type_public::{
     WsUpgradeTrumpDeclaration,
 };
 use upgrade_common::{
-    Card, Rank, ScoreOutcome, ScoreProgression, ScoreSide, Suit, level_rank_path,
+    Card, Rank, RoundCards, ScoreOutcome, ScoreProgression, ScoreSide, Suit, level_rank_path,
     next_four_player_dealer, next_level_rank,
 };
 use ws_common::{CommonGameState, GameState};
@@ -72,6 +72,7 @@ pub struct UpgradeGameState {
     pub last_trick_winner: Option<usize>,
     pub bottom_multiplier: usize,
     pub failed_throws: Vec<FailedThrow>,
+    pub(crate) public_round_cards: Option<Arc<RoundCards>>,
 }
 
 pub type UpgradeStateHandle = Arc<Mutex<UpgradeGameState>>;
@@ -222,6 +223,7 @@ impl UpgradeGameState {
             last_trick_winner: None,
             bottom_multiplier: 1,
             failed_throws: Vec::new(),
+            public_round_cards: None,
         }
     }
 
@@ -274,6 +276,13 @@ impl UpgradeGameState {
         self.declaration = None;
         self.current_trick.clear();
         self.play_history.clear();
+        self.public_round_cards = Some(Arc::new(RoundCards::new(
+            build_upgrade_deck_with_removed_ranks(
+                self.rules.deck_count,
+                self.rules.removed_rank_count,
+            ),
+            [None; 4],
+        )));
         self.trick_index = 0;
         self.collected_scores.clear();
         self.last_trick_winner = None;
@@ -421,6 +430,9 @@ impl UpgradeGameState {
         self.rules.trump_suit = Some(suit);
         self.dealer_position = position;
         self.current_position = position;
+        if let Some(memory) = &mut self.public_round_cards {
+            Arc::make_mut(memory).reveal(position, &declaration.cards);
+        }
         self.declaration = Some(declaration.clone());
         Ok(declaration)
     }
@@ -442,6 +454,17 @@ impl UpgradeGameState {
         remove_cards(hand, &cards)?;
         self.bottom_cards = cards;
         self.buried = true;
+        let counts = std::array::from_fn(|seat| self.hands.get(&seat).map(Vec::len));
+        let memory = self.public_round_cards.get_or_insert_with(|| {
+            Arc::new(RoundCards::new(
+                build_upgrade_deck_with_removed_ranks(
+                    self.rules.deck_count,
+                    self.rules.removed_rank_count,
+                ),
+                counts,
+            ))
+        });
+        Arc::make_mut(memory).finish_bury(position, counts);
         if self.rules.trump_suit.is_some() {
             self.phase = UpgradePhase::Play;
         }
@@ -676,6 +699,32 @@ impl UpgradeGameState {
             });
             let _ = failed;
         }
+        if let Some(memory) = &mut self.public_round_cards {
+            let group_of = |id| {
+                Card::try_from(id)
+                    .ok()
+                    .and_then(|card| combo::card_group(card, rules))
+            };
+            let lead = self.current_trick.first().and_then(|lead| {
+                lead.cards.first().map(|&first| {
+                    let atomic = lead.cards.len() > 1
+                        && Card::try_from(first).is_ok_and(|first| {
+                            lead.cards.iter().all(|&id| {
+                                Card::try_from(id)
+                                    .is_ok_and(|card| card.identity() == first.identity())
+                            })
+                        });
+                    (group_of(first), lead.cards.len(), atomic)
+                })
+            });
+            Arc::make_mut(memory).record_play(
+                position,
+                &played.cards,
+                failed_throw.as_ref().map(|_| attempted_cards.as_slice()),
+                lead,
+                group_of,
+            );
+        }
         self.current_trick.push(played.clone());
         self.play_history.push(played);
         let mut winner = None;
@@ -855,6 +904,7 @@ impl UpgradeGameState {
         self.declaration = None;
         self.current_trick.clear();
         self.play_history.clear();
+        self.public_round_cards = None;
         self.trick_index = 0;
         self.player_scores.clear();
         self.collected_scores.clear();

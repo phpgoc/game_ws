@@ -3,7 +3,7 @@ use std::fmt;
 use crate::MAX_DECK_COUNT;
 
 const CARDS_PER_DECK: u8 = 54;
-const CARD_ID_STRIDE: i32 = 100;
+pub(crate) const CARD_ID_STRIDE: i32 = 100;
 
 /// 一张带牌副编号的实体牌。
 ///

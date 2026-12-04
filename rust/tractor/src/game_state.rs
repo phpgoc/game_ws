@@ -11,8 +11,8 @@ use share_type_public::{
     WsTractorPlayerHandCount, WsTractorTableSnapshotEvent, WsTractorTrumpDeclaration,
 };
 use upgrade_common::{
-    Card, Rank, ScoreOutcome, ScoreProgression, Suit, card_is_trump, compact_plain_rank_position,
-    next_four_player_dealer, next_level_rank, trump_order_position,
+    Card, Rank, RoundCards, ScoreOutcome, ScoreProgression, Suit, card_is_trump,
+    compact_plain_rank_position, next_four_player_dealer, next_level_rank, trump_order_position,
 };
 use ws_common::{CommonGameState, GameState};
 
@@ -67,6 +67,7 @@ pub struct TractorGameState {
     /// sequence so the official AI can remember the exposed holding without
     /// treating cards that were later played as still hidden in that hand.
     pub failed_throws: Vec<TractorFailedThrow>,
+    pub(crate) public_round_cards: Option<Arc<RoundCards>>,
     play_count: usize,
 }
 
@@ -359,6 +360,14 @@ impl TractorGameState {
         }
         remove_cards_from_hand(self.hands.entry(position).or_default(), &cards)?;
         self.bottom_cards = cards;
+        let counts = std::array::from_fn(|seat| self.hands.get(&seat).map(Vec::len));
+        let memory = self.public_round_cards.get_or_insert_with(|| {
+            Arc::new(RoundCards::new(
+                build_tractor_deck(self.rules.deck_count),
+                counts,
+            ))
+        });
+        Arc::make_mut(memory).finish_bury(position, counts);
         self.phase = TractorPhase::Play;
         self.current_position = self.dealer_position;
         self.base.lock().unwrap().action_received = false;
@@ -575,6 +584,10 @@ impl TractorGameState {
         self.collected_scores.clear();
         self.last_trick_winner = None;
         self.completed_tricks.clear();
+        self.public_round_cards = Some(Arc::new(RoundCards::new(
+            build_tractor_deck(self.rules.deck_count),
+            [None; 4],
+        )));
         self.current_trick.clear();
         self.failed_throws.clear();
         self.play_count = 0;
@@ -781,6 +794,9 @@ impl TractorGameState {
             self.dealer_position = position;
             self.current_position = position;
         }
+        if let Some(memory) = &mut self.public_round_cards {
+            Arc::make_mut(memory).reveal(position, &declaration.cards);
+        }
         self.declaration = Some(declaration.clone());
         Ok(declaration)
     }
@@ -854,6 +870,7 @@ impl TractorGameState {
             completed_tricks: Vec::new(),
             current_trick: Vec::new(),
             failed_throws: Vec::new(),
+            public_round_cards: None,
             play_count: 0,
         }
     }
@@ -890,6 +907,7 @@ impl TractorGameState {
         self.round_index = 0;
         self.trick_index = 0;
         self.completed_tricks.clear();
+        self.public_round_cards = None;
         self.current_trick.clear();
         self.failed_throws.clear();
         self.play_count = 0;
@@ -1032,6 +1050,30 @@ impl TractorGameState {
             name,
             cards,
         };
+        if let Some(memory) = &mut self.public_round_cards {
+            let group_of = |id| {
+                (!is_trump_card(id, &self.rules))
+                    .then(|| decoded_card(id).suit())
+                    .flatten()
+            };
+            let lead = self.current_trick.first().and_then(|lead| {
+                lead.cards.first().map(|&first| {
+                    let atomic = lead.cards.len() > 1
+                        && lead
+                            .cards
+                            .iter()
+                            .all(|&id| base_card(id) == base_card(first));
+                    (group_of(first), lead.cards.len(), atomic)
+                })
+            });
+            Arc::make_mut(memory).record_play(
+                position,
+                &played.cards,
+                failed_throw.then_some(attempted_cards.as_slice()),
+                lead,
+                group_of,
+            );
+        }
         if failed_throw {
             self.failed_throws.push(TractorFailedThrow {
                 position,
