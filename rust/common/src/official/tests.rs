@@ -70,6 +70,52 @@ fn ready(tasks: &OfficialTasks) -> OfficialMatchHandle {
 }
 
 #[tokio::test]
+async fn creation_error_wakes_waiters_and_does_not_skip_other_accepted_work() {
+    let tasks = OfficialTasks::default();
+    let (release, pending) = oneshot::channel();
+    let (finalized, finalizer) = oneshot::channel::<i32>();
+    let handle = OfficialMatchHandle::spawn(
+        &tokio::runtime::Handle::current(),
+        tasks.clone(),
+        async move {
+            pending.await.unwrap();
+            Err(anyhow::anyhow!("injected match creation write failure"))
+        },
+        move |id| async move {
+            finalized.send(id).unwrap();
+        },
+    )
+    .unwrap();
+    let (settled, settlement) = oneshot::channel();
+    assert!(handle.spawn_settlement(move |handle| async move {
+        assert!(handle.wait().await.is_none());
+        settled.send(()).unwrap();
+    }));
+    let (saved, healthy) = oneshot::channel();
+    assert!(ready(&tasks).spawn_settlement(move |_| async move {
+        saved.send(()).unwrap();
+    }));
+    let drain = tokio::spawn(drain_official_tasks(tasks.close()));
+    healthy.await.unwrap();
+    assert!(!drain.is_finished(), "stop must wait for accepted creation");
+    release.send(()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), drain)
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    settlement.await.unwrap();
+    assert!(
+        finalizer.await.is_err(),
+        "failed creation must not finalize"
+    );
+    assert!(handle.get().is_none());
+    assert!(handle.wait().await.is_none());
+}
+
+#[tokio::test]
 async fn closed_task_scope_rejects_new_settlements_and_keeps_other_scopes_open() {
     let first = OfficialTasks::default();
     let second = OfficialTasks::default();

@@ -37,7 +37,8 @@ pub use client::{WsClientEvent, WsClientHandle, WsClientSendError, connect_ws_cl
 pub use game_setting::GameSettings;
 pub use game_state::{CommonGameState, GameState, SharedGameState};
 pub use official::{
-    OfficialFinalizerOutput, OfficialMatchHandle, OfficialMatchInfo, OfficialPlayerSession,
+    OfficialCreationOutput, OfficialFinalizerOutput, OfficialMatchHandle, OfficialMatchInfo,
+    OfficialPlayerSession,
 };
 pub use room::{
     ClientRequest, Delivery, Dispatch, OfficialStartIdentity, OutboundPayload, RequestResponse,

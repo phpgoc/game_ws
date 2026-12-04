@@ -48,40 +48,37 @@ pub fn create_match(room_service: &mut RoomService, room_key: &str) {
                     user_ids.push(user.id);
                     user_ids_by_position.insert(player.position, user.id);
                 }
-                Err(error) => {
+                Err(error @ data::error::DataError::NotFound(_)) => {
                     ws_common::dlog!(
                         ws_common::tracing::Level::WARN,
                         "[who_is_landlord][official] skip match stats: invalid session at position {}: {}",
                         player.position,
                         error
                     );
-                    return None;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    return Err(anyhow::Error::from(error).context("who_is_landlord match session lookup"));
                 }
             }
         }
 
-        let own_user_id = user_ids_by_position
+        let Some(own_user_id) = user_ids_by_position
             .get(&0)
             .copied()
-            .or(user_ids.first().copied())?;
-        match data::service::game_match::create(data::input::GameMatchCreateInput {
+            .or(user_ids.first().copied()) else {
+            return Ok(None);
+        };
+        data::service::game_match::create(data::input::GameMatchCreateInput {
             own_user_id,
             game_id: GameId::WHO_IS_LANDLORD,
             password,
             user_ids,
         })
         .await
-        {
-            Ok(created) => Some((created.game_match.id, user_ids_by_position)),
-            Err(error) => {
-                ws_common::dlog!(
-                    ws_common::tracing::Level::ERROR,
-                    "[who_is_landlord][official] create match stats failed: {}",
-                    error
-                );
-                None
-            }
-        }
+        .map(|created| Some((created.game_match.id, user_ids_by_position)))
+        .map_err(anyhow::Error::from)
+        .map_err(|error| error.context("who_is_landlord match creation"))
     }, data::service::game_match::finish);
 }
 

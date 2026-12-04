@@ -42,24 +42,16 @@ pub fn create_match(room_service: &mut RoomService, room_key: &str) {
     room_service.spawn_room_official_match_for_players(
         room_key,
         |own_user_id, user_ids, password| async move {
-            match data::service::game_match::create(data::input::GameMatchCreateInput {
+            data::service::game_match::create(data::input::GameMatchCreateInput {
                 own_user_id,
                 game_id: GameId::LANDLORD,
                 password,
                 user_ids,
             })
             .await
-            {
-                Ok(created) => Some(created.game_match.id),
-                Err(err) => {
-                    ws_common::dlog!(
-                        ws_common::tracing::Level::ERROR,
-                        "[landlord][official] create match stats failed: {}",
-                        err
-                    );
-                    None
-                }
-            }
+            .map(|created| Some(created.game_match.id))
+            .map_err(anyhow::Error::from)
+            .map_err(|error| error.context("landlord match creation"))
         },
         data::service::game_match::finish,
     );

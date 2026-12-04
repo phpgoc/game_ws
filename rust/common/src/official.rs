@@ -87,6 +87,23 @@ impl<E: Into<anyhow::Error>> OfficialFinalizerOutput for Result<(), E> {
     }
 }
 
+/// `None` 表示主动跳过统计；建档失败必须使用 `Err`，由官方任务登记报告。
+pub trait OfficialCreationOutput<T> {
+    fn into_creation_result(self) -> anyhow::Result<Option<T>>;
+}
+
+impl<T> OfficialCreationOutput<T> for Option<T> {
+    fn into_creation_result(self) -> anyhow::Result<Option<T>> {
+        Ok(self)
+    }
+}
+
+impl<T, E: Into<anyhow::Error>> OfficialCreationOutput<T> for Result<Option<T>, E> {
+    fn into_creation_result(self) -> anyhow::Result<Option<T>> {
+        self.map_err(Into::into)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfficialPlayerSession {
     pub position: usize,
@@ -119,7 +136,9 @@ impl OfficialMatchHandle {
     pub(crate) fn spawn<End, Output>(
         runtime: &tokio::runtime::Handle,
         tasks: OfficialTasks,
-        create: impl Future<Output = Option<(i32, HashMap<usize, i32>)>> + Send + 'static,
+        create: impl Future<Output = anyhow::Result<Option<(i32, HashMap<usize, i32>)>>>
+        + Send
+        + 'static,
         finish: impl FnOnce(i32) -> End + Send + 'static,
     ) -> Option<Self>
     where
@@ -129,7 +148,9 @@ impl OfficialMatchHandle {
         let (complete, result) = watch::channel(None);
         let (finished, mut ending) = watch::channel(false);
         if !tasks.spawn(runtime, async move {
-            if let Some((id, user_ids_by_position)) = create.await {
+            if let Some((id, user_ids_by_position)) =
+                create.await.context("create official match")?
+            {
                 complete.send_replace(Some(Arc::new(OfficialMatchInfo {
                     id,
                     user_ids_by_position,

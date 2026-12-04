@@ -1993,7 +1993,8 @@ impl RoomService {
         F: FnOnce(Vec<OfficialPlayerSession>, String) -> Fut + Send + 'static,
         End: std::future::Future<Output = Output> + Send + 'static,
         Output: crate::OfficialFinalizerOutput,
-        Fut: std::future::Future<Output = Option<(i32, HashMap<usize, i32>)>> + Send + 'static,
+        Fut: std::future::Future + Send + 'static,
+        Fut::Output: crate::OfficialCreationOutput<(i32, HashMap<usize, i32>)>,
     {
         if self.room_official_match(room_key).is_some() {
             return;
@@ -2005,7 +2006,11 @@ impl RoomService {
         let password = room_key.to_owned();
         self.spawn_official_match_task(
             room_key,
-            async move { create(sessions, password).await },
+            async move {
+                crate::OfficialCreationOutput::into_creation_result(
+                    create(sessions, password).await,
+                )
+            },
             finish,
         );
     }
@@ -2018,7 +2023,8 @@ impl RoomService {
         finish: impl FnOnce(i32) -> End + Send + 'static,
     ) where
         F: FnOnce(i32, Vec<i32>, String) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Option<i32>> + Send + 'static,
+        Fut: std::future::Future + Send + 'static,
+        Fut::Output: crate::OfficialCreationOutput<i32>,
         End: std::future::Future<Output = Output> + Send + 'static,
         Output: crate::OfficialFinalizerOutput,
     {
@@ -2070,8 +2076,10 @@ impl RoomService {
         self.spawn_official_match_task(
             room_key,
             async move {
-                let id = create(own_user_id, user_ids, password).await?;
-                Some((id, user_ids_by_position))
+                let id = crate::OfficialCreationOutput::into_creation_result(
+                    create(own_user_id, user_ids, password).await,
+                )?;
+                Ok(id.map(|id| (id, user_ids_by_position)))
             },
             finish,
         );
@@ -2080,7 +2088,9 @@ impl RoomService {
     fn spawn_official_match_task<End, Output>(
         &mut self,
         room_key: &str,
-        create: impl std::future::Future<Output = Option<(i32, HashMap<usize, i32>)>> + Send + 'static,
+        create: impl std::future::Future<Output = anyhow::Result<Option<(i32, HashMap<usize, i32>)>>>
+        + Send
+        + 'static,
         finish: impl FnOnce(i32) -> End + Send + 'static,
     ) where
         End: std::future::Future<Output = Output> + Send + 'static,

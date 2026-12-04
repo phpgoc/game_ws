@@ -215,3 +215,102 @@ async fn closed_task_scope_does_not_install_a_handle_even_for_a_pure_constructor
         "rejected creation must not appear accepted"
     );
 }
+
+#[tokio::test]
+async fn fallible_creation_distinguishes_skips_and_errors_and_does_not_retry_in_place() {
+    for fails in [false, true] {
+        let mut service = room("creation-result");
+        let calls = Arc::new(AtomicUsize::new(0));
+        service.spawn_room_official_match(
+            "creation-result",
+            {
+                let calls = calls.clone();
+                move |_, _| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if fails {
+                        Err(anyhow::anyhow!("injected creation error"))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            },
+            |_| std::future::ready(()),
+        );
+        let handle = service.room_official_match("creation-result").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), handle.wait())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        service.spawn_room_official_match(
+            "creation-result",
+            |_, _| -> std::future::Ready<Option<(i32, HashMap<usize, i32>)>> {
+                panic!("a resolved creation must not be retried for the same match");
+            },
+            |_| std::future::ready(()),
+        );
+        let (tasks, failures) = service.close_runtime_tasks();
+        assert!(failures.is_empty());
+        assert_eq!(
+            crate::official::drain_official_tasks(tasks).await,
+            usize::from(fails)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn authorized_player_creation_propagates_errors_and_preserves_skipped_and_successful_results()
+{
+    for outcome in [0, 1, 2] {
+        let mut service = RoomService::default();
+        service
+            .handle_common_request_with_game_identity(
+                1,
+                &crate::ClientRequest {
+                    route: Routes::JOIN as i32,
+                    data: json!({
+                        "name": "owner", "password": "bound-creation",
+                        "game_id": GameId::LANDLORD as i32, "session_id": "fixture",
+                    }),
+                },
+                |game| game == GameId::LANDLORD,
+                Some(42),
+                settings,
+            )
+            .unwrap();
+        let (finished, finalizer) = tokio::sync::oneshot::channel();
+        service.spawn_room_official_match_for_players(
+            "bound-creation",
+            move |owner, users, _| async move {
+                assert_eq!(owner, 42);
+                assert_eq!(users, [42]);
+                match outcome {
+                    0 => Ok(None),
+                    1 => Err(anyhow::anyhow!("injected authorized creation failure")),
+                    _ => Ok(Some(101)),
+                }
+            },
+            move |id| async move {
+                finished.send(id).unwrap();
+            },
+        );
+        let handle = service.room_official_match("bound-creation").unwrap();
+        let (tasks, failures) = service.close_runtime_tasks();
+        assert!(failures.is_empty());
+        assert_eq!(
+            crate::official::drain_official_tasks(tasks).await,
+            usize::from(outcome == 1)
+        );
+        let info = handle.wait().await;
+        if outcome == 2 {
+            let info = info.unwrap();
+            assert_eq!(info.id, finalizer.await.unwrap());
+            assert_eq!(info.user_id(0), Some(42));
+        } else {
+            assert!(info.is_none());
+            assert!(finalizer.await.is_err());
+        }
+    }
+}

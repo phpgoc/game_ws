@@ -1425,7 +1425,9 @@ async fn official_creation_does_not_persist_a_partial_roster() {
     assert!(has_response(&joined, Routes::JOIN, WsResponseCode::JOINED));
     service.spawn_room_official_match_for_players(
         key,
-        |_, _, _| async { panic!("an unbound human seat must prevent creation") },
+        |_, _, _| -> std::future::Ready<Option<i32>> {
+            panic!("an unbound human seat must prevent creation")
+        },
         |_| async {},
     );
     assert!(service.room_official_match(key).is_none());

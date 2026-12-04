@@ -78,7 +78,7 @@ async fn pending_official_creation_releases_room_and_keeps_its_own_match() {
     );
     service.spawn_room_official_match(
         "pending-match",
-        |_, _| async {
+        |_, _| -> std::future::Ready<Option<(i32, HashMap<usize, i32>)>> {
             panic!("a pending match must not be created twice");
         },
         |_| async {},
