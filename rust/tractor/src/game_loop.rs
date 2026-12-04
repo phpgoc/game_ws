@@ -430,8 +430,9 @@ pub(crate) fn start_game_loop(
     room_service: Arc<Mutex<RoomService>>,
     senders: SessionSenders,
     states: StateRegistry,
+    guard: ws_common::GameLoopGuard,
 ) {
-    runtime::start(room_key, state, room_service, senders, states);
+    runtime::start(room_key, state, room_service, senders, states, guard);
 }
 
 fn stop_requested(state: &TractorStateHandle) -> bool {

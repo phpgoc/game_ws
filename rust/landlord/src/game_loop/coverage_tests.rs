@@ -76,12 +76,14 @@ async fn game_loop_deals_the_first_hand_and_cleans_up_after_stop() {
     let (room_service, state, loop_states) = loop_room();
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
 
+    let guard = room_service.lock().await.game_loop_guard("room").unwrap();
     start_game_loop(
         "room".to_owned(),
         Arc::clone(&state),
         Arc::clone(&room_service),
         senders,
         Arc::clone(&loop_states),
+        guard,
     );
 
     wait_until("the first landlord deal", || {
@@ -113,12 +115,14 @@ async fn game_loop_timeout_marks_a_member_away_and_enables_ai_takeover() {
     let (room_service, state, loop_states) = loop_room();
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
 
+    let guard = room_service.lock().await.game_loop_guard("room").unwrap();
     start_game_loop(
         "room".to_owned(),
         Arc::clone(&state),
         Arc::clone(&room_service),
         senders,
         Arc::clone(&loop_states),
+        guard,
     );
 
     wait_until("initial landlord call phase", || {
@@ -160,12 +164,14 @@ async fn game_loop_exits_without_touching_a_replaced_room_common_state() {
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
     let original_common = Arc::clone(&state.lock().unwrap().base);
 
+    let guard = room_service.lock().await.game_loop_guard("room").unwrap();
     start_game_loop(
         "room".to_owned(),
         Arc::clone(&state),
         Arc::clone(&room_service),
         senders,
         Arc::clone(&loop_states),
+        guard,
     );
 
     let replacement_common = room_service
@@ -462,12 +468,14 @@ async fn game_loop_applies_an_ai_play_before_advancing_the_turn() {
         state.base.lock().unwrap().mark_ai_position(0);
     }
 
+    let guard = room_service.lock().await.game_loop_guard("room").unwrap();
     start_game_loop(
         "room".to_owned(),
         Arc::clone(&state),
         Arc::clone(&room_service),
         senders,
         Arc::clone(&loop_states),
+        guard,
     );
 
     wait_until("automatic AI play", || {
@@ -495,12 +503,14 @@ async fn game_loop_announces_disconnected_players_as_away() {
     state.lock().unwrap().phase = LandlordPhase::CallLandlord;
     room_service.lock().await.disconnect(1);
 
+    let guard = room_service.lock().await.game_loop_guard("room").unwrap();
     start_game_loop(
         "room".to_owned(),
         Arc::clone(&state),
         Arc::clone(&room_service),
         senders,
         Arc::clone(&loop_states),
+        guard,
     );
 
     wait_until("disconnected player marked away", || {
@@ -521,12 +531,14 @@ async fn game_loop_decrements_a_waiting_human_turn() {
     let (room_service, state, loop_states) = loop_room();
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
 
+    let guard = room_service.lock().await.game_loop_guard("room").unwrap();
     start_game_loop(
         "room".to_owned(),
         Arc::clone(&state),
         Arc::clone(&room_service),
         senders,
         Arc::clone(&loop_states),
+        guard,
     );
 
     wait_until("human landlord call phase", || {
@@ -552,12 +564,14 @@ async fn paused_game_loop_only_stops_after_its_pause_wait_is_interrupted() {
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
     state.lock().unwrap().base.lock().unwrap().pause();
 
+    let guard = room_service.lock().await.game_loop_guard("room").unwrap();
     start_game_loop(
         "room".to_owned(),
         Arc::clone(&state),
         Arc::clone(&room_service),
         senders,
         Arc::clone(&loop_states),
+        guard,
     );
 
     tokio::time::sleep(Duration::from_millis(20)).await;

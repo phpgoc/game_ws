@@ -82,12 +82,14 @@ async fn game_loop_stops_during_a_long_deal_delay() {
         Arc::clone(&state),
     )])));
 
+    let guard = room.lock().await.game_loop_guard(&room_key).unwrap();
     start_upgrade_game_loop(
         room_key.to_owned(),
         Arc::clone(&state),
         room,
         senders,
         Arc::clone(&states),
+        guard,
     );
     tokio::time::timeout(Duration::from_secs(1), async {
         while state.lock().unwrap().phase == UpgradePhase::Deal {
@@ -126,12 +128,14 @@ async fn paused_game_loop_does_not_continue_dealing() {
         Arc::clone(&state),
     )])));
 
+    let guard = room.lock().await.game_loop_guard(&room_key).unwrap();
     start_upgrade_game_loop(
         room_key.to_owned(),
         Arc::clone(&state),
         room,
         senders,
         Arc::clone(&states),
+        guard,
     );
     tokio::time::sleep(Duration::from_millis(150)).await;
 
@@ -189,12 +193,18 @@ async fn stale_loop_does_not_advance_a_recreated_room() {
     )])));
     let room_service = Arc::new(Mutex::new(room));
 
+    let guard = room_service
+        .lock()
+        .await
+        .game_loop_guard(&room_key)
+        .unwrap();
     start_upgrade_game_loop(
         room_key.to_owned(),
         Arc::clone(&old_state),
         Arc::clone(&room_service),
         Arc::new(Mutex::new(HashMap::new())),
         Arc::clone(&states),
+        guard,
     );
     tokio::time::sleep(Duration::from_millis(150)).await;
 
@@ -224,12 +234,14 @@ async fn manually_started_round_survives_the_settlement_delay() {
         Arc::clone(&state),
     )])));
 
+    let guard = room.game_loop_guard(&room_key).unwrap();
     start_upgrade_game_loop(
         room_key.to_owned(),
         Arc::clone(&state),
         Arc::new(Mutex::new(room)),
         Arc::new(Mutex::new(HashMap::new())),
         Arc::clone(&states),
+        guard,
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
     state.lock().unwrap().phase = UpgradePhase::Deal;

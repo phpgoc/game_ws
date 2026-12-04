@@ -214,12 +214,14 @@ async fn duplicate_requests_keep_first_pending_action_over_real_websockets() {
                 assert_eq!(game.score, 1);
             }
         }
+        let guard = room.lock().await.game_loop_guard(&key).unwrap();
         start_game_loop(
             key.into(),
             state.clone(),
             room.clone(),
             senders.clone(),
             states.clone(),
+            guard,
         );
         until(&mut clients[0], |value| {
             value.get("route").is_none()

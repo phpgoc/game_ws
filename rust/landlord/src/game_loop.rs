@@ -838,8 +838,11 @@ pub(crate) fn start_game_loop(
     room_service: Arc<Mutex<RoomService>>,
     senders: SessionSenders,
     loop_states: Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<LandlordLoopState>>>>>,
+    guard: ws_common::GameLoopGuard,
 ) {
-    tokio::spawn(async move {
+    let supervisor_service = Arc::clone(&room_service);
+    let supervisor_senders = Arc::clone(&senders);
+    guard.spawn(supervisor_service, supervisor_senders, async move {
         let expected_common = { Arc::clone(&state.lock().unwrap().base) };
         let sorted_positions: Vec<usize> = {
             let s = state.lock().unwrap();

@@ -48,12 +48,14 @@ async fn background_action_keeps_room_locked_until_its_messages_are_queued() {
     let senders = Arc::new(AsyncMutex::new(HashMap::from([(1, sender)])));
     // 卡住发送队列，稳定重现“已改牌局、尚未发出结果”的窗口。
     let sending = senders.lock().await;
+    let guard = rooms.lock().await.game_loop_guard(&room_key).unwrap();
     start_game_loop(
         room_key.to_owned(),
         Arc::clone(&state),
         Arc::clone(&rooms),
         Arc::clone(&senders),
         states,
+        guard,
     );
     tokio::time::timeout(Duration::from_secs(1), async {
         while state.lock().unwrap().placements.is_empty() {

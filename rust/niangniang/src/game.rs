@@ -241,6 +241,7 @@ impl NiangniangHandler {
             round.sync_presence(&common.lock().unwrap());
             snapshot(service, &key, &mut round, &mut dispatch);
         }
+        let guard = service.game_loop_guard(&key).expect("active game loop");
         if let (Some(service), Some(senders)) = (&self.service, &self.senders) {
             start_loop(
                 key,
@@ -249,6 +250,7 @@ impl NiangniangHandler {
                 Arc::clone(service),
                 Arc::clone(senders),
                 Arc::clone(&self.states),
+                guard,
             );
         }
         dispatch

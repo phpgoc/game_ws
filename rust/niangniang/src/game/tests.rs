@@ -310,6 +310,7 @@ async fn automatic_loop_plays_offline_seats_and_stops_with_the_room() {
     }
     let service = Arc::new(AsyncMutex::new(service));
     let senders = Arc::new(AsyncMutex::new(HashMap::new()));
+    let guard = service.lock().await.game_loop_guard("test-room").unwrap();
     start_loop(
         "test-room".into(),
         Arc::clone(&common),
@@ -317,6 +318,7 @@ async fn automatic_loop_plays_offline_seats_and_stops_with_the_room() {
         Arc::clone(&service),
         senders,
         Arc::clone(&handler.states),
+        guard,
     );
     let before = round.lock().unwrap().core.state_for(0).hand.len();
     tokio::time::timeout(Duration::from_secs(5), async {

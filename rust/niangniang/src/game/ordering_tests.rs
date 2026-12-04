@@ -31,6 +31,7 @@ async fn background_action_keeps_service_locked_until_its_state_is_queued() {
     let (sender, mut messages, _) = ws_common::session_sender_channel(16);
     let senders: SessionSenders = Arc::new(AsyncMutex::new([(position as u64 + 1, sender)].into()));
     let sending = senders.lock().await;
+    let guard = service.lock().await.game_loop_guard("ordered").unwrap();
     start_loop(
         "ordered".into(),
         common.clone(),
@@ -38,6 +39,7 @@ async fn background_action_keeps_service_locked_until_its_state_is_queued() {
         service.clone(),
         senders.clone(),
         handler.states.clone(),
+        guard,
     );
     let after = tokio::time::timeout(Duration::from_secs(2), async {
         loop {

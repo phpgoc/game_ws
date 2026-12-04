@@ -28,12 +28,14 @@ async fn ordered_disconnect(phase: LandlordPhase, paused: bool, takeover: bool) 
     let (sender, mut messages, _) = ws_common::session_sender_channel(16);
     let senders: SessionSenders = Arc::new(Mutex::new(HashMap::from([(2, sender)])));
     let sending = senders.lock().await;
+    let guard = room.lock().await.game_loop_guard("room").unwrap();
     start_game_loop(
         "room".to_owned(),
         state.clone(),
         room.clone(),
         senders.clone(),
         states.clone(),
+        guard,
     );
 
     wait_until(|| state.lock().unwrap().is_away(0)).await;

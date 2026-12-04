@@ -175,6 +175,9 @@ impl LandlordGameHandler {
                 Arc::clone(room_service_arc),
                 Arc::clone(senders_arc),
                 Arc::clone(&self.loop_states),
+                room_service
+                    .game_loop_guard(&room_key)
+                    .expect("active game loop"),
             );
         }
 

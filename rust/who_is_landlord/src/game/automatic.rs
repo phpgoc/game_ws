@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::core::AutomaticTurn;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
@@ -50,15 +49,16 @@ fn inspect_current_round<T>(
     service: &mut RoomService,
     visit: impl FnOnce(&mut RoomService, &mut Round, Status) -> T,
 ) -> Option<T> {
-    let base = catch_unwind(AssertUnwindSafe(|| service.room_common_state(&active.key)))
-        .ok()
-        .flatten()?;
+    let base = service.room_common_state(&active.key)?;
     if !Arc::ptr_eq(&base, &active.common) {
         return None;
     }
-    let mut round = active.round.lock().ok()?;
+    let mut round = active.round.lock().expect("who_is_landlord round lock");
     let status = {
-        let base = active.common.lock().ok()?;
+        let base = active
+            .common
+            .lock()
+            .expect("who_is_landlord common state lock");
         round.sync_presence(&base);
         Status {
             stopped: base.stop_requested,
@@ -167,19 +167,24 @@ pub(super) fn start_loop(
     service: Arc<AsyncMutex<RoomService>>,
     senders: SessionSenders,
     states: Registry,
+    guard: ws_common::GameLoopGuard,
 ) {
-    tokio::spawn(run_loop(
-        ActiveRoom {
-            key,
-            common,
-            round,
-            service,
-        },
-        senders,
-        states,
-        calculation_slots(),
-        AutomaticTurn::calculate,
-    ));
+    guard.spawn(
+        Arc::clone(&service),
+        Arc::clone(&senders),
+        run_loop(
+            ActiveRoom {
+                key,
+                common,
+                round,
+                service,
+            },
+            senders,
+            states,
+            calculation_slots(),
+            AutomaticTurn::calculate,
+        ),
+    );
 }
 
 async fn run_loop(

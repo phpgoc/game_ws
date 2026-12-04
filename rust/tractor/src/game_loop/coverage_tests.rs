@@ -428,12 +428,14 @@ async fn game_loop_auto_buries_then_cleans_up_the_registered_state() {
     )])));
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
 
+    let guard = room.lock().await.game_loop_guard(ROOM_KEY).unwrap();
     start_game_loop(
         ROOM_KEY.to_owned(),
         Arc::clone(&state),
         Arc::clone(&room),
         senders,
         Arc::clone(&states),
+        guard,
     );
 
     wait_until("automatic tractor bury", || {
@@ -471,12 +473,14 @@ async fn game_loop_deals_a_card_before_waiting_for_the_next_deal_step() {
     )])));
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
 
+    let guard = room.lock().await.game_loop_guard(ROOM_KEY).unwrap();
     start_game_loop(
         ROOM_KEY.to_owned(),
         Arc::clone(&state),
         room,
         senders,
         Arc::clone(&states),
+        guard,
     );
 
     wait_until("single tractor deal", || {
@@ -508,12 +512,14 @@ async fn game_loop_applies_ai_play_and_enters_settlement() {
     )])));
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
 
+    let guard = room.lock().await.game_loop_guard(ROOM_KEY).unwrap();
     start_game_loop(
         ROOM_KEY.to_owned(),
         Arc::clone(&state),
         room,
         senders,
         Arc::clone(&states),
+        guard,
     );
 
     wait_until("AI tractor play settlement", || {
@@ -540,12 +546,14 @@ async fn game_loop_removes_a_stale_state_before_entering_the_loop() {
     let room = Arc::new(AsyncMutex::new(room));
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
 
+    let guard = room.lock().await.game_loop_guard(ROOM_KEY).unwrap();
     start_game_loop(
         ROOM_KEY.to_owned(),
         state,
         room,
         senders,
         Arc::clone(&states),
+        guard,
     );
 
     wait_until("stale tractor state cleanup", || {
@@ -569,12 +577,14 @@ async fn paused_and_settling_game_loops_honor_stop_requests() {
         )])));
         let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
 
+        let guard = room.lock().await.game_loop_guard(ROOM_KEY).unwrap();
         start_game_loop(
             ROOM_KEY.to_owned(),
             Arc::clone(&state),
             room,
             senders,
             Arc::clone(&states),
+            guard,
         );
 
         tokio::time::sleep(Duration::from_millis(20)).await;

@@ -229,12 +229,14 @@ async fn game_loop_deals_the_first_round_and_cleans_up_its_registered_state() {
     let (room_service, state, loop_states) = loop_room(5);
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
 
+    let guard = room_service.lock().await.game_loop_guard("room").unwrap();
     start_game_loop(
         "room".to_owned(),
         Arc::clone(&state),
         Arc::clone(&room_service),
         senders,
         Arc::clone(&loop_states),
+        guard,
     );
 
     wait_until("initial mahjong deal", || {
@@ -264,12 +266,14 @@ async fn game_loop_marks_a_timed_out_nonmember_away_before_stopping() {
     let (room_service, state, loop_states) = loop_room(5);
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
 
+    let guard = room_service.lock().await.game_loop_guard("room").unwrap();
     start_game_loop(
         "room".to_owned(),
         Arc::clone(&state),
         Arc::clone(&room_service),
         senders,
         Arc::clone(&loop_states),
+        guard,
     );
 
     wait_until("initial mahjong deal", || {

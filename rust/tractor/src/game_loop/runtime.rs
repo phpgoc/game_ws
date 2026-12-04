@@ -25,8 +25,9 @@ pub(super) fn start(
     service: Arc<Mutex<RoomService>>,
     senders: SessionSenders,
     states: StateRegistry,
+    guard: ws_common::GameLoopGuard,
 ) {
-    tokio::spawn(async move {
+    guard.spawn(Arc::clone(&service), Arc::clone(&senders), async move {
         let common = state.lock().unwrap().base.clone();
         let configs = {
             let room = service.lock().await;

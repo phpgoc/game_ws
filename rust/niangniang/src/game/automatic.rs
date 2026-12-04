@@ -1,6 +1,5 @@
 use super::*;
 use crate::core::{AutomaticTurn, TurnToken};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -31,21 +30,19 @@ impl ActiveRoom {
         if !self
             .states
             .lock()
-            .ok()?
+            .expect("niangniang registry lock")
             .get(&self.key)
             .is_some_and(|round| Arc::ptr_eq(round, &self.round))
         {
             return None;
         }
-        let installed = catch_unwind(AssertUnwindSafe(|| service.room_common_state(&self.key)))
-            .map_err(|_| ws_common::tracing::error!(key = %self.key, "failed to inspect niangniang room"))
-            .ok()??;
+        let installed = service.room_common_state(&self.key)?;
         if !Arc::ptr_eq(&installed, &self.common) {
             return None;
         }
-        let mut round = self.round.lock().ok()?;
+        let mut round = self.round.lock().expect("niangniang round lock");
         let status = {
-            let base = self.common.lock().ok()?;
+            let base = self.common.lock().expect("niangniang common state lock");
             if !base.stop_requested {
                 round.sync_presence(&base);
             }
@@ -207,7 +204,10 @@ pub(super) fn start_loop(
     service: Arc<AsyncMutex<RoomService>>,
     senders: SessionSenders,
     states: Registry,
+    guard: ws_common::GameLoopGuard,
 ) {
+    let supervisor_service = Arc::clone(&service);
+    let supervisor_senders = Arc::clone(&senders);
     let active = ActiveRoom {
         key,
         common,
@@ -216,7 +216,11 @@ pub(super) fn start_loop(
         senders,
         states,
     };
-    tokio::spawn(active.run(calculation_slots(), AutomaticTurn::calculate));
+    guard.spawn(
+        supervisor_service,
+        supervisor_senders,
+        active.run(calculation_slots(), AutomaticTurn::calculate),
+    );
 }
 
 #[cfg(test)]

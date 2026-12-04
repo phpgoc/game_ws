@@ -143,12 +143,14 @@ async fn pending_play(first: Vec<i32>, duplicate: Vec<i32>) {
     );
     assert_eq!(facts(&state), before);
     let room = Arc::new(Mutex::new(room));
+    let guard = room.lock().await.game_loop_guard("pending").unwrap();
     start_game_loop(
         "pending".into(),
         state.clone(),
         room.clone(),
         Arc::new(Mutex::new(HashMap::new())),
         handler.loop_states.clone(),
+        guard,
     );
     wait_until(|| state.lock().unwrap().current_position == 1).await;
     {
@@ -198,12 +200,14 @@ async fn pending_bid(first: u8, duplicate: u8) {
     assert_response(&rejected, route, WsResponseCode::NO_PERMISSION);
     assert_eq!(facts(&state), before);
     let room = Arc::new(Mutex::new(room));
+    let guard = room.lock().await.game_loop_guard("pending").unwrap();
     start_game_loop(
         "pending".into(),
         state.clone(),
         room.clone(),
         Arc::new(Mutex::new(HashMap::new())),
         handler.loop_states.clone(),
+        guard,
     );
     wait_until(|| state.lock().unwrap().current_position == 1).await;
     {

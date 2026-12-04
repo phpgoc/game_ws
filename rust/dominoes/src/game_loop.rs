@@ -281,8 +281,11 @@ pub(crate) fn start_game_loop(
     room_service: Arc<AsyncMutex<RoomService>>,
     senders: SessionSenders,
     states: StateRegistry,
+    guard: ws_common::GameLoopGuard,
 ) {
-    tokio::spawn(async move {
+    let supervisor_service = Arc::clone(&room_service);
+    let supervisor_senders = Arc::clone(&senders);
+    guard.spawn(supervisor_service, supervisor_senders, async move {
         let common = Arc::clone(&state.lock().expect("dominoes state lock").base);
         let game = GameLoop {
             key: room_key,

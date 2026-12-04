@@ -4,6 +4,7 @@
 //! handler 通过这里的快照、session 通道和广播接口实现自己的状态机。
 
 mod ai_allocation;
+mod background;
 mod cleanup;
 mod departure;
 mod failure;
@@ -27,6 +28,7 @@ use share_type_public::{
     ws::{WsMessageEvent, WsNameEvent},
 };
 
+pub use background::GameLoopGuard;
 pub(crate) use failure::GameRequestFailureToken;
 pub use model::{
     ClientRequest, Delivery, Dispatch, OutboundPayload, RequestResponse, RoomIdentity, SessionId,
@@ -54,6 +56,7 @@ const MAX_CHAT_MESSAGE_BYTES: usize = 4 * 1024;
 /// `state` — 游戏状态，始终存在（首个 JOIN 时创建），玩家列表在 CommonGameState.players 里。
 struct RoomEntry {
     identity: Arc<()>,
+    game_loop_identity: Arc<()>,
     game_id: GameId,
     configs: HashMap<String, i32>,
     param_descriptions: HashMap<String, GameParam>,
@@ -210,6 +213,7 @@ impl RoomService {
         if let Some(entry) = self.rooms.get_mut(room_key) {
             let common = entry.state.shared_common_state();
             entry.state = Box::new(crate::game_state::SharedGameState::from_common(common));
+            entry.game_loop_identity = Arc::new(());
             entry.official_match = None;
         }
     }
@@ -232,6 +236,7 @@ impl RoomService {
             official_match.finish();
         }
         entry.state = Box::new(crate::game_state::SharedGameState::from_common(current));
+        entry.game_loop_identity = Arc::new(());
         entry.official_match = None;
         true
     }
@@ -902,6 +907,7 @@ impl RoomService {
                 password.clone(),
                 RoomEntry {
                     identity: Arc::new(()),
+                    game_loop_identity: Arc::new(()),
                     game_id: payload.game_id,
                     configs: settings.values,
                     param_descriptions,
@@ -1773,6 +1779,7 @@ impl RoomService {
         entry.state = Box::new(crate::game_state::SharedGameState::from_common(Arc::clone(
             &next,
         )));
+        entry.game_loop_identity = Arc::new(());
         Some(next)
     }
 
@@ -2247,6 +2254,7 @@ impl RoomService {
     ) {
         if let Some(entry) = self.rooms.get_mut(room_key) {
             entry.state = game;
+            entry.game_loop_identity = Arc::new(());
         }
     }
 

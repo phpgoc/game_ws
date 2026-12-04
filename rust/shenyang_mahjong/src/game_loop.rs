@@ -353,10 +353,13 @@ pub(crate) fn start_game_loop(
     room_service: Arc<Mutex<RoomService>>,
     senders: SessionSenders,
     loop_states: LoopStateRegistry,
+    guard: ws_common::GameLoopGuard,
 ) {
     // 每个房间只启动一个循环；结束后清理 registry 中的旧句柄，重建同名房间
     // 时不会被上一局残留任务阻塞。
-    tokio::spawn(async move {
+    let supervisor_service = Arc::clone(&room_service);
+    let supervisor_senders = Arc::clone(&senders);
+    guard.spawn(supervisor_service, supervisor_senders, async move {
         let common = { Arc::clone(&state.lock().unwrap().base) };
         let configs: HashMap<String, i32> = room_service
             .lock()

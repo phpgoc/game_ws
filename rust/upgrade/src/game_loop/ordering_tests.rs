@@ -83,12 +83,14 @@ async fn ordered(case: Case) {
     let (sender, mut messages, _) = ws_common::session_sender_channel(32);
     let senders: SessionSenders = Arc::new(Mutex::new(HashMap::from([(1, sender)])));
     let sending = senders.lock().await;
+    let guard = room.lock().await.game_loop_guard(ROOM_KEY).unwrap();
     start_upgrade_game_loop(
         ROOM_KEY.to_owned(),
         state.clone(),
         room.clone(),
         senders.clone(),
         states.clone(),
+        guard,
     );
     wait_until(|| {
         let game = state.lock().unwrap();
