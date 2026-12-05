@@ -12,10 +12,21 @@ impl ShenyangMahjongGameHandler {
         room_key: &str,
     ) -> Option<LoopStateHandle> {
         let state = self.loop_state(room_key)?;
-        let state_common = Arc::clone(&state.lock().unwrap().base);
         let room_common = room_service.room_common_state(room_key)?;
-        let is_running = !state_common.lock().unwrap().stop_requested();
-        (is_running && Arc::ptr_eq(&state_common, &room_common)).then_some(state)
+        let guard = state.lock();
+        // 旧循环可能已中毒但尚未移出索引。只读身份，不能让旧局故障终止同名新房。
+        let state_common = match &guard {
+            Ok(state) => &state.base,
+            Err(error) => &error.get_ref().base,
+        };
+        if !Arc::ptr_eq(state_common, &room_common) {
+            return None;
+        }
+        // 当前实例中毒仍须失败并由监督层终止，不能恢复为可继续对局的状态。
+        let guard = guard.unwrap();
+        let is_running = !guard.base.lock().unwrap().stop_requested();
+        drop(guard);
+        is_running.then_some(state)
     }
 
     fn handle_play(
@@ -440,10 +451,14 @@ impl ShenyangMahjongGameHandler {
 
         if let Some(existing) = self.loop_state(&room_key) {
             let same_state = {
-                let state = existing.lock().unwrap();
-                Arc::ptr_eq(&state.base, &shared_common_state)
+                let state = existing.lock();
+                match &state {
+                    Ok(state) => Arc::ptr_eq(&state.base, &shared_common_state),
+                    Err(error) => Arc::ptr_eq(&error.get_ref().base, &shared_common_state),
+                }
             };
             if same_state {
+                drop(existing.lock().unwrap());
                 return room_service.error_response(
                     session_id,
                     Routes::START as i32,

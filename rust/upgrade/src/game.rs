@@ -96,10 +96,20 @@ impl UpgradeGameHandler {
         room_key: &str,
     ) -> Option<UpgradeStateHandle> {
         let state = self.state(room_key)?;
-        let state_common = Arc::clone(&state.lock().unwrap().base);
         let room_common = room_service.room_common_state(room_key)?;
-        let running = !state_common.lock().unwrap().stop_requested();
-        (running && Arc::ptr_eq(&state_common, &room_common)).then_some(state)
+        let guard = state.lock();
+        // 旧实例只读身份；其锁中毒不能影响同名新房间。
+        let state_common = match &guard {
+            Ok(state) => &state.base,
+            Err(error) => &error.get_ref().base,
+        };
+        if !Arc::ptr_eq(state_common, &room_common) {
+            return None;
+        }
+        let guard = guard.unwrap();
+        let running = !guard.base.lock().unwrap().stop_requested();
+        drop(guard);
+        running.then_some(state)
     }
 
     /// Manual requests must not race automatic control or a disconnected seat.
@@ -668,3 +678,7 @@ mod coverage_tests;
 #[cfg(test)]
 #[path = "game/manual_control_tests.rs"]
 mod manual_control_tests;
+
+#[cfg(test)]
+#[path = "game/state_identity_tests.rs"]
+mod state_identity_tests;

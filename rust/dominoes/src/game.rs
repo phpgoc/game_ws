@@ -48,7 +48,18 @@ fn state_matches_common(
     state: &StateHandle,
     common: &Arc<Mutex<ws_common::CommonGameState>>,
 ) -> bool {
-    Arc::ptr_eq(&state.lock().expect("dominoes state lock").base, common)
+    let state = state.lock();
+    let state_common = match &state {
+        Ok(state) => &state.base,
+        Err(error) => &error.get_ref().base,
+    };
+    if !Arc::ptr_eq(state_common, common) {
+        return false;
+    }
+    // An identity match must still reject the current poisoned instance.
+    let state = state.expect("dominoes state lock");
+    drop(state.base.lock().unwrap());
+    true
 }
 
 fn join_succeeded(dispatch: &Dispatch, session_id: SessionId) -> bool {

@@ -180,3 +180,76 @@ fn pruning_callback_failure_does_not_poison_registry_or_block_healthy_room() {
     drop(states);
     start_room(&mut handler, &mut rooms, "next", 21);
 }
+
+#[test]
+fn current_state_lookup_isolates_poisoned_old_instances_and_allows_new_starts() {
+    for poison_common in [false, true] {
+        let mut handler = DominoesGameHandler::default();
+        let mut rooms = RoomService::default();
+        start_room(&mut handler, &mut rooms, "reused", 1);
+        let old = handler.states.lock().unwrap()["reused"].clone();
+        let old_common = old.lock().unwrap().base.clone();
+        let current = rooms
+            .reset_room_common_state_for_new_game("reused")
+            .unwrap();
+        let identity = rooms.room_identity("reused").unwrap();
+        let players = current.lock().unwrap().players.clone();
+        if poison_common {
+            poison(&old_common);
+        } else {
+            poison(&old);
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            handler.state_for_room(&rooms, "reused")
+        }));
+        assert!(
+            result.is_ok(),
+            "stale poisoned state must not fail a new room lookup"
+        );
+        assert!(result.unwrap().is_none());
+        assert_eq!(old.is_poisoned(), !poison_common);
+        assert_eq!(old_common.is_poisoned(), poison_common);
+        assert!(!current.is_poisoned());
+        assert_eq!(current.lock().unwrap().players, players);
+        assert!(!current.lock().unwrap().stop_requested());
+        assert_eq!(rooms.room_identity("reused"), Some(identity.clone()));
+
+        // The current damaged instance must still fail for runtime retirement.
+        handler
+            .states
+            .lock()
+            .unwrap()
+            .insert("reused".into(), old.clone());
+        rooms.set_room_game_state("reused", Box::new(DominoesGameState { inner: old.clone() }));
+        assert!(catch_unwind(AssertUnwindSafe(|| handler.start(&mut rooms, 1))).is_err());
+        assert!(!handler.states.is_poisoned());
+
+        // start also has to ignore the stale poisoned instance before cleanup runs.
+        rooms.set_room_game_state(
+            "reused",
+            Box::new(ws_common::SharedGameState::from_common(current.clone())),
+        );
+        handler
+            .states
+            .lock()
+            .unwrap()
+            .insert("reused".into(), old.clone());
+        let started = catch_unwind(AssertUnwindSafe(|| handler.start(&mut rooms, 1)));
+        assert!(
+            started.is_ok(),
+            "old poisoned state must not block a fresh start"
+        );
+        let dispatch = started.unwrap();
+        assert!(dispatch.messages.iter().any(|message| matches!(&message.payload,
+            OutboundPayload::Response(RequestResponse::WithoutData(reply))
+                if reply.route == Routes::START as i32 && reply.code as i32 == WsResponseCode::OK as i32
+        )), "fresh room must start: {dispatch:?}");
+        assert!(!Arc::ptr_eq(
+            &handler.states.lock().unwrap()["reused"],
+            &old
+        ));
+        assert!(old.is_poisoned() || old_common.is_poisoned());
+        assert_eq!(rooms.room_identity("reused"), Some(identity));
+        assert!(!handler.states.is_poisoned());
+    }
+}

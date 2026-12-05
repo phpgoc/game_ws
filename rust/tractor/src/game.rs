@@ -93,10 +93,20 @@ impl TractorGameHandler {
         room_key: &str,
     ) -> Option<TractorStateHandle> {
         let state = self.state(room_key)?;
-        let state_common = Arc::clone(&state.lock().unwrap().base);
         let room_common = room_service.room_common_state(room_key)?;
-        let is_running = !state_common.lock().unwrap().stop_requested();
-        (is_running && Arc::ptr_eq(&state_common, &room_common)).then_some(state)
+        let guard = state.lock();
+        // 旧实例只读身份；其锁中毒不能影响同名新房间。
+        let state_common = match &guard {
+            Ok(state) => &state.base,
+            Err(error) => &error.get_ref().base,
+        };
+        if !Arc::ptr_eq(state_common, &room_common) {
+            return None;
+        }
+        let guard = guard.unwrap();
+        let is_running = !guard.base.lock().unwrap().stop_requested();
+        drop(guard);
+        is_running.then_some(state)
     }
 
     /// Manual requests must not race automatic control or a disconnected seat.
@@ -466,17 +476,15 @@ impl TractorGameHandler {
                 WsResponseCode::NO_PERMISSION,
             );
         }
-        let Some(room_common) = room_service.room_common_state(&room_key) else {
+        if room_service.room_common_state(&room_key).is_none() {
             return room_service.error_response(
                 session_id,
                 Routes::START as i32,
                 WsResponseCode::NO_PERMISSION,
             );
-        };
+        }
         if let Some(existing) = self.state(&room_key) {
-            let existing_common = Arc::clone(&existing.lock().unwrap().base);
-            let existing_stopped = existing_common.lock().unwrap().stop_requested();
-            if Arc::ptr_eq(&existing_common, &room_common) && !existing_stopped {
+            if self.current_state(room_service, &room_key).is_some() {
                 return room_service.error_response(
                     session_id,
                     Routes::START as i32,

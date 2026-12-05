@@ -39,16 +39,28 @@ fn loop_state_matches_common(
     loop_state: &LoopStateHandle,
     common: &Arc<std::sync::Mutex<ws_common::CommonGameState>>,
 ) -> bool {
-    let state = loop_state.lock().unwrap();
-    Arc::ptr_eq(&state.base, common)
+    let state = loop_state.lock();
+    let state_common = match &state {
+        Ok(state) => &state.base,
+        Err(error) => &error.get_ref().base,
+    };
+    if !Arc::ptr_eq(state_common, common) {
+        return false;
+    }
+    // An identity match must still reject the current poisoned instance.
+    let state = state.unwrap();
+    drop(state.base.lock().unwrap());
+    true
 }
 
 fn running_loop_state_matches_common(
     loop_state: &LoopStateHandle,
     common: &Arc<std::sync::Mutex<ws_common::CommonGameState>>,
 ) -> bool {
-    let state = loop_state.lock().unwrap();
-    Arc::ptr_eq(&state.base, common) && !state.stop_requested()
+    if !loop_state_matches_common(loop_state, common) {
+        return false;
+    }
+    !loop_state.lock().unwrap().stop_requested()
 }
 
 fn join_succeeded(dispatch: &Dispatch, session_id: SessionId) -> bool {
