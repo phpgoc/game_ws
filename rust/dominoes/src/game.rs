@@ -290,7 +290,8 @@ impl DominoesGameHandler {
 
     fn human_action_allowed(state: &DominoesRoundState, position: usize) -> bool {
         let common = state.base.lock().expect("dominoes common state lock");
-        !common.paused
+        state.remaining_seconds > 0
+            && !common.paused
             && !common.stop_requested
             && !common.is_ai_position(position)
             && !common.is_ai_takeover_position(position)

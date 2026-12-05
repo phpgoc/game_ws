@@ -1,5 +1,8 @@
 use super::DominoesGameHandler;
 
+#[path = "tests/deadline.rs"]
+mod deadline;
+
 #[path = "tests/lobby.rs"]
 mod lobby;
 #[cfg(not(feature = "official"))]
