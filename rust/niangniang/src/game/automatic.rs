@@ -27,6 +27,14 @@ impl ActiveRoom {
         service: &mut RoomService,
         visit: impl FnOnce(&mut RoomService, &mut Round, Status) -> T,
     ) -> Option<T> {
+        let installed = service.room_common_state(&self.key)?;
+        if !Arc::ptr_eq(&installed, &self.common) {
+            return None;
+        }
+        // 其他房间的请求可能已清除损坏索引；当前实例仍须交由监督层终止。
+        // 先确认房间身份，再检查锁，避免旧局中毒状态影响同名新局。
+        let mut round = self.round.lock().expect("niangniang round lock");
+        let base = self.common.lock().expect("niangniang common state lock");
         if !self
             .states
             .lock()
@@ -36,13 +44,7 @@ impl ActiveRoom {
         {
             return None;
         }
-        let installed = service.room_common_state(&self.key)?;
-        if !Arc::ptr_eq(&installed, &self.common) {
-            return None;
-        }
-        let mut round = self.round.lock().expect("niangniang round lock");
         let status = {
-            let base = self.common.lock().expect("niangniang common state lock");
             if !base.stop_requested {
                 round.sync_presence(&base);
             }
@@ -54,6 +56,7 @@ impl ActiveRoom {
                         .all(|position| base.players.contains_key(&position)),
             }
         };
+        drop(base);
         Some(visit(service, &mut round, status))
     }
 

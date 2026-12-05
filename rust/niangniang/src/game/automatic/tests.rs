@@ -3,6 +3,8 @@ use super::*;
 use serde_json::json;
 use tokio::sync::oneshot;
 
+mod pruned_failure;
+
 struct Fixture {
     active: ActiveRoom,
     handler: NiangniangHandler,
@@ -10,10 +12,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_player_count(4)
+    }
+
+    fn with_player_count(count: u64) -> Self {
         let mut handler = NiangniangHandler::default();
         let mut service = RoomService::default();
         for (key, owner) in [("primary", 1), ("other", 11)] {
-            for session in owner..owner + 4 {
+            for session in owner..owner + count {
                 let joined = request(
                     &mut handler,
                     &mut service,
@@ -26,6 +32,20 @@ impl Fixture {
                     Routes::JOIN as i32,
                     WsResponseCode::JOINED
                 ));
+                if session == owner && count != 4 {
+                    let configured = request(
+                        &mut handler,
+                        &mut service,
+                        owner,
+                        Routes::SETTING as i32,
+                        json!({"current_configs": {"player_count": count}}),
+                    );
+                    assert!(response(
+                        &configured,
+                        Routes::SETTING as i32,
+                        WsResponseCode::OK
+                    ));
+                }
             }
             let started = request(
                 &mut handler,
