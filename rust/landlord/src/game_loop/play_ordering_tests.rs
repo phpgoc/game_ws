@@ -1,7 +1,6 @@
 use super::coverage_tests::loop_room;
 use super::*;
 use std::task::Poll;
-use ws_common::CommonGameState;
 
 #[derive(Clone, Copy, Debug)]
 enum Case {
@@ -54,7 +53,7 @@ async fn advance(
     state: &Arc<std::sync::Mutex<LandlordLoopState>>,
     room: &Arc<Mutex<RoomService>>,
     senders: &SessionSenders,
-    common: &Arc<std::sync::Mutex<CommonGameState>>,
+    common: &LoopIdentity,
 ) {
     if matches!(case, Case::NextRound) {
         let _ = handle_settlement_phase(
@@ -102,9 +101,9 @@ fn facts(state: &Arc<std::sync::Mutex<LandlordLoopState>>) -> serde_json::Value 
 }
 
 async fn ordered(case: Case) {
-    let (room, state, _) = loop_room();
+    let (room, state, states) = loop_room();
     prepare(case, &state);
-    let common = state.lock().unwrap().base.clone();
+    let common = LoopIdentity::new("room", &state, &states);
     let (sender, mut messages, _) = ws_common::session_sender_channel(16);
     let senders: SessionSenders = Arc::new(Mutex::new(HashMap::from([(1, sender)])));
     let sending = senders.lock().await;
@@ -133,7 +132,10 @@ async fn ordered(case: Case) {
     .await
     .expect("play transition");
     assert!(state.try_lock().is_ok(), "game lock held while queuing");
-    assert!(common.try_lock().is_ok(), "common lock held while queuing");
+    assert!(
+        state.lock().unwrap().base.try_lock().is_ok(),
+        "common lock held while queuing"
+    );
     let locked = tokio::time::timeout(Duration::from_millis(40), room.lock())
         .await
         .is_err();
@@ -239,9 +241,9 @@ async fn settlement_redeal_is_ordered() {
 }
 
 async fn waits_for_service(case: Case) {
-    let (room, state, _) = loop_room();
+    let (room, state, states) = loop_room();
     prepare(case, &state);
-    let common = state.lock().unwrap().base.clone();
+    let common = LoopIdentity::new("room", &state, &states);
     let senders = Arc::new(Mutex::new(HashMap::new()));
     let holding = room.lock().await;
     let before = facts(&state);
@@ -289,9 +291,9 @@ async fn rechecks(case: Case) {
         if matches!((case, change), (Case::NextRound, Change::NoAction)) {
             continue;
         }
-        let (room, state, _) = loop_room();
+        let (room, state, states) = loop_room();
         prepare(case, &state);
-        let common = state.lock().unwrap().base.clone();
+        let common = LoopIdentity::new("room", &state, &states);
         let (sender, mut messages, _) = ws_common::session_sender_channel(16);
         let senders = Arc::new(Mutex::new(HashMap::from([(1, sender)])));
         let mut holding = room.lock().await;
@@ -304,10 +306,10 @@ async fn rechecks(case: Case) {
         let mut replacement = None;
         match change {
             Change::Pause => {
-                common.lock().unwrap().pause();
+                state.lock().unwrap().base.lock().unwrap().pause();
             }
             Change::Stop => {
-                common.lock().unwrap().request_stop();
+                state.lock().unwrap().base.lock().unwrap().request_stop();
             }
             Change::Replace => {
                 replacement = holding.reset_room_common_state_for_new_game("room");
@@ -350,9 +352,9 @@ async fn settlement_rechecks_lifecycle_after_service_wait() {
 
 #[tokio::test]
 async fn completed_play_is_consumed_once() {
-    let (room, state, _) = loop_room();
+    let (room, state, states) = loop_room();
     prepare(Case::Win, &state);
-    let common = state.lock().unwrap().base.clone();
+    let common = LoopIdentity::new("room", &state, &states);
     let (sender, mut messages, _) = ws_common::session_sender_channel(16);
     let senders = Arc::new(Mutex::new(HashMap::from([(1, sender)])));
     advance(Case::Win, &state, &room, &senders, &common).await;
@@ -368,9 +370,9 @@ async fn completed_play_is_consumed_once() {
 
 #[tokio::test]
 async fn pause_during_settlement_delay_preserves_round_until_resumed() {
-    let (room, state, _) = loop_room();
+    let (room, state, states) = loop_room();
     prepare(Case::NextRound, &state);
-    let common = state.lock().unwrap().base.clone();
+    let common = LoopIdentity::new("room", &state, &states);
     let (sender, mut messages, _) = ws_common::session_sender_channel(16);
     let senders = Arc::new(Mutex::new(HashMap::from([(1, sender)])));
     let configs = HashMap::from([("settlement_time".into(), 1)]);
@@ -380,7 +382,7 @@ async fn pause_during_settlement_delay_preserves_round_until_resumed() {
         futures_util::poll!(action.as_mut()),
         Poll::Pending
     ));
-    common.lock().unwrap().pause();
+    state.lock().unwrap().base.lock().unwrap().pause();
     let before = facts(&state);
     assert!(!action.await);
     assert_eq!(facts(&state), before);
@@ -388,7 +390,7 @@ async fn pause_during_settlement_delay_preserves_round_until_resumed() {
         messages.try_recv(),
         Err(tokio::sync::mpsc::error::TryRecvError::Empty)
     ));
-    common.lock().unwrap().resume();
+    state.lock().unwrap().base.lock().unwrap().resume();
     advance(Case::NextRound, &state, &room, &senders, &common).await;
     assert_eq!(state.lock().unwrap().call_position, 1);
     assert_eq!(state.lock().unwrap().phase, LandlordPhase::Start);

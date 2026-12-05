@@ -4,6 +4,7 @@ use super::ai_decision::PreparedAiAction;
 use super::*;
 
 type State = Arc<std::sync::Mutex<LandlordLoopState>>;
+#[cfg(test)]
 type Common = Arc<std::sync::Mutex<ws_common::CommonGameState>>;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,7 +55,7 @@ pub(super) struct Context<'a> {
     state: &'a State,
     service: &'a Arc<Mutex<RoomService>>,
     senders: &'a SessionSenders,
-    common: &'a Common,
+    identity: &'a LoopIdentity,
 }
 
 impl<'a> Context<'a> {
@@ -63,14 +64,14 @@ impl<'a> Context<'a> {
         state: &'a State,
         service: &'a Arc<Mutex<RoomService>>,
         senders: &'a SessionSenders,
-        common: &'a Common,
+        identity: &'a LoopIdentity,
     ) -> Self {
         Self {
             key,
             state,
             service,
             senders,
-            common,
+            identity,
         }
     }
 
@@ -86,7 +87,7 @@ impl<'a> Context<'a> {
 
     pub(super) async fn prepare(&self, turn: &mut WaitingTurn) -> Step {
         let room = self.service.lock().await;
-        if !room_matches_common(&room, self.key, self.common) {
+        if !self.identity.is_current(&room) {
             return Step::Stop;
         }
         let should_promote = {
@@ -146,7 +147,7 @@ impl<'a> Context<'a> {
         prepared: Option<PreparedAiAction>,
     ) -> Step {
         let room = self.service.lock().await;
-        if !room_matches_common(&room, self.key, self.common) {
+        if !self.identity.is_current(&room) {
             return Step::Stop;
         }
         let member = room.room_position_has_active_membership(self.key, turn.position);

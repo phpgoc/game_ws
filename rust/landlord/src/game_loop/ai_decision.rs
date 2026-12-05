@@ -59,25 +59,35 @@ fn calculation_slots() -> Arc<tokio::sync::Semaphore> {
 }
 
 #[cfg(feature = "official")]
-pub(super) async fn prepare_ai_action(
+pub(super) async fn prepare_ai_action_live<Check: std::future::Future<Output = bool> + Send>(
     state: &Arc<std::sync::Mutex<LandlordLoopState>>,
+    is_live: impl Fn() -> Check + Sync,
 ) -> Option<PreparedAiAction> {
-    prepare_with(state, calculation_slots(), |observation| {
-        if observation.phase == LandlordPhase::CallLandlord {
-            (Some(choose_bid_from_observation(&observation)), None)
-        } else {
-            (None, Some(choose_play_from_observation(&observation)))
-        }
-    })
+    prepare_with_live(
+        state,
+        calculation_slots(),
+        |observation| {
+            if observation.phase == LandlordPhase::CallLandlord {
+                (Some(choose_bid_from_observation(&observation)), None)
+            } else {
+                (None, Some(choose_play_from_observation(&observation)))
+            }
+        },
+        is_live,
+    )
     .await
 }
 
 #[cfg(feature = "official")]
-async fn prepare_with(
+pub(super) async fn prepare_with_live<Check: std::future::Future<Output = bool> + Send>(
     state: &Arc<std::sync::Mutex<LandlordLoopState>>,
     slots: Arc<tokio::sync::Semaphore>,
     calculate: impl FnOnce(AiObservation) -> (Option<u8>, Option<Vec<i32>>) + Send + 'static,
+    is_live: impl Fn() -> Check + Sync,
 ) -> Option<PreparedAiAction> {
+    if !is_live().await {
+        return None;
+    }
     let (observation, control_revision) = {
         let state = state.lock().unwrap();
         if !active_ai_turn(&state) {
@@ -105,13 +115,16 @@ async fn prepare_with(
     };
     let ws_common::AutomaticCalculation::Current(result) = ws_common::calculate_automatic_action(
         slots,
-        || std::future::ready(prepared.is_current(&state.lock().unwrap())),
+        || async { is_live().await && prepared.is_current(&state.lock().unwrap()) },
         move || Some(calculate(observation)),
     )
     .await
     else {
         return None;
     };
+    if !is_live().await {
+        return None;
+    }
     let state = state.lock().unwrap();
     if !prepared.is_current(&state) {
         return None;
@@ -158,9 +171,13 @@ async fn prepare_with(
 }
 
 #[cfg(not(feature = "official"))]
-pub(super) async fn prepare_ai_action(
+pub(super) async fn prepare_ai_action_live<Check: std::future::Future<Output = bool> + Send>(
     state: &Arc<std::sync::Mutex<LandlordLoopState>>,
+    is_live: impl Fn() -> Check + Sync,
 ) -> Option<PreparedAiAction> {
+    if !is_live().await {
+        return None;
+    }
     let state = state.lock().unwrap();
     if !active_ai_turn(&state) {
         return None;
@@ -178,6 +195,22 @@ pub(super) async fn prepare_ai_action(
         bid: (state.phase == LandlordPhase::CallLandlord)
             .then(|| choose_bid(&state, state.current_position)),
     })
+}
+
+#[cfg(test)]
+pub(super) async fn prepare_ai_action(
+    state: &Arc<std::sync::Mutex<LandlordLoopState>>,
+) -> Option<PreparedAiAction> {
+    prepare_ai_action_live(state, || async { true }).await
+}
+
+#[cfg(all(test, feature = "official"))]
+async fn prepare_with(
+    state: &Arc<std::sync::Mutex<LandlordLoopState>>,
+    slots: Arc<tokio::sync::Semaphore>,
+    calculate: impl FnOnce(AiObservation) -> (Option<u8>, Option<Vec<i32>>) + Send + 'static,
+) -> Option<PreparedAiAction> {
+    prepare_with_live(state, slots, calculate, || async { true }).await
 }
 
 #[cfg(all(test, feature = "official"))]

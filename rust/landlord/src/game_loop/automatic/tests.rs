@@ -6,12 +6,13 @@ type TestRoom = (
     Arc<Mutex<RoomService>>,
     State,
     Common,
+    LoopIdentity,
     SessionSenders,
     tokio::sync::mpsc::Receiver<tokio_tungstenite::tungstenite::Message>,
 );
 
 async fn fixture(controlled: bool) -> TestRoom {
-    let (room, state, _) = loop_room();
+    let (room, state, states) = loop_room();
     room.lock().await.set_session_active_membership(1, true);
     let common = state.lock().unwrap().base.clone();
     {
@@ -27,7 +28,8 @@ async fn fixture(controlled: bool) -> TestRoom {
     }
     let (sender, messages, _) = ws_common::session_sender_channel(16);
     let senders = Arc::new(Mutex::new(HashMap::from([(1, sender)])));
-    (room, state, common, senders, messages)
+    let identity = LoopIdentity::new("room", &state, &states);
+    (room, state, common, identity, senders, messages)
 }
 
 fn facts(state: &State) -> serde_json::Value {
@@ -104,8 +106,8 @@ async fn promotion_rechecks_state_and_membership_after_waiting_for_service() {
         Change::Human,
         Change::Membership,
     ] {
-        let (room, state, common, senders, mut messages) = fixture(false).await;
-        let context = Context::new("room", &state, &room, &senders, &common);
+        let (room, state, common, identity, senders, mut messages) = fixture(false).await;
+        let context = Context::new("room", &state, &room, &senders, &identity);
         let mut holding = room.lock().await;
         let before_wait = facts(&state);
         let mut turn = WaitingTurn::capture(&state);
@@ -148,9 +150,9 @@ async fn prepared_action_rechecks_lifecycle_and_control_after_waiting_for_servic
         Change::Human,
         Change::Control,
     ] {
-        let (room, state, common, senders, mut messages) = fixture(true).await;
+        let (room, state, common, identity, senders, mut messages) = fixture(true).await;
         let plan = prepare_ai_action(&state).await.unwrap();
-        let context = Context::new("room", &state, &room, &senders, &common);
+        let context = Context::new("room", &state, &room, &senders, &identity);
         let mut holding = room.lock().await;
         let before_wait = facts(&state);
         let action = context.commit(WaitingTurn::capture(&state), Some(plan));
@@ -184,10 +186,10 @@ async fn prepared_action_rechecks_lifecycle_and_control_after_waiting_for_servic
 
 #[tokio::test]
 async fn human_countdown_does_not_wait_for_an_outbound_queue_without_events() {
-    let (room, state, common, senders, mut messages) = fixture(false).await;
+    let (room, state, _common, identity, senders, mut messages) = fixture(false).await;
     state.lock().unwrap().set_turn_countdown(3);
     let _sending = senders.lock().await;
-    let context = Context::new("room", &state, &room, &senders, &common);
+    let context = Context::new("room", &state, &room, &senders, &identity);
     let mut turn = WaitingTurn::capture(&state);
     {
         let action = context.prepare(&mut turn);
@@ -215,7 +217,7 @@ async fn human_countdown_does_not_wait_for_an_outbound_queue_without_events() {
 
 #[tokio::test]
 async fn promotion_publishes_control_before_computing_an_action() {
-    let (room, state, _) = loop_room();
+    let (room, state, states) = loop_room();
     room.lock().await.set_session_active_membership(1, true);
     let common = state.lock().unwrap().base.clone();
     {
@@ -226,7 +228,8 @@ async fn promotion_publishes_control_before_computing_an_action() {
     let (sender, mut messages, _) = ws_common::session_sender_channel(16);
     let senders = Arc::new(Mutex::new(HashMap::from([(1, sender)])));
     let holding = senders.lock().await;
-    let context = Context::new("room", &state, &room, &senders, &common);
+    let identity = LoopIdentity::new("room", &state, &states);
+    let context = Context::new("room", &state, &room, &senders, &identity);
     let mut turn = WaitingTurn::capture(&state);
     let preparing = context.prepare(&mut turn);
     tokio::pin!(preparing);

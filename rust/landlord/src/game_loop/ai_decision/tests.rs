@@ -189,7 +189,7 @@ async fn calculation_releases_both_game_locks_and_keeps_the_runtime_responsive()
 #[tokio::test(flavor = "current_thread")]
 async fn calculation_after_timeout_promotion_keeps_service_available() {
     use crate::game_loop::automatic::{Context, Step, WaitingTurn};
-    let (room, state, _) = crate::game_loop::coverage_tests::loop_room();
+    let (room, state, states) = crate::game_loop::coverage_tests::loop_room();
     room.lock().await.set_session_active_membership(1, true);
     let common = state.lock().unwrap().base.clone();
     {
@@ -203,7 +203,8 @@ async fn calculation_after_timeout_promotion_keeps_service_available() {
         game.set_turn_countdown(0);
     }
     let senders = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-    let context = Context::new("room", &state, &room, &senders, &common);
+    let identity = LoopIdentity::new("room", &state, &states);
+    let context = Context::new("room", &state, &room, &senders, &identity);
     let mut turn = WaitingTurn::capture(&state);
     assert_eq!(context.prepare(&mut turn).await, Step::Continue);
     let release = Release::new();
@@ -355,7 +356,7 @@ async fn public_entry_matches_the_formal_policy_and_falls_back_for_illegal_resul
 #[tokio::test]
 async fn a_timed_out_landlord_is_committed_once_with_the_timeout_play() {
     use crate::game_loop::automatic::{Context, Step, WaitingTurn};
-    let (room, state, _) = crate::game_loop::coverage_tests::loop_room();
+    let (room, state, states) = crate::game_loop::coverage_tests::loop_room();
     let common = state.lock().unwrap().base.clone();
     common.lock().unwrap().mark_ai_takeover_position(0);
     {
@@ -374,7 +375,8 @@ async fn a_timed_out_landlord_is_committed_once_with_the_timeout_play() {
         .unwrap();
     assert_eq!(slots.available_permits(), 0);
     let senders = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-    let context = Context::new("room", &state, &room, &senders, &common);
+    let identity = LoopIdentity::new("room", &state, &states);
+    let context = Context::new("room", &state, &room, &senders, &identity);
     let turn = WaitingTurn::capture(&state);
     assert_eq!(context.commit(turn, Some(prepared)).await, Step::Continue);
     release.unblock();

@@ -18,7 +18,15 @@ use crate::game_state::{LandlordLoopState, LandlordPlayRecord};
 
 mod ai_decision;
 mod automatic;
+mod identity;
+use identity::LoopIdentity;
+
+#[cfg(test)]
+#[path = "game_loop/registry_tests.rs"]
+mod registry_tests;
+#[cfg(test)]
 use ai_decision::prepare_ai_action;
+use ai_decision::prepare_ai_action_live;
 use automatic::{Context as AutomaticContext, Step as AutomaticStep, WaitingTurn};
 
 const AI_ACTION_DELAY: Duration = Duration::from_millis(300);
@@ -127,10 +135,10 @@ async fn handle_call_landlord_phase(
     configs: &std::collections::HashMap<String, i32>,
     room_service: &Arc<Mutex<RoomService>>,
     senders: &SessionSenders,
-    expected_common: &Arc<std::sync::Mutex<ws_common::CommonGameState>>,
+    identity: &LoopIdentity,
 ) {
     let rs = room_service.lock().await;
-    if !room_matches_common(&rs, room_key, expected_common) {
+    if !identity.is_current(&rs) {
         return;
     }
     let (open_hidden_event, next_turn_position, phase_changed): CallLandlordTransition = {
@@ -250,10 +258,10 @@ async fn handle_play_phase(
     room_key: &str,
     room_service: &Arc<Mutex<RoomService>>,
     senders: &SessionSenders,
-    expected_common: &Arc<std::sync::Mutex<ws_common::CommonGameState>>,
+    identity: &LoopIdentity,
 ) -> bool {
     let rs = room_service.lock().await;
-    if !room_matches_common(&rs, room_key, expected_common) {
+    if !identity.is_current(&rs) {
         return true;
     }
     let mut game_over = false;
@@ -433,7 +441,7 @@ async fn handle_play_phase(
         crate::official::settle_round(
             &rs,
             room_key,
-            expected_common,
+            &identity.common,
             landlord_position,
             is_landlord_win,
             settlement.round_score,
@@ -452,7 +460,7 @@ async fn handle_settlement_phase(
     configs: &std::collections::HashMap<String, i32>,
     room_service: &Arc<Mutex<RoomService>>,
     senders: &SessionSenders,
-    expected_common: &Arc<std::sync::Mutex<ws_common::CommonGameState>>,
+    identity: &LoopIdentity,
 ) -> bool {
     // A disconnected seat stays in the roster and is auto-played as away.
     // Common requests stop only when a player really quits or the final
@@ -473,7 +481,7 @@ async fn handle_settlement_phase(
         return true;
     }
     let rs = room_service.lock().await;
-    if !room_matches_common(&rs, room_key, expected_common) {
+    if !identity.is_current(&rs) {
         return true;
     }
     let (phase, position) = {
@@ -510,10 +518,10 @@ async fn handle_start_phase(
     room_service: &Arc<Mutex<RoomService>>,
     senders: &SessionSenders,
     configs: &std::collections::HashMap<String, i32>,
-    expected_common: &Arc<std::sync::Mutex<ws_common::CommonGameState>>,
+    identity: &LoopIdentity,
 ) -> bool {
     let rs = room_service.lock().await;
-    if !room_matches_common(&rs, room_key, expected_common) {
+    if !identity.is_current(&rs) {
         return true;
     }
     // 发牌与进入叫分阶段一次提交，重连只会观察到完整的转场。
@@ -843,7 +851,7 @@ pub(crate) fn start_game_loop(
     let supervisor_service = Arc::clone(&room_service);
     let supervisor_senders = Arc::clone(&senders);
     guard.spawn(supervisor_service, supervisor_senders, async move {
-        let expected_common = { Arc::clone(&state.lock().unwrap().base) };
+        let identity = LoopIdentity::new(&room_key, &state, &loop_states);
         let sorted_positions: Vec<usize> = {
             let s = state.lock().unwrap();
             let mut p: Vec<usize> = s.players_snapshot().keys().copied().collect();
@@ -854,7 +862,7 @@ pub(crate) fn start_game_loop(
         // Read configs once; they won't change mid-game.
         let configs: std::collections::HashMap<String, i32> = {
             let room_service = room_service.lock().await;
-            if room_matches_common(&room_service, &room_key, &expected_common) {
+            if identity.is_current(&room_service) {
                 room_service.room_configs(&room_key).unwrap_or_default()
             } else {
                 HashMap::new()
@@ -862,12 +870,9 @@ pub(crate) fn start_game_loop(
         };
 
         loop {
-            if state.lock().unwrap().stop_requested() {
-                break;
-            }
             // 断线状态与 AWAY 入队在同一段服务锁内提交，避免重连通知先行。
             let room_guard = room_service.lock().await;
-            if !room_matches_common(&room_guard, &room_key, &expected_common) {
+            if !identity.is_current(&room_guard) {
                 break;
             }
 
@@ -920,7 +925,7 @@ pub(crate) fn start_game_loop(
                         &room_service,
                         &senders,
                         &configs,
-                        &expected_common,
+                        &identity,
                     )
                     .await;
                     if should_stop {
@@ -941,7 +946,10 @@ pub(crate) fn start_game_loop(
                         let waiting_phase = turn.phase;
                         let waiting_position = turn.position;
                         let mut ai_plan = if waiting_for_ai {
-                            let Some(plan) = prepare_ai_action(&state).await else {
+                            let Some(plan) =
+                                prepare_ai_action_live(&state, || identity.is_live(&room_service))
+                                    .await
+                            else {
                                 continue;
                             };
                             Some(plan)
@@ -960,7 +968,7 @@ pub(crate) fn start_game_loop(
                             &state,
                             &room_service,
                             &senders,
-                            &expected_common,
+                            &identity,
                         );
                         match automatic.prepare(&mut turn).await {
                             AutomaticStep::Stop => break,
@@ -980,7 +988,9 @@ pub(crate) fn start_game_loop(
                                     .is_none_or(|prepared| !prepared.is_current(&s))
                         };
                         if prepare_now {
-                            ai_plan = prepare_ai_action(&state).await;
+                            ai_plan =
+                                prepare_ai_action_live(&state, || identity.is_live(&room_service))
+                                    .await;
                             if ai_plan.is_none() {
                                 continue;
                             }
@@ -1006,7 +1016,7 @@ pub(crate) fn start_game_loop(
                                 &configs,
                                 &room_service,
                                 &senders,
-                                &expected_common,
+                                &identity,
                             )
                             .await;
                         }
@@ -1018,7 +1028,7 @@ pub(crate) fn start_game_loop(
                                 &room_key,
                                 &room_service,
                                 &senders,
-                                &expected_common,
+                                &identity,
                             )
                             .await;
                         }
@@ -1032,7 +1042,7 @@ pub(crate) fn start_game_loop(
                         &configs,
                         &room_service,
                         &senders,
-                        &expected_common,
+                        &identity,
                     )
                     .await
                     {
@@ -1042,18 +1052,7 @@ pub(crate) fn start_game_loop(
             }
         }
 
-        // Cleanup
-        room_service
-            .lock()
-            .await
-            .clear_room_game_state_if_same(&room_key, &expected_common);
-        let mut states = loop_states.lock().unwrap();
-        if states
-            .get(&room_key)
-            .is_some_and(|current| Arc::ptr_eq(current, &state))
-        {
-            states.remove(&room_key);
-        }
+        identity.cleanup(&room_service).await;
     });
 }
 
@@ -1524,7 +1523,14 @@ mod tests {
                 room_key,
                 &room,
                 &senders,
-                &common,
+                &LoopIdentity::new(
+                    room_key,
+                    &state,
+                    &Arc::new(std::sync::Mutex::new(HashMap::from([(
+                        room_key.to_owned(),
+                        state.clone()
+                    )])))
+                ),
             )
             .await
         );

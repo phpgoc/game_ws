@@ -11,7 +11,7 @@ use ws_common::{ClientRequest, RoomService, SessionSenders};
 use crate::game_state::{LandlordGameState, LandlordLoopState};
 
 use super::{
-    AutoActionReason, DEFAULT_SETTLEMENT_TIME_SECONDS, activate_ai_bomb_signal,
+    AutoActionReason, DEFAULT_SETTLEMENT_TIME_SECONDS, LoopIdentity, activate_ai_bomb_signal,
     choose_timeout_play, clear_stale_ai_bomb_signal, fixed_wait_seconds, handle_automatic_action,
     handle_call_landlord_phase, handle_play_phase, handle_settlement_phase, handle_start_phase,
     sleep_or_stop, start_game_loop,
@@ -205,7 +205,7 @@ async fn sleep_helper_reports_stops_before_waiting() {
 async fn call_landlord_phase_redeals_advances_and_assigns_the_highest_bidder() {
     let (room_service, state, _loop_states) = loop_room();
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
-    let common = Arc::clone(&state.lock().unwrap().base);
+    let common = LoopIdentity::new("room", &state, &_loop_states);
     let positions = [0, 1, 2];
 
     {
@@ -292,7 +292,7 @@ async fn call_landlord_phase_redeals_advances_and_assigns_the_highest_bidder() {
 async fn play_phase_records_passes_cards_and_a_new_round_leader() {
     let (room_service, state, _loop_states) = loop_room();
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
-    let common = Arc::clone(&state.lock().unwrap().base);
+    let common = LoopIdentity::new("room", &state, &_loop_states);
     let positions = [0, 1, 2];
 
     {
@@ -381,7 +381,7 @@ async fn play_phase_records_passes_cards_and_a_new_round_leader() {
 async fn settlement_phase_redeals_without_waiting_when_configured_to_zero() {
     let (room_service, state, _loop_states) = loop_room();
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
-    let common = Arc::clone(&state.lock().unwrap().base);
+    let common = LoopIdentity::new("room", &state, &_loop_states);
     let configs = HashMap::from([("settlement_time".to_owned(), 0)]);
     state.lock().unwrap().phase = LandlordPhase::Settlement;
 
@@ -411,7 +411,7 @@ fn settlement_phase_defaults_to_fifteen_seconds() {
 async fn start_phase_guards_stopped_nonstart_and_replaced_rooms() {
     let (room_service, state, _loop_states) = loop_room();
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));
-    let common = Arc::clone(&state.lock().unwrap().base);
+    let common = LoopIdentity::new("room", &state, &_loop_states);
     let positions = [0, 1, 2];
 
     assert_eq!(fixed_wait_seconds(&HashMap::new(), "missing", 5), 5);
