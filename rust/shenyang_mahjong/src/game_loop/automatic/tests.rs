@@ -8,6 +8,60 @@ use ws_common::ClientRequest;
 type TestState = Arc<StateMutex<ShenyangMahjongLoopState>>;
 type TestRoom = Arc<Mutex<RoomService>>;
 
+#[tokio::test]
+async fn control_round_trip_keeps_old_turn_and_claim_work_invalid() {
+    for claims in [false, true] {
+        let (room, state, _) = loop_room(5);
+        let position = if claims { 2 } else { 0 };
+        let pending = {
+            let mut game = state.lock().unwrap();
+            if claims {
+                prepare_discard_claim(&mut game, false);
+            } else {
+                prepare_turn(&mut game);
+            }
+            {
+                let mut common = game.base.lock().unwrap();
+                common.ai_positions.remove(&position);
+                common.set_member_position(position, true);
+                common.mark_away(position);
+                common.mark_ai_takeover_position(position);
+            }
+            Pending::new(&game, &HashMap::new()).unwrap()
+        };
+        assert!(Live::matches(
+            &pending.window,
+            &pending.input,
+            &state.lock().unwrap()
+        ));
+        {
+            let mut room = room.lock().await;
+            let common = state.lock().unwrap().base.clone();
+            let session = common.lock().unwrap().players[&position].0;
+            for route in [Routes::BACK, Routes::AWAY] {
+                room.handle_common_request(
+                    session,
+                    &ClientRequest {
+                        route: route as i32,
+                        data: serde_json::Value::Null,
+                    },
+                    GameId::SHENYANG_MAHJONG,
+                    crate::game_setting::build_shenyang_mahjong_settings,
+                )
+                .unwrap();
+                assert_eq!(
+                    common.lock().unwrap().is_ai_takeover_position(position),
+                    matches!(route, Routes::AWAY)
+                );
+            }
+        }
+        let game = state.lock().unwrap();
+        assert!(!Live::matches(&pending.window, &pending.input, &game));
+        let fresh = Pending::new(&game, &HashMap::new()).unwrap();
+        assert!(Live::matches(&fresh.window, &fresh.input, &game));
+    }
+}
+
 async fn finish(
     room: TestRoom,
     state: TestState,
