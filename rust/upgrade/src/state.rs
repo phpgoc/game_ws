@@ -626,6 +626,10 @@ impl UpgradeGameState {
             return Err("not current turn");
         }
         let hand = self.private_hand(position);
+        // 网络输入先核对物理牌归属，再复制、解码和拆分牌型；计算量由实际手牌限制。
+        if cards.len() > hand.len() || !contains_cards(&hand, &cards) {
+            return Err("card is not in hand");
+        }
         let attempted_cards = cards.clone();
         let rules = self.combo_rules();
         let mut played_cards = cards;
@@ -635,9 +639,6 @@ impl UpgradeGameState {
             let Some(lead_combo) = combo::classify(&decoded, rules) else {
                 return Err("invalid play shape");
             };
-            if !contains_cards(&hand, &played_cards) {
-                return Err("card is not in hand");
-            }
             if matches!(lead_combo.kind, ComboKind::Throw { .. })
                 && let Some(fallback) = self
                     .opponent_hands(position)

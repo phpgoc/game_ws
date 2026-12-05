@@ -1014,10 +1014,14 @@ impl TractorGameState {
         {
             return Err("not current turn");
         }
+        let hand = self.hands.get(&position).cloned().unwrap_or_default();
+        // 网络输入先核对物理牌归属，再复制、解码和拆分牌型；计算量由实际手牌限制。
+        if cards.len() > hand.len() || !candidate_in_hand(&hand, &cards) {
+            return Err("card not in hand");
+        }
         if cards.iter().any(|card| Card::try_from(*card).is_err()) {
             return Err("invalid card");
         }
-        let hand = self.hands.get(&position).cloned().unwrap_or_default();
         let attempted_cards = cards.clone();
         let mut failed_throw = false;
         match self.lead_combo() {
@@ -1028,9 +1032,6 @@ impl TractorGameState {
                 let Some(proposed) = combo::classify(&cards, &self.rules) else {
                     return Err("invalid play shape");
                 };
-                if !candidate_in_hand(&hand, &cards) {
-                    return Err("card not in hand");
-                }
                 if matches!(proposed.kind, crate::combo::ComboKind::Throw { .. })
                     && let Some(fallback) = self.failed_throw_component(position, &cards)
                 {

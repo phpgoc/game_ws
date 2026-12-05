@@ -198,3 +198,100 @@ fn automatic_seat_rejects_manual_trump_selection_until_control_returns() {
 fn automatic_seat_rejects_manual_trump_declaration_until_control_returns() {
     assert_manual_control("declare");
 }
+
+#[test]
+fn invalid_card_ownership_is_rejected_before_shape_processing() {
+    for following in [false, true] {
+        for cards in [
+            vec![1; 8_000],
+            vec![1, 1],
+            vec![1, 14],
+            vec![3, 29],
+            vec![i32::MIN],
+        ] {
+            let (mut handler, mut rooms, state) = ready_room("play");
+            if following {
+                state
+                    .lock()
+                    .unwrap()
+                    .current_trick
+                    .push(share_type_public::WsUpgradePlayedCards {
+                        position: 3,
+                        name: "p4".into(),
+                        cards: vec![101],
+                    });
+            }
+            let common = state.lock().unwrap().base.clone();
+            let before = format!("{:?}", state.lock().unwrap());
+            // 使用状态接口的错误类型证明先检查了归属，而非碰巧被牌型/阶段挡住。
+            let error = state
+                .lock()
+                .unwrap()
+                .play_cards(0, cards.clone())
+                .unwrap_err();
+            assert_eq!(error, "card is not in hand");
+            assert_eq!(format!("{:?}", state.lock().unwrap()), before);
+            let rejected = handler.handle_game_request(
+                &mut rooms,
+                1,
+                ClientRequest {
+                    route: Routes::PLAY as i32,
+                    data: json!({"cards": cards}),
+                },
+            );
+            assert_eq!(
+                response_code(&rejected),
+                WsResponseCode::NO_PERMISSION as i32
+            );
+            assert_eq!(rejected.messages.len(), 1);
+            assert_eq!(rejected.messages[0].recipient, 1);
+            assert_eq!(format!("{:?}", state.lock().unwrap()), before);
+            assert!(Arc::ptr_eq(
+                &common,
+                &rooms.room_common_state(ROOM).unwrap()
+            ));
+            let accepted = handler.handle_game_request(
+                &mut rooms,
+                1,
+                ClientRequest {
+                    route: Routes::PLAY as i32,
+                    data: json!({"cards": [1]}),
+                },
+            );
+            assert_eq!(response_code(&accepted), WsResponseCode::OK as i32);
+            assert_eq!(state.lock().unwrap().hands[&0], vec![2, 3]);
+        }
+    }
+}
+
+#[test]
+fn distinct_deck_copies_remain_playable_after_ownership_validation() {
+    for following in [false, true] {
+        let (mut handler, mut rooms, state) = ready_room("play");
+        {
+            let mut game = state.lock().unwrap();
+            game.hands.insert(0, vec![1, 101, 2, 3]);
+            if following {
+                game.current_trick
+                    .push(share_type_public::WsUpgradePlayedCards {
+                        position: 3,
+                        name: "p4".into(),
+                        cards: vec![14, 114],
+                    });
+            }
+        }
+        let accepted = handler.handle_game_request(
+            &mut rooms,
+            1,
+            ClientRequest {
+                route: Routes::PLAY as i32,
+                data: json!({"cards": [1, 101]}),
+            },
+        );
+        assert_eq!(response_code(&accepted), WsResponseCode::OK as i32);
+        let game = state.lock().unwrap();
+        assert_eq!(game.hands[&0], vec![2, 3]);
+        assert_eq!(game.current_trick.last().unwrap().cards, vec![1, 101]);
+        assert_eq!(game.current_position, 1);
+    }
+}
