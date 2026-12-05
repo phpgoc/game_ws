@@ -14,6 +14,9 @@ mod automatic;
 #[path = "tests/countdown.rs"]
 mod countdown;
 
+#[path = "tests/registry.rs"]
+mod registry;
+
 fn step(state: &mut DominoesRoundState, tick: Option<i32>) -> LoopStep {
     let room = RoomService::default();
     let mut dispatch = Dispatch::default();

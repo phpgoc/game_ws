@@ -57,7 +57,7 @@ fn join(room: &mut RoomService, session: SessionId, key: &str) {
     assert_eq!(room.room_key_of(session).as_deref(), Some(key));
 }
 
-fn table() -> (Arc<GameLoop>, tokio::sync::mpsc::Receiver<Message>) {
+pub(super) fn table() -> (Arc<GameLoop>, tokio::sync::mpsc::Receiver<Message>) {
     let mut room = RoomService::default();
     for session in 1..=3 {
         join(&mut room, session, ROOM);
@@ -87,6 +87,10 @@ fn table() -> (Arc<GameLoop>, tokio::sync::mpsc::Receiver<Message>) {
     (
         Arc::new(GameLoop {
             key: ROOM.to_owned(),
+            states: Arc::new(Mutex::new(HashMap::from([(
+                ROOM.to_owned(),
+                Arc::clone(&inner),
+            )]))),
             state: inner,
             service: Arc::new(AsyncMutex::new(room)),
             senders: Arc::new(AsyncMutex::new(HashMap::from([(1, sender)]))),
@@ -96,7 +100,7 @@ fn table() -> (Arc<GameLoop>, tokio::sync::mpsc::Receiver<Message>) {
     )
 }
 
-async fn blocked_choice(
+pub(super) async fn blocked_choice(
     game: Arc<GameLoop>,
     slots: Arc<Semaphore>,
 ) -> (

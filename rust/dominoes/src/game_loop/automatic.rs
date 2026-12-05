@@ -82,8 +82,7 @@ pub(super) fn calculation_slots() -> Arc<Semaphore> {
 impl GameLoop {
     async fn is_current_turn(&self, turn: Turn) -> bool {
         let room = self.service.lock().await;
-        room_matches_common(&room, &self.key, &self.common)
-            && turn.matches(&self.state.lock().expect("dominoes state lock"))
+        self.is_current(&room) && turn.matches(&self.state.lock().expect("dominoes state lock"))
     }
 
     pub(super) async fn finish_decision(
@@ -106,7 +105,7 @@ impl GameLoop {
             return LoopStep::Again;
         };
         let room = self.service.lock().await;
-        if !room_matches_common(&room, &self.key, &self.common) {
+        if !self.is_current(&room) {
             return LoopStep::Stop;
         }
         let mut dispatch = Dispatch::default();

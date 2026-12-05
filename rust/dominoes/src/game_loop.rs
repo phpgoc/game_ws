@@ -87,6 +87,10 @@ fn remove_registry_state(room_key: &str, state: &StateHandle, states: &StateRegi
     if state.lock().expect("dominoes state lock").phase == DominoesPhase::GameOver {
         return;
     }
+    remove_registered_state_if_same(room_key, state, states);
+}
+
+fn remove_registered_state_if_same(room_key: &str, state: &StateHandle, states: &StateRegistry) {
     let mut states = states.lock().expect("dominoes registry lock");
     if states
         .get(room_key)
@@ -267,12 +271,39 @@ fn commit_automatic_play(
 struct GameLoop {
     key: String,
     state: StateHandle,
+    states: StateRegistry,
     service: Arc<AsyncMutex<RoomService>>,
     senders: SessionSenders,
     common: Arc<Mutex<CommonGameState>>,
 }
 
 impl GameLoop {
+    fn is_current(&self, room: &RoomService) -> bool {
+        if !room_matches_common(room, &self.key, &self.common) {
+            return false;
+        }
+        // 当前实例先检查两把锁，再查索引；提前移除损坏索引不能绕过监督。
+        {
+            let state = self.state.lock().expect("dominoes state lock");
+            drop(state.base.lock().expect("dominoes common state lock"));
+        }
+        self.states
+            .lock()
+            .expect("dominoes registry lock")
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.state))
+    }
+
+    async fn cleanup(&self) {
+        let room = self.service.lock().await;
+        if !room_matches_common(&room, &self.key, &self.common) {
+            // 已换局时不再读取旧锁，即使旧局已中毒或是终局，也只移除自己的索引。
+            remove_registered_state_if_same(&self.key, &self.state, &self.states);
+        } else if self.is_current(&room) {
+            remove_registry_state(&self.key, &self.state, &self.states);
+        }
+    }
+
     async fn advance(
         &self,
         tick_revision: Option<Countdown>,
@@ -282,7 +313,7 @@ impl GameLoop {
         + 'static,
     ) -> LoopStep {
         let room = self.service.lock().await;
-        if !room_matches_common(&room, &self.key, &self.common) {
+        if !self.is_current(&room) {
             return LoopStep::Stop;
         }
         let mut dispatch = Dispatch::default();
@@ -317,6 +348,7 @@ pub(crate) fn start_game_loop(
         let game = GameLoop {
             key: room_key,
             state,
+            states: Arc::clone(&states),
             service: room_service,
             senders,
             common,
@@ -342,7 +374,7 @@ pub(crate) fn start_game_loop(
                 LoopStep::Decide(_) => unreachable!("advance resolves AI decisions"),
             }
         }
-        remove_registry_state(&game.key, &game.state, &states);
+        game.cleanup().await;
     });
 }
 

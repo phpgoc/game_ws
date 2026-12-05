@@ -154,6 +154,10 @@ async fn pause_while_an_expired_tick_waits_for_the_room_lock_discards_only_that_
     let (sender, mut receiver, _) = session_sender_channel(32);
     let game = GameLoop {
         key: ROOM.to_owned(),
+        states: Arc::new(Mutex::new(std::collections::HashMap::from([(
+            ROOM.to_owned(),
+            Arc::clone(&state),
+        )]))),
         state,
         common,
         service: Arc::new(AsyncMutex::new(room)),
