@@ -50,6 +50,7 @@ fn state_for(
     let common = room.room_common_state(room_key).expect("room common state");
     let mut state = LandlordLoopState::new(common);
     state.phase = phase;
+    state.set_turn_countdown(11);
     state.current_position = 0;
     state.landlord_position = Some(0);
     state.hands = HashMap::from([(0, vec![2]), (1, vec![3]), (2, vec![4])]);

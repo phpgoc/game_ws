@@ -106,6 +106,117 @@ fn assert_response(dispatch: &Dispatch, route: i32, expected: WsResponseCode) {
     }
 }
 
+#[test]
+fn expired_bid_rejects_without_mutation_and_allows_a_new_operation_window() {
+    for score in [0, 3] {
+        assert_expired_operation(LandlordPhase::CallLandlord, json!({"score": score}));
+    }
+}
+
+#[test]
+fn expired_play_rejects_without_mutation_and_allows_a_new_operation_window() {
+    for cards in [vec![3], vec![]] {
+        assert_expired_operation(LandlordPhase::Play, json!({"cards": cards}));
+    }
+}
+
+fn assert_expired_operation(phase: LandlordPhase, data: Value) {
+    let (mut room, mut handler, state) = fixture(phase);
+    let route = if phase == LandlordPhase::CallLandlord {
+        LandlordRoutes::CALL_LANDLORD as i32
+    } else {
+        Routes::PLAY as i32
+    };
+    let common = room.room_common_state("pending").unwrap();
+    state.lock().unwrap().set_turn_countdown(0);
+    let before = facts(&state);
+    let rejected = handler.handle_game_request(
+        &mut room,
+        1,
+        ClientRequest {
+            route,
+            data: data.clone(),
+        },
+    );
+    assert_response(&rejected, route, WsResponseCode::NO_PERMISSION);
+    assert_eq!(
+        facts(&state),
+        before,
+        "an expired request must not change the turn"
+    );
+    assert!(Arc::ptr_eq(
+        &common,
+        &room.room_common_state("pending").unwrap()
+    ));
+    assert!(Arc::ptr_eq(&state, &handler.loop_state("pending").unwrap()));
+
+    // 正常开放的操作窗口仍接受同一个合法请求，不能误伤叫分、出牌和过牌。
+    state.lock().unwrap().set_turn_countdown(1);
+    let accepted = handler.handle_game_request(&mut room, 1, ClientRequest { route, data });
+    assert_response(&accepted, route, WsResponseCode::OK);
+    assert!(state.lock().unwrap().action_received());
+}
+
+#[tokio::test]
+async fn expired_bid_rejection_keeps_the_timeout_action_available() {
+    expired_operation_continues(LandlordPhase::CallLandlord).await;
+}
+
+#[tokio::test]
+async fn expired_play_rejection_keeps_the_timeout_action_available() {
+    expired_operation_continues(LandlordPhase::Play).await;
+}
+
+async fn expired_operation_continues(phase: LandlordPhase) {
+    let (mut room, mut handler, state) = fixture(phase);
+    let (route, data) = if phase == LandlordPhase::CallLandlord {
+        (LandlordRoutes::CALL_LANDLORD as i32, json!({"score": 3}))
+    } else {
+        (Routes::PLAY as i32, json!({"cards": [3]}))
+    };
+    state.lock().unwrap().set_turn_countdown(0);
+    let before = facts(&state);
+    let rejected = handler.handle_game_request(&mut room, 1, ClientRequest { route, data });
+    assert_response(&rejected, route, WsResponseCode::NO_PERMISSION);
+    assert_eq!(facts(&state), before);
+
+    let room = Arc::new(Mutex::new(room));
+    let guard = room.lock().await.game_loop_guard("pending").unwrap();
+    start_game_loop(
+        "pending".into(),
+        state.clone(),
+        room.clone(),
+        Arc::new(Mutex::new(HashMap::new())),
+        handler.loop_states.clone(),
+        guard,
+    );
+    wait_until(|| state.lock().unwrap().current_position == 1).await;
+    {
+        let game = state.lock().unwrap();
+        assert!(game.is_away(0));
+        assert!(!game.action_received());
+        assert!(game.current_play.is_empty());
+        if phase == LandlordPhase::CallLandlord {
+            assert_eq!(game.call_history, vec![(0, 0)]);
+            assert_eq!(game.score, 0);
+        } else {
+            assert_eq!(game.play_history.len(), 4);
+            assert!(game.play_history.last().unwrap().cards.is_empty());
+            assert_eq!(game.hands[&0], (3..=21).collect::<Vec<_>>());
+        }
+    }
+    let data = if phase == LandlordPhase::CallLandlord {
+        json!({"score": 1})
+    } else {
+        json!({"cards": []})
+    };
+    let accepted =
+        handler.handle_game_request(&mut *room.lock().await, 2, ClientRequest { route, data });
+    assert_response(&accepted, route, WsResponseCode::OK);
+    state.lock().unwrap().request_stop();
+    wait_until(|| !handler.loop_states.lock().unwrap().contains_key("pending")).await;
+}
+
 pub(super) async fn wait_until(mut ready: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while !ready() {

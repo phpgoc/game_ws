@@ -2,6 +2,8 @@ use super::duplicate_request_tests::{build_state, wait_until};
 
 #[path = "manual_control_ws_tests.rs"]
 mod manual_control_ws_tests;
+#[path = "expired_operation_ws_tests.rs"]
+mod expired_operation_ws_tests;
 use super::*;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};

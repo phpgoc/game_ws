@@ -75,7 +75,8 @@ fn validate_play_request_inner(s: &LandlordLoopState, position: usize, cards: &[
 
 fn human_action_allowed(state: &LandlordLoopState, position: usize) -> bool {
     let base = state.base.lock().unwrap();
-    !base.is_away(position)
+    base.turn_countdown > 0
+        && !base.is_away(position)
         && !base.is_disconnected(position)
         && !base.is_ai_position(position)
         && !base.is_ai_takeover_position(position)
@@ -706,6 +707,7 @@ mod tests {
             .expect("room common state");
         let mut state = LandlordLoopState::new(common);
         state.phase = LandlordPhase::Play;
+        state.set_turn_countdown(11);
         state.landlord_position = Some(0);
         state.current_position = 1;
         state.last_play_position = 0;
