@@ -6,6 +6,46 @@ use std::sync::{
 use ws_common::CommonGameState;
 
 #[tokio::test]
+async fn other_seat_control_changes_preserve_the_prepared_action() {
+    let state = ai_state();
+    state
+        .lock()
+        .unwrap()
+        .base
+        .lock()
+        .unwrap()
+        .mark_ai_takeover_position(1);
+    let prepared = prepare_with(&state, Arc::new(tokio::sync::Semaphore::new(1)), |_| {
+        (None, Some(vec![1]))
+    })
+    .await
+    .unwrap();
+    {
+        let state = state.lock().unwrap();
+        let mut common = state.base.lock().unwrap();
+        common.mark_away(1);
+    }
+    assert!(prepared.is_current(&state.lock().unwrap()));
+    state
+        .lock()
+        .unwrap()
+        .base
+        .lock()
+        .unwrap()
+        .clear_away_position(1);
+    // 队友是否托管属于斗地主策略观察，真实变化仍须重新计算。
+    assert!(!prepared.is_current(&state.lock().unwrap()));
+    state
+        .lock()
+        .unwrap()
+        .base
+        .lock()
+        .unwrap()
+        .mark_ai_takeover_position(1);
+    assert!(prepared.is_current(&state.lock().unwrap()));
+}
+
+#[tokio::test]
 async fn control_round_trips_discard_in_flight_calculation() {
     for pause in [true, false] {
         let state = ai_state();

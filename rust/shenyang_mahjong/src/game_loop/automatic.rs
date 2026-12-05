@@ -15,7 +15,7 @@ use crate::game::{
 struct Seat {
     position: usize,
     session: SessionId,
-    control_revision: u64,
+    control_revision: (u64, u64),
     bot: bool,
 }
 
@@ -39,7 +39,7 @@ impl Input {
             Some(Seat {
                 position,
                 session: common.players.get(&position)?.0,
-                control_revision: common.automatic_control_revision,
+                control_revision: common.automatic_control_token(position),
                 bot,
             })
         };

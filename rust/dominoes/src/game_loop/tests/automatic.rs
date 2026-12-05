@@ -11,6 +11,30 @@ use crate::game_state::DominoesGameState;
 const ROOM: &str = "dominoes-decision";
 const DEADLINE: Duration = Duration::from_secs(3);
 
+#[tokio::test]
+async fn other_seat_control_changes_do_not_cancel_the_current_choice() {
+    let (game, mut receiver) = table();
+    let (release, task, selected) = blocked_choice(game.clone(), Arc::new(Semaphore::new(1))).await;
+    {
+        let _room = game.service.lock().await;
+        let state = game.state.lock().unwrap();
+        let other = (state.current_position + 1) % state.positions.len();
+        let mut common = game.common.lock().unwrap();
+        common.mark_away(other);
+        common.mark_ai_takeover_position(other);
+        common.clear_away_position(other);
+    }
+    release.send(()).unwrap();
+    assert!(matches!(
+        timeout(DEADLINE, task).await.unwrap().unwrap(),
+        LoopStep::Again
+    ));
+    assert_eq!(game.state.lock().unwrap().placements.len(), 1);
+    let play = event(receiver.try_recv().unwrap());
+    assert_eq!(play["code"], DominoesWsCode::PLAY_TILE as i32);
+    assert_eq!(play["data"]["placement"]["tile"]["id"], selected.tile_id);
+}
+
 fn settings() -> ws_common::SettingsBuilderResult {
     (GameSettings::new(3, 4), HashMap::new())
 }

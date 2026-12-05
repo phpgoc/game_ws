@@ -452,3 +452,35 @@ async fn rejected_control_requests_and_chat_keep_current_work_valid() {
     assert!(!dispatch.messages.is_empty());
     assert_eq!(table.state.lock().unwrap().hands[&0].len(), hand - 1);
 }
+
+#[tokio::test]
+async fn other_seat_control_changes_keep_current_work_valid() {
+    let table = table(TractorPhase::Play);
+    let (turn, _) = automatic::prepare(&table.state, &table.configs).unwrap();
+    {
+        let mut common = table.common.lock().unwrap();
+        common.mark_away(1);
+        common.mark_ai_takeover_position(1);
+    }
+    assert!(
+        turn.matches(&table.state),
+        "another seat must not cancel this turn"
+    );
+    table.common.lock().unwrap().clear_away_position(1);
+    assert!(turn.matches(&table.state));
+
+    let room = table.service.lock().await;
+    let dispatch = automatic::apply(
+        ROOM_KEY,
+        &table.state,
+        &room,
+        &table.configs,
+        turn,
+        Some(automatic::Action {
+            trump: None,
+            cards: vec![2],
+        }),
+    );
+    assert!(!dispatch.messages.is_empty());
+    assert_eq!(table.state.lock().unwrap().hands[&0].len(), 2);
+}

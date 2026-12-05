@@ -9,6 +9,28 @@ type TestState = Arc<StateMutex<ShenyangMahjongLoopState>>;
 type TestRoom = Arc<Mutex<RoomService>>;
 
 #[tokio::test]
+async fn unrelated_seat_control_changes_preserve_turn_and_claim_jobs() {
+    for claims in [false, true] {
+        let (_, state, _) = loop_room(5);
+        let mut game = state.lock().unwrap();
+        if claims {
+            prepare_discard_claim(&mut game, false);
+        } else {
+            prepare_turn(&mut game);
+        }
+        let pending = Pending::new(&game, &HashMap::new()).unwrap();
+        {
+            let mut common = game.base.lock().unwrap();
+            common.mark_away(3);
+            common.mark_ai_takeover_position(3);
+        }
+        assert!(Live::matches(&pending.window, &pending.input, &game));
+        game.base.lock().unwrap().clear_away_position(3);
+        assert!(Live::matches(&pending.window, &pending.input, &game));
+    }
+}
+
+#[tokio::test]
 async fn control_round_trip_keeps_old_turn_and_claim_work_invalid() {
     for claims in [false, true] {
         let (room, state, _) = loop_room(5);

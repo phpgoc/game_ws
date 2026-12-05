@@ -15,19 +15,25 @@ fn control_round_trips_advance_revision_even_when_flags_return() {
 
     state.mark_away(0);
     state.mark_ai_takeover_position(0);
-    let before = revision();
+    let before = common.lock().unwrap().automatic_control_token(0).1;
     state.clear_away_position(0);
     state.mark_away(0);
     state.mark_ai_takeover_position(0);
     assert!(state.is_away(0));
     assert!(state.is_ai_takeover_position(0));
-    assert_eq!(revision(), before + 3);
+    assert_eq!(
+        common.lock().unwrap().automatic_control_token(0).1,
+        before + 3
+    );
 
-    let before = revision();
+    let before = common.lock().unwrap().automatic_control_token(0).1;
     state.mark_disconnected(0);
     state.clear_disconnected_position(0);
     assert!(!state.is_disconnected(0));
-    assert_eq!(revision(), before + 2);
+    assert_eq!(
+        common.lock().unwrap().automatic_control_token(0).1,
+        before + 2
+    );
 }
 
 #[test]
@@ -38,7 +44,7 @@ fn unchanged_control_and_read_only_operations_preserve_revision() {
     state.mark_ai_position(1);
     state.mark_disconnected(2);
     state.set_member_position(0, true);
-    let before = state.automatic_control_revision;
+    let before = state.automatic_control_token(0);
     assert!(!state.mark_away(0));
     assert!(!state.mark_ai_takeover_position(0));
     assert!(!state.mark_ai_position(1));
@@ -52,16 +58,42 @@ fn unchanged_control_and_read_only_operations_preserve_revision() {
     state.set_avatar(0, "avatar");
     assert!(state.player_name(3).is_empty());
     assert!(state.is_away(0));
-    assert_eq!(state.automatic_control_revision, before);
+    assert_eq!(state.automatic_control_token(0), before);
     state.pause();
-    let paused_revision = state.automatic_control_revision;
+    let paused_revision = state.automatic_control_token(0);
     state.pause();
-    assert_eq!(state.automatic_control_revision, paused_revision);
+    assert_eq!(state.automatic_control_token(0), paused_revision);
     state.clear_away();
-    assert_ne!(state.automatic_control_revision, paused_revision);
-    let cleared_revision = state.automatic_control_revision;
+    assert_ne!(state.automatic_control_token(0), paused_revision);
+    let cleared_revision = state.automatic_control_token(0);
     state.clear_away();
-    assert_eq!(state.automatic_control_revision, cleared_revision);
+    assert_eq!(state.automatic_control_token(0), cleared_revision);
+}
+
+#[test]
+fn seat_control_revisions_are_independent_but_pause_invalidates_every_seat() {
+    let mut state = CommonGameState::new();
+    let before = state.automatic_control_token(0);
+    state.mark_away(1);
+    state.mark_ai_takeover_position(1);
+    state.mark_disconnected(2);
+    state.mark_ai_position(3);
+    state.set_member_position(4, true);
+    assert_eq!(state.automatic_control_token(0), before);
+    let first = state.automatic_control_token(1);
+    let second = state.automatic_control_token(2);
+    state.clear_away();
+    assert_eq!(state.automatic_control_token(0), before);
+    assert_ne!(state.automatic_control_token(1), first);
+    assert_eq!(state.automatic_control_token(2), second);
+    let tokens = (0..5)
+        .map(|p| state.automatic_control_token(p))
+        .collect::<Vec<_>>();
+    state.pause();
+    state.resume();
+    for (position, token) in tokens.into_iter().enumerate() {
+        assert_ne!(state.automatic_control_token(position), token);
+    }
 }
 
 #[test]

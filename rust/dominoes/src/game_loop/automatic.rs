@@ -8,7 +8,7 @@ struct Turn {
     revision: i32,
     position: usize,
     session: SessionId,
-    control_revision: u64,
+    control_revision: (u64, u64),
     source: DominoesActionSource,
 }
 
@@ -27,7 +27,7 @@ impl Turn {
             revision: state.turn_revision,
             position,
             session: common.players.get(&position)?.0,
-            control_revision: common.automatic_control_revision,
+            control_revision: common.automatic_control_token(position),
             source: automatic_source(&common, position)?,
         })
     }

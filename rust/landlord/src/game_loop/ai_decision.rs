@@ -8,7 +8,7 @@ use crate::ai::{AiObservation, choose_bid_from_observation, choose_play_from_obs
 pub(super) struct PreparedAiAction {
     phase: LandlordPhase,
     position: usize,
-    control_revision: u64,
+    control_revision: (u64, u64),
     #[cfg(feature = "official")]
     observation: AiObservation,
     pub(super) plan: PlannedAiAction,
@@ -20,7 +20,12 @@ impl PreparedAiAction {
         let same_turn = active_ai_turn(state)
             && state.phase == self.phase
             && state.current_position == self.position
-            && state.base.lock().unwrap().automatic_control_revision == self.control_revision;
+            && state
+                .base
+                .lock()
+                .unwrap()
+                .automatic_control_token(self.position)
+                == self.control_revision;
         #[cfg(feature = "official")]
         return same_turn
             && AiObservation::from_state(state, self.position).as_ref() == Some(&self.observation);
@@ -79,7 +84,11 @@ async fn prepare_with(
             return None;
         }
         let observation = AiObservation::from_state(&state, state.current_position)?;
-        let revision = state.base.lock().unwrap().automatic_control_revision;
+        let revision = state
+            .base
+            .lock()
+            .unwrap()
+            .automatic_control_token(state.current_position);
         (observation, revision)
     };
     let mut prepared = PreparedAiAction {
@@ -156,7 +165,11 @@ pub(super) async fn prepare_ai_action(
     if !active_ai_turn(&state) {
         return None;
     }
-    let control_revision = state.base.lock().unwrap().automatic_control_revision;
+    let control_revision = state
+        .base
+        .lock()
+        .unwrap()
+        .automatic_control_token(state.current_position);
     Some(PreparedAiAction {
         phase: state.phase,
         position: state.current_position,
