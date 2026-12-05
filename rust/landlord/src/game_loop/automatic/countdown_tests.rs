@@ -23,11 +23,11 @@ async fn pause_round_trip_cancels_queued_human_tick_and_timeout_promotion() {
                 let (sender, mut messages, _) = ws_common::session_sender_channel(16);
                 let senders = Arc::new(Mutex::new(HashMap::from([(1, sender)])));
                 let context = Context::new("room", &state, &service, &senders, &common);
-                let turn = waiting(&state);
+                let mut turn = waiting(&state);
                 let holding = service.lock().await;
                 let action = async {
                     if prepare {
-                        context.prepare(turn).await
+                        context.prepare(&mut turn).await
                     } else {
                         context.commit(turn, None).await
                     }
@@ -50,8 +50,8 @@ async fn pause_round_trip_cancels_queued_human_tick_and_timeout_promotion() {
                 assert!(messages.try_recv().is_err());
                 drop(game);
                 if seconds > 0 {
-                    let fresh = waiting(&state);
-                    assert_eq!(context.prepare(fresh).await, Step::Continue);
+                    let mut fresh = waiting(&state);
+                    assert_eq!(context.prepare(&mut fresh).await, Step::Continue);
                     assert_eq!(context.commit(fresh, None).await, Step::Retry);
                     assert_eq!(state.lock().unwrap().turn_countdown(), seconds - 1);
                     assert!(messages.try_recv().is_err());
@@ -125,14 +125,117 @@ async fn another_seats_presence_and_repeated_resume_keep_the_current_tick() {
     }
     let senders = Arc::new(Mutex::new(HashMap::new()));
     let context = Context::new("room", &state, &service, &senders, &common);
-    let turn = waiting(&state);
+    let mut turn = waiting(&state);
     {
         let mut base = common.lock().unwrap();
         base.mark_away(1);
         base.clear_away_position(1);
         base.resume();
     }
-    assert_eq!(context.prepare(turn).await, Step::Continue);
+    assert_eq!(context.prepare(&mut turn).await, Step::Continue);
     assert_eq!(context.commit(turn, None).await, Step::Retry);
     assert_eq!(state.lock().unwrap().turn_countdown(), 2);
+}
+
+#[tokio::test]
+async fn taking_back_control_cancels_the_old_wait_before_it_can_promote_again() {
+    use share_type_public::{GameId, Routes};
+    use ws_common::ClientRequest;
+
+    for phase in [LandlordPhase::CallLandlord, LandlordPhase::Play] {
+        for seconds in [0, 3] {
+            let (service, state, _) = loop_room();
+            let common = state.lock().unwrap().base.clone();
+            {
+                let mut game = state.lock().unwrap();
+                game.generate_card_with_seed(708_401);
+                game.phase = phase;
+                game.set_turn_countdown(seconds);
+                let mut base = common.lock().unwrap();
+                base.set_member_position(0, true);
+                base.mark_away(0);
+                base.mark_ai_takeover_position(0);
+            }
+            service.lock().await.set_session_active_membership(1, true);
+            let senders = Arc::new(Mutex::new(HashMap::new()));
+            let context = Context::new("room", &state, &service, &senders, &common);
+            let mut turn = waiting(&state);
+            let mut holding = service.lock().await;
+            let preparing = context.prepare(&mut turn);
+            tokio::pin!(preparing);
+            assert!(poll!(&mut preparing).is_pending());
+            let dispatch = holding
+                .handle_common_request(
+                    1,
+                    &ClientRequest {
+                        route: Routes::BACK as i32,
+                        data: serde_json::Value::Null,
+                    },
+                    GameId::LANDLORD,
+                    crate::game_setting::build_landlord_settings,
+                )
+                .unwrap();
+            assert!(
+                dispatch
+                    .messages
+                    .iter()
+                    .any(|delivery| matches!(&delivery.payload,
+                OutboundPayload::Event(event) if event.code == WsCode::BACK as i32))
+            );
+            let before = format!("{:?}", state.lock().unwrap());
+            drop(holding);
+            assert_eq!(preparing.await, Step::Retry, "{phase:?}, {seconds}");
+            assert_eq!(format!("{:?}", state.lock().unwrap()), before);
+            let game = state.lock().unwrap();
+            assert!(!game.is_ai_takeover_position(0));
+            assert!(!game.is_away(0));
+            assert_eq!(game.turn_countdown(), seconds);
+        }
+    }
+}
+
+#[tokio::test]
+async fn returned_control_cancels_the_old_wait_at_both_commit_boundaries() {
+    for prepare in [true, false] {
+        for round_trip in [true, false] {
+            let (service, state, _) = loop_room();
+            let common = state.lock().unwrap().base.clone();
+            {
+                let mut game = state.lock().unwrap();
+                game.generate_card_with_seed(708_402);
+                game.phase = LandlordPhase::Play;
+                game.set_turn_countdown(3);
+                let mut base = common.lock().unwrap();
+                base.set_member_position(0, true);
+                base.mark_away(0);
+                base.mark_ai_takeover_position(0);
+            }
+            let senders = Arc::new(Mutex::new(HashMap::new()));
+            let context = Context::new("room", &state, &service, &senders, &common);
+            let mut turn = waiting(&state);
+            let holding = service.lock().await;
+            let action = async {
+                if prepare {
+                    context.prepare(&mut turn).await
+                } else {
+                    context.commit(turn, None).await
+                }
+            };
+            tokio::pin!(action);
+            assert!(poll!(&mut action).is_pending());
+            {
+                let mut base = common.lock().unwrap();
+                base.clear_ai_takeover_position(0);
+                base.clear_away_position(0);
+                if round_trip {
+                    base.mark_away(0);
+                    base.mark_ai_takeover_position(0);
+                }
+            }
+            let before = format!("{:?}", state.lock().unwrap());
+            drop(holding);
+            assert_eq!(action.await, Step::Retry);
+            assert_eq!(format!("{:?}", state.lock().unwrap()), before);
+        }
+    }
 }

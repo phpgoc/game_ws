@@ -204,8 +204,8 @@ async fn calculation_after_timeout_promotion_keeps_service_available() {
     }
     let senders = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let context = Context::new("room", &state, &room, &senders, &common);
-    let turn = WaitingTurn::capture(&state);
-    assert_eq!(context.prepare(turn).await, Step::Continue);
+    let mut turn = WaitingTurn::capture(&state);
+    assert_eq!(context.prepare(&mut turn).await, Step::Continue);
     let release = Release::new();
     let task =
         controlled_calculation(&state, Arc::new(tokio::sync::Semaphore::new(1)), &release).await;

@@ -88,8 +88,9 @@ fn apply(change: Change, room: &mut RoomService, state: &State, common: &Common)
 fn expected(change: Change) -> Step {
     match change {
         Change::Stop | Change::Replace => Step::Stop,
-        Change::Pause | Change::Phase | Change::Control | Change::Human => Step::Retry,
-        Change::Membership => Step::Continue,
+        Change::Pause | Change::Phase | Change::Control | Change::Human | Change::Membership => {
+            Step::Retry
+        }
     }
 }
 
@@ -107,7 +108,8 @@ async fn promotion_rechecks_state_and_membership_after_waiting_for_service() {
         let context = Context::new("room", &state, &room, &senders, &common);
         let mut holding = room.lock().await;
         let before_wait = facts(&state);
-        let action = context.prepare(WaitingTurn::capture(&state));
+        let mut turn = WaitingTurn::capture(&state);
+        let action = context.prepare(&mut turn);
         tokio::pin!(action);
         assert!(matches!(
             futures_util::poll!(action.as_mut()),
@@ -186,9 +188,9 @@ async fn human_countdown_does_not_wait_for_an_outbound_queue_without_events() {
     state.lock().unwrap().set_turn_countdown(3);
     let _sending = senders.lock().await;
     let context = Context::new("room", &state, &room, &senders, &common);
-    let turn = WaitingTurn::capture(&state);
+    let mut turn = WaitingTurn::capture(&state);
     {
-        let action = context.prepare(turn);
+        let action = context.prepare(&mut turn);
         tokio::pin!(action);
         assert!(matches!(
             futures_util::poll!(action.as_mut()),
@@ -225,7 +227,8 @@ async fn promotion_publishes_control_before_computing_an_action() {
     let senders = Arc::new(Mutex::new(HashMap::from([(1, sender)])));
     let holding = senders.lock().await;
     let context = Context::new("room", &state, &room, &senders, &common);
-    let preparing = context.prepare(WaitingTurn::capture(&state));
+    let mut turn = WaitingTurn::capture(&state);
+    let preparing = context.prepare(&mut turn);
     tokio::pin!(preparing);
     assert!(matches!(
         futures_util::poll!(preparing.as_mut()),

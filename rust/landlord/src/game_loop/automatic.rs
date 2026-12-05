@@ -13,7 +13,7 @@ pub(super) struct WaitingTurn {
     round: i32,
     calls: usize,
     plays: usize,
-    pause_revision: u64,
+    control_revision: (u64, u64),
     countdown: u32,
 }
 
@@ -31,7 +31,7 @@ impl WaitingTurn {
             round: state.settlement_round,
             calls: state.call_history.len(),
             plays: state.play_history.len(),
-            pause_revision: base.automatic_control_token(state.current_position).0,
+            control_revision: base.automatic_control_token(state.current_position),
             countdown: base.turn_countdown,
         }
     }
@@ -84,14 +84,14 @@ impl<'a> Context<'a> {
         }
     }
 
-    pub(super) async fn prepare(&self, turn: WaitingTurn) -> Step {
+    pub(super) async fn prepare(&self, turn: &mut WaitingTurn) -> Step {
         let room = self.service.lock().await;
         if !room_matches_common(&room, self.key, self.common) {
             return Step::Stop;
         }
         let should_promote = {
             let state = self.state.lock().unwrap();
-            let status = Self::check(&state, turn);
+            let status = Self::check(&state, *turn);
             if status != Step::Continue {
                 return status;
             }
@@ -103,7 +103,7 @@ impl<'a> Context<'a> {
         if should_promote && room.room_position_has_active_membership(self.key, turn.position) {
             let event = {
                 let state = self.state.lock().unwrap();
-                let status = Self::check(&state, turn);
+                let status = Self::check(&state, *turn);
                 if status != Step::Continue {
                     return status;
                 }
@@ -116,10 +116,15 @@ impl<'a> Context<'a> {
                     let mut base = state.base.lock().unwrap();
                     let away_changed = base.mark_away(turn.position);
                     let takeover_changed = base.mark_ai_takeover_position(turn.position);
-                    (away_changed || takeover_changed).then(|| WsPositionEvent {
+                    let event = (away_changed || takeover_changed).then(|| WsPositionEvent {
                         position: turn.position as i32,
                         is_ai_takeover: base.is_ai_takeover_position(turn.position),
-                    })
+                    });
+                    drop(base);
+                    // 只接纳本次服务锁内合法超时接管造成的版本变化。BACK 等
+                    // 外部控制变化不能借这个刷新使旧等待重新生效。
+                    *turn = WaitingTurn::current(&state);
+                    event
                 }
             };
             if let Some(event) = event {

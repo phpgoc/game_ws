@@ -937,7 +937,7 @@ pub(crate) fn start_game_loop(
                             )
                         })
                     };
-                    if let Some((turn, waiting_for_ai)) = pending_turn {
+                    if let Some((mut turn, waiting_for_ai)) = pending_turn {
                         let waiting_phase = turn.phase;
                         let waiting_position = turn.position;
                         let mut ai_plan = if waiting_for_ai {
@@ -962,7 +962,7 @@ pub(crate) fn start_game_loop(
                             &senders,
                             &expected_common,
                         );
-                        match automatic.prepare(turn).await {
+                        match automatic.prepare(&mut turn).await {
                             AutomaticStep::Stop => break,
                             AutomaticStep::Retry => continue,
                             AutomaticStep::Continue => {}
