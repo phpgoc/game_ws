@@ -339,13 +339,22 @@ impl GameHandler for NiangniangHandler {
         let Some(round) = self.state(&key) else {
             return service.error_response(session, request.route, WsResponseCode::NOT_IN_RANGE);
         };
-        let mut round = round.lock().unwrap();
         let Some(common) = service.room_common_state(&key) else {
             return Dispatch::default();
         };
+        let guard = round.lock();
+        // 只借旧状态核对身份，不恢复中毒牌局；旧锁不能使新局请求异常。
+        let round_common = match &guard {
+            Ok(round) => &round.base,
+            Err(error) => &error.get_ref().base,
+        };
+        if !Arc::ptr_eq(&common, round_common) {
+            return service.error_response(session, request.route, WsResponseCode::NO_PERMISSION);
+        }
+        let mut round = guard.unwrap();
         {
             let base = common.lock().unwrap();
-            if !Arc::ptr_eq(&common, &round.base) || base.paused || base.stop_requested {
+            if base.paused || base.stop_requested {
                 return service.error_response(
                     session,
                     request.route,
@@ -468,6 +477,10 @@ mod ordering_tests;
 #[cfg(test)]
 #[path = "game/manual_control_tests.rs"]
 mod manual_control_tests;
+
+#[cfg(test)]
+#[path = "game/identity_tests.rs"]
+mod identity_tests;
 
 #[cfg(test)]
 #[path = "game/rejected_common_tests.rs"]

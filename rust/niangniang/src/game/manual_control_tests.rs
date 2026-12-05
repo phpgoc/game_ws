@@ -4,7 +4,7 @@ use serde_json::json;
 
 const KEY: &str = "manual-control";
 
-fn ready_room(count: usize) -> (NiangniangHandler, RoomService, RoundHandle) {
+pub(super) fn ready_room(count: usize) -> (NiangniangHandler, RoomService, RoundHandle) {
     let mut handler = NiangniangHandler::default();
     let mut service = RoomService::default();
     for session in 1..=count as u64 {
