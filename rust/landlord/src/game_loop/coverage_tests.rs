@@ -14,7 +14,7 @@ use super::{
     AutoActionReason, DEFAULT_SETTLEMENT_TIME_SECONDS, LoopIdentity, activate_ai_bomb_signal,
     choose_timeout_play, clear_stale_ai_bomb_signal, fixed_wait_seconds, handle_automatic_action,
     handle_call_landlord_phase, handle_play_phase, handle_settlement_phase, handle_start_phase,
-    sleep_or_stop, start_game_loop,
+    start_game_loop,
 };
 
 type SharedLoopState = Arc<Mutex<LandlordLoopState>>;
@@ -195,10 +195,15 @@ async fn game_loop_exits_without_touching_a_replaced_room_common_state() {
 
 #[tokio::test]
 async fn sleep_helper_reports_stops_before_waiting() {
-    let (_room_service, state, _loop_states) = loop_room();
-    assert!(!sleep_or_stop(&state, Duration::ZERO).await);
+    let (service, state, loops) = loop_room();
+    let identity = LoopIdentity::new("room", &state, &loops);
+    assert!(!identity.sleep_or_stop(&service, Duration::ZERO).await);
     state.lock().unwrap().request_stop();
-    assert!(sleep_or_stop(&state, Duration::from_millis(1)).await);
+    assert!(
+        identity
+            .sleep_or_stop(&service, Duration::from_millis(1))
+            .await
+    );
 }
 
 #[tokio::test]

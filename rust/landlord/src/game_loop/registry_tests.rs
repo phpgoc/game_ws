@@ -317,3 +317,6 @@ async fn removed_registry_cannot_consume_the_waiting_countdown() {
     );
     assert!(Arc::ptr_eq(&current, &common));
 }
+
+#[path = "registry_tests/wait.rs"]
+mod wait;

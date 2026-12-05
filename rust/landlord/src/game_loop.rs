@@ -465,18 +465,16 @@ async fn handle_settlement_phase(
     // A disconnected seat stays in the roster and is auto-played as away.
     // Common requests stop only when a player really quits or the final
     // connected human leaves, so a partial disconnect must not end the loop.
-    if settlement_should_stop(state) {
-        return true;
-    }
-    if sleep_or_stop(
-        state,
-        Duration::from_secs(fixed_wait_seconds(
-            configs,
-            "settlement_time",
-            DEFAULT_SETTLEMENT_TIME_SECONDS,
-        )),
-    )
-    .await
+    if identity
+        .sleep_or_stop(
+            room_service,
+            Duration::from_secs(fixed_wait_seconds(
+                configs,
+                "settlement_time",
+                DEFAULT_SETTLEMENT_TIME_SECONDS,
+            )),
+        )
+        .await
     {
         return true;
     }
@@ -781,6 +779,7 @@ async fn send_dispatch(dispatch: Vec<Delivery>, senders: &SessionSenders) {
     }
 }
 
+#[cfg(test)]
 fn settlement_should_stop(state: &Arc<std::sync::Mutex<LandlordLoopState>>) -> bool {
     let s = state.lock().unwrap();
     s.stop_requested() || s.players_snapshot().len() != 3
@@ -820,22 +819,6 @@ fn synchronize_disconnected_players(
     }
 
     newly_away
-}
-
-async fn sleep_or_stop(
-    state: &Arc<std::sync::Mutex<LandlordLoopState>>,
-    duration: Duration,
-) -> bool {
-    let mut remaining = duration.as_millis();
-    while remaining > 0 {
-        if loop_should_stop(state) {
-            return true;
-        }
-        let step = remaining.min(100) as u64;
-        tokio::time::sleep(Duration::from_millis(step)).await;
-        remaining -= u128::from(step);
-    }
-    loop_should_stop(state)
 }
 
 // ─── Game Loop ────────────────────────────────────────────────────────
@@ -904,7 +887,10 @@ pub(crate) fn start_game_loop(
 
             let paused = { state.lock().unwrap().is_paused() };
             if paused {
-                if sleep_or_stop(&state, Duration::from_secs(1)).await {
+                if identity
+                    .sleep_or_stop(&room_service, Duration::from_secs(1))
+                    .await
+                {
                     break;
                 }
                 continue;
@@ -960,7 +946,7 @@ pub(crate) fn start_game_loop(
                             .as_ref()
                             .map(|prepared| prepared.plan.delay)
                             .unwrap_or(Duration::from_secs(1));
-                        if sleep_or_stop(&state, wait_duration).await {
+                        if identity.sleep_or_stop(&room_service, wait_duration).await {
                             break;
                         }
                         let automatic = AutomaticContext::new(

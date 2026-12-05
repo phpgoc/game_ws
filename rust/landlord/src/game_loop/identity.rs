@@ -42,6 +42,29 @@ impl LoopIdentity {
         self.is_current(&room)
     }
 
+    pub(super) async fn sleep_or_stop(
+        &self,
+        service: &Arc<Mutex<RoomService>>,
+        duration: Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + duration;
+        loop {
+            {
+                let room = service.lock().await;
+                if !self.is_current(&room) || loop_should_stop(&self.state) {
+                    return true;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)),
+            )
+            .await;
+        }
+    }
+
     pub(super) async fn cleanup(&self, service: &Arc<Mutex<RoomService>>) {
         let mut room = service.lock().await;
         if self.is_current(&room) {
