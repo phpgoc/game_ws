@@ -10,6 +10,9 @@ mod ordering;
 #[path = "cleanup/failure.rs"]
 mod failure;
 
+#[path = "cleanup/deadline.rs"]
+mod deadline;
+
 fn join(service: &mut RoomService, session_id: SessionId, name: &str) {
     service.connect(session_id);
     let dispatch = service

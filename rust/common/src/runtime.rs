@@ -467,23 +467,27 @@ async fn deliver(dispatch: Dispatch, senders: &SessionSenders) -> anyhow::Result
     Ok(())
 }
 
-async fn cleanup_abandoned_room_after(
+fn cleanup_abandoned_room_after(
     room_service: Arc<Mutex<RoomService>>,
     senders: SessionSenders,
     cleanup: RoomCleanupToken,
     grace: Duration,
-) {
-    tokio::time::sleep(grace).await;
-    // 与请求和游戏循环保持相同的顺序：先变更房间，再在锁内把消息入队，
-    // 避免旧房间的 DISBAND 晚于同一连接重新入房的 JOINED。
-    let mut room = room_service.lock().await;
-    let dispatch = room.complete_scheduled_cleanup(cleanup);
-    if let Some(dispatch) = dispatch
-        && let Err(error) = deliver(dispatch, &senders).await
-    {
-        warn!(?error, "failed to deliver disconnected-room cleanup event");
+) -> impl Future<Output = ()> {
+    // 构造时固定截止时间；任务登记等锁及首次轮询的延迟都计入宽限期。
+    let deadline = tokio::time::Instant::now() + grace;
+    async move {
+        tokio::time::sleep_until(deadline).await;
+        // 与请求和游戏循环保持相同的顺序：先变更房间，再在锁内把消息入队，
+        // 避免旧房间的 DISBAND 晚于同一连接重新入房的 JOINED。
+        let mut room = room_service.lock().await;
+        let dispatch = room.complete_scheduled_cleanup(cleanup);
+        if let Some(dispatch) = dispatch
+            && let Err(error) = deliver(dispatch, &senders).await
+        {
+            warn!(?error, "failed to deliver disconnected-room cleanup event");
+        }
+        drop(room);
     }
-    drop(room);
 }
 
 async fn schedule_abandoned_room_cleanup(
@@ -492,13 +496,10 @@ async fn schedule_abandoned_room_cleanup(
     cleanup: RoomCleanupToken,
     grace: Duration,
 ) -> tokio::task::JoinHandle<()> {
+    let cleanup_task =
+        cleanup_abandoned_room_after(Arc::clone(&room_service), senders, cleanup.clone(), grace);
     let mut room = room_service.lock().await;
-    let task = tokio::spawn(cleanup_abandoned_room_after(
-        Arc::clone(&room_service),
-        senders,
-        cleanup.clone(),
-        grace,
-    ));
+    let task = tokio::spawn(cleanup_task);
     room.track_cleanup_task(&cleanup, task.abort_handle());
     task
 }
