@@ -12,6 +12,8 @@ pub struct CommonGameState {
     pub avatars: HashMap<usize, String>,
     /// 游戏暂停时 tick 不递减。
     pub paused: bool,
+    /// 控制状态实际改变时递增，避免往返变更重新接受旧自动计算。
+    pub automatic_control_revision: u64,
     /// 当前轮是否已收到有效操作（由游戏循环消费输入后置 true）。
     pub action_received: bool,
     /// 当前轮剩余倒计时（秒）。
@@ -76,10 +78,10 @@ pub trait GameState: Send {
     }
 
     fn clear_away_position(&mut self, pos: usize) {
-        let common = self.shared_common_state();
-        let mut common = common.lock().unwrap();
-        common.away_positions.remove(&pos);
-        common.ai_takeover_positions.remove(&pos);
+        self.shared_common_state()
+            .lock()
+            .unwrap()
+            .clear_away_position(pos);
     }
 
     fn clear_disconnected_position(&mut self, pos: usize) {
@@ -282,12 +284,21 @@ impl CommonGameState {
     }
     /// 清除本局全部超时托管及 AI 接管标记。
     pub fn clear_away(&mut self) {
+        let changed = !self.away_positions.is_empty() || !self.ai_takeover_positions.is_empty();
         self.away_positions.clear();
         self.ai_takeover_positions.clear();
+        self.record_control_change(changed);
+    }
+    /// 清除指定座位的超时托管及 AI 接管标记。
+    pub fn clear_away_position(&mut self, pos: usize) {
+        let away = self.away_positions.remove(&pos);
+        let takeover = self.ai_takeover_positions.remove(&pos);
+        self.record_control_change(away || takeover);
     }
     /// 清除指定座位的断线标记，通常在玩家成功重连后调用。
     pub fn clear_disconnected_position(&mut self, pos: usize) {
-        self.disconnected_positions.remove(&pos);
+        let changed = self.disconnected_positions.remove(&pos);
+        self.record_control_change(changed);
     }
     /// 判断房间中是否仍有保留座位的断线玩家。
     pub fn has_disconnected_players(&self) -> bool {
@@ -315,31 +326,37 @@ impl CommonGameState {
     }
     /// 将空座位标记为服务器托管的 AI 玩家，返回此前是否未标记。
     pub fn mark_ai_position(&mut self, pos: usize) -> bool {
-        self.ai_positions.insert(pos)
+        let changed = self.ai_positions.insert(pos);
+        self.record_control_change(changed)
     }
     /// 标记人类座位由 AI 临时接管，返回此前是否未标记。
     pub fn mark_ai_takeover_position(&mut self, pos: usize) -> bool {
-        self.ai_takeover_positions.insert(pos)
+        let changed = self.ai_takeover_positions.insert(pos);
+        self.record_control_change(changed)
     }
     /// 设置或清除指定座位的有效官方会员标记，并返回集合操作结果。
     pub fn set_member_position(&mut self, pos: usize, enabled: bool) -> bool {
-        if enabled {
+        let changed = if enabled {
             self.member_positions.insert(pos)
         } else {
             self.member_positions.remove(&pos)
-        }
+        };
+        self.record_control_change(changed)
     }
     /// 结束指定座位的 AI 临时接管，并返回该标记是否存在。
     pub fn clear_ai_takeover_position(&mut self, pos: usize) -> bool {
-        self.ai_takeover_positions.remove(&pos)
+        let changed = self.ai_takeover_positions.remove(&pos);
+        self.record_control_change(changed)
     }
     /// 将指定座位标记为超时托管，并返回此前是否未标记。
     pub fn mark_away(&mut self, pos: usize) -> bool {
-        self.away_positions.insert(pos)
+        let changed = self.away_positions.insert(pos);
+        self.record_control_change(changed)
     }
     /// 将指定座位标记为已断线但仍保留位置，并返回此前是否未标记。
     pub fn mark_disconnected(&mut self, pos: usize) -> bool {
-        self.disconnected_positions.insert(pos)
+        let changed = self.disconnected_positions.insert(pos);
+        self.record_control_change(changed)
     }
 
     /// 创建空的公共游戏状态。
@@ -349,6 +366,7 @@ impl CommonGameState {
 
     /// 暂停公共状态的计时推进。
     pub fn pause(&mut self) {
+        self.record_control_change(!self.paused);
         self.paused = true;
     }
 
@@ -383,7 +401,15 @@ impl CommonGameState {
     }
     /// 恢复公共状态的计时推进。
     pub fn resume(&mut self) {
+        self.record_control_change(self.paused);
         self.paused = false;
+    }
+
+    fn record_control_change(&mut self, changed: bool) -> bool {
+        if changed {
+            self.automatic_control_revision = self.automatic_control_revision.wrapping_add(1);
+        }
+        changed
     }
 
     /// 为指定座位保存非空头像地址。

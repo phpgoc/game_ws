@@ -5,6 +5,60 @@ use std::sync::{
 };
 use ws_common::CommonGameState;
 
+#[tokio::test]
+async fn control_round_trips_discard_in_flight_calculation() {
+    for pause in [true, false] {
+        let state = ai_state();
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let release = Release::new();
+        let task = controlled_calculation(&state, slots.clone(), &release).await;
+        {
+            let state = state.lock().unwrap();
+            let mut common = state.base.lock().unwrap();
+            if pause {
+                common.pause();
+                common.resume();
+            } else {
+                common.clear_ai_takeover_position(0);
+                common.mark_ai_takeover_position(0);
+            }
+        }
+        let result = tokio::time::timeout(Duration::from_secs(1), task).await;
+        let held = slots.available_permits() == 0;
+        release.unblock();
+        let permit = tokio::time::timeout(Duration::from_secs(1), slots.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.unwrap().unwrap().is_none());
+        assert!(held);
+        assert!(state.lock().unwrap().current_play.is_empty());
+        drop(permit);
+        let fresh = prepare_with(&state, slots, |_| (None, Some(vec![1])))
+            .await
+            .unwrap();
+        assert!(fresh.is_current(&state.lock().unwrap()));
+    }
+}
+
+#[tokio::test]
+async fn control_round_trips_invalidate_an_already_prepared_action() {
+    let state = ai_state();
+    let prepared = prepare_with(&state, Arc::new(tokio::sync::Semaphore::new(1)), |_| {
+        (None, Some(vec![1]))
+    })
+    .await
+    .unwrap();
+    let state = state.lock().unwrap();
+    assert!(prepared.is_current(&state));
+    {
+        let mut common = state.base.lock().unwrap();
+        common.pause();
+        common.resume();
+    }
+    assert!(!prepared.is_current(&state));
+}
+
 fn ai_state() -> Arc<StdMutex<LandlordLoopState>> {
     let mut common = CommonGameState::new();
     for position in 0..3 {

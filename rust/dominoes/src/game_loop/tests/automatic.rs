@@ -251,3 +251,57 @@ async fn slow_choice_falls_back_and_cannot_apply_after_the_turn_advances() {
     let _permit = timeout(DEADLINE, slots.acquire()).await.unwrap().unwrap();
     assert_eq!(game.state.lock().unwrap().placements.len(), 1);
 }
+
+#[tokio::test]
+async fn pause_round_trip_discards_in_flight_choice() {
+    let (game, mut receiver) = table();
+    let slots = Arc::new(Semaphore::new(1));
+    let (release, task, _) = blocked_choice(game.clone(), slots.clone()).await;
+    let before = game.state.lock().unwrap().table_snapshot();
+    {
+        let mut room = timeout(DEADLINE, game.service.lock()).await.unwrap();
+        for route in [Routes::PAUSE, Routes::RESUME] {
+            room.handle_common_request(
+                1,
+                &WsRequest {
+                    route: route as i32,
+                    data: serde_json::Value::Null,
+                },
+                GameId::DOMINOES,
+                settings,
+            )
+            .unwrap();
+            assert_eq!(
+                game.common.lock().unwrap().paused,
+                matches!(route, Routes::PAUSE)
+            );
+        }
+    }
+    // Cancellation must release the foreground before the calculation deadline,
+    // while the still-running worker continues to hold its concurrency permit.
+    let step = timeout(Duration::from_secs(1), task).await;
+    let permits_before_release = slots.available_permits();
+    release.send(()).unwrap();
+    let permit = timeout(DEADLINE, slots.acquire()).await.unwrap().unwrap();
+    assert!(matches!(step.unwrap().unwrap(), LoopStep::Again));
+    assert_eq!(permits_before_release, 0);
+    assert_eq!(
+        serde_json::to_value(game.state.lock().unwrap().table_snapshot()).unwrap(),
+        serde_json::to_value(before).unwrap()
+    );
+    assert!(receiver.try_recv().is_err());
+    drop(permit);
+    game.advance(None, slots, |_, _, legal| legal[0]).await;
+    assert_eq!(game.state.lock().unwrap().placements.len(), 1);
+    assert_eq!(
+        event(receiver.try_recv().unwrap())["code"],
+        DominoesWsCode::PLAY_TILE as i32
+    );
+    assert_eq!(
+        event(receiver.try_recv().unwrap())["code"],
+        DominoesWsCode::TABLE_SNAPSHOT as i32
+    );
+    while let Ok(frame) = receiver.try_recv() {
+        assert_ne!(event(frame)["code"], DominoesWsCode::PLAY_TILE as i32);
+    }
+}

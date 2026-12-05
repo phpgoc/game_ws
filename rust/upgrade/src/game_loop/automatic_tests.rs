@@ -414,3 +414,150 @@ async fn slow_worker_falls_back_and_keeps_its_slot_until_it_finishes() {
     assert_eq!(state.play_history[0].cards, vec![1]);
     assert_eq!(state.current_position, 1);
 }
+
+async fn control_round_trip(phase: UpgradePhase, routes: [Routes; 2]) {
+    let table = if phase == UpgradePhase::Bury {
+        burying()
+    } else {
+        playing()
+    };
+    {
+        let mut base = table.common.lock().unwrap();
+        base.mark_away(0);
+        base.mark_ai_takeover_position(0);
+    }
+    let action = || {
+        if phase == UpgradePhase::Bury {
+            automatic::Action::Bury(BuryPlan {
+                trump: Some(UpgradeSuit::CLUB),
+                cards: vec![2, 3],
+            })
+        } else {
+            automatic::Action::Play(vec![2])
+        }
+    };
+    let (turn, _) = automatic::prepare(&table.state, 30, 5).unwrap();
+    let before = serde_json::to_value(table.state.lock().unwrap().snapshot()).unwrap();
+    let hand = table.state.lock().unwrap().hands[&0].clone();
+    // Neither a polling task nor the old result can observe the intermediate state.
+    let mut room = table.service.lock().await;
+    for route in routes {
+        room.handle_common_request(
+            1,
+            &ClientRequest {
+                route: route as i32,
+                data: serde_json::Value::Null,
+            },
+            GameId::UPGRADE,
+            crate::game_setting::build_upgrade_settings,
+        )
+        .unwrap();
+        let base = table.common.lock().unwrap();
+        match route {
+            Routes::PAUSE => assert!(base.paused),
+            Routes::RESUME => assert!(!base.paused),
+            Routes::BACK => assert!(!base.is_away(0) && !base.is_ai_takeover_position(0)),
+            Routes::AWAY => assert!(base.is_away(0) && base.is_ai_takeover_position(0)),
+            _ => unreachable!(),
+        }
+    }
+    let dispatch = automatic::apply(ROOM_KEY, &table.state, &room, 30, turn, Some(action()));
+    assert!(
+        dispatch.messages.is_empty(),
+        "old result must not broadcast"
+    );
+    assert!(
+        !turn.matches(&table.state),
+        "old calculation must remain invalid"
+    );
+    assert_eq!(
+        serde_json::to_value(table.state.lock().unwrap().snapshot()).unwrap(),
+        before
+    );
+    assert_eq!(table.state.lock().unwrap().hands[&0], hand);
+    let (turn, _) =
+        automatic::prepare(&table.state, 30, 5).expect("new calculation should remain available");
+    let dispatch = automatic::apply(ROOM_KEY, &table.state, &room, 30, turn, Some(action()));
+    assert_eq!(
+        table.state.lock().unwrap().hands[&0].len(),
+        hand.len() - if phase == UpgradePhase::Bury { 2 } else { 1 }
+    );
+    let expected = if phase == UpgradePhase::Bury {
+        UpgradeWsCode::BOTTOM_BURIED as i32
+    } else {
+        WsCode::PLAY as i32
+    };
+    assert_eq!(
+        dispatch
+            .messages
+            .iter()
+            .filter(|message| message.recipient == 1
+                && matches!(
+                    &message.payload, OutboundPayload::Event(event) if event.code == expected
+                ))
+            .count(),
+        1,
+        "fresh result must commit exactly once"
+    );
+}
+
+#[tokio::test]
+async fn control_round_trip_pause_bury() {
+    control_round_trip(UpgradePhase::Bury, [Routes::PAUSE, Routes::RESUME]).await;
+}
+
+#[tokio::test]
+async fn control_round_trip_pause_play() {
+    control_round_trip(UpgradePhase::Play, [Routes::PAUSE, Routes::RESUME]).await;
+}
+
+#[tokio::test]
+async fn control_round_trip_back_bury() {
+    control_round_trip(UpgradePhase::Bury, [Routes::BACK, Routes::AWAY]).await;
+}
+
+#[tokio::test]
+async fn control_round_trip_back_play() {
+    control_round_trip(UpgradePhase::Play, [Routes::BACK, Routes::AWAY]).await;
+}
+
+#[tokio::test]
+async fn rejected_control_requests_and_chat_keep_current_work_valid() {
+    let table = playing();
+    let (turn, _) = automatic::prepare(&table.state, 30, 5).unwrap();
+    let hand = table.state.lock().unwrap().hands[&0].len();
+    let mut room = table.service.lock().await;
+    for (session, route, data) in [
+        (2, Routes::PAUSE, serde_json::Value::Null),
+        (1, Routes::RESUME, serde_json::Value::Null),
+        (1, Routes::AWAY, serde_json::Value::Null),
+        (2, Routes::BACK, serde_json::Value::Null),
+        (
+            2,
+            Routes::MESSAGE,
+            serde_json::json!({ "message": "still thinking" }),
+        ),
+    ] {
+        room.handle_common_request(
+            session,
+            &ClientRequest {
+                route: route as i32,
+                data,
+            },
+            GameId::UPGRADE,
+            crate::game_setting::build_upgrade_settings,
+        )
+        .unwrap();
+        assert!(turn.matches(&table.state));
+    }
+    let dispatch = automatic::apply(
+        ROOM_KEY,
+        &table.state,
+        &room,
+        30,
+        turn,
+        Some(automatic::Action::Play(vec![2])),
+    );
+    assert!(!dispatch.messages.is_empty());
+    assert_eq!(table.state.lock().unwrap().hands[&0].len(), hand - 1);
+}

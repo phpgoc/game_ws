@@ -8,6 +8,7 @@ use crate::ai::{AiObservation, choose_bid_from_observation, choose_play_from_obs
 pub(super) struct PreparedAiAction {
     phase: LandlordPhase,
     position: usize,
+    control_revision: u64,
     #[cfg(feature = "official")]
     observation: AiObservation,
     pub(super) plan: PlannedAiAction,
@@ -18,7 +19,8 @@ impl PreparedAiAction {
     pub(super) fn is_current(&self, state: &LandlordLoopState) -> bool {
         let same_turn = active_ai_turn(state)
             && state.phase == self.phase
-            && state.current_position == self.position;
+            && state.current_position == self.position
+            && state.base.lock().unwrap().automatic_control_revision == self.control_revision;
         #[cfg(feature = "official")]
         return same_turn
             && AiObservation::from_state(state, self.position).as_ref() == Some(&self.observation);
@@ -71,16 +73,19 @@ async fn prepare_with(
     slots: Arc<tokio::sync::Semaphore>,
     calculate: impl FnOnce(AiObservation) -> (Option<u8>, Option<Vec<i32>>) + Send + 'static,
 ) -> Option<PreparedAiAction> {
-    let observation = {
+    let (observation, control_revision) = {
         let state = state.lock().unwrap();
         if !active_ai_turn(&state) {
             return None;
         }
-        AiObservation::from_state(&state, state.current_position)?
+        let observation = AiObservation::from_state(&state, state.current_position)?;
+        let revision = state.base.lock().unwrap().automatic_control_revision;
+        (observation, revision)
     };
     let mut prepared = PreparedAiAction {
         phase: observation.phase,
         position: observation.position,
+        control_revision,
         observation: observation.clone(),
         plan: PlannedAiAction {
             delay: AI_ACTION_DELAY,
@@ -151,9 +156,11 @@ pub(super) async fn prepare_ai_action(
     if !active_ai_turn(&state) {
         return None;
     }
+    let control_revision = state.base.lock().unwrap().automatic_control_revision;
     Some(PreparedAiAction {
         phase: state.phase,
         position: state.current_position,
+        control_revision,
         plan: plan_ai_action(&state, state.current_position),
         bid: (state.phase == LandlordPhase::CallLandlord)
             .then(|| choose_bid(&state, state.current_position)),
