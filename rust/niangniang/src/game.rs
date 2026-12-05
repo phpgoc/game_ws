@@ -396,6 +396,25 @@ impl GameHandler for NiangniangHandler {
             }
         }
         self.prune(service);
+        // Successful AWAY/BACK requests only emit events; reject only explicit errors.
+        let rejected = dispatch.messages.iter().any(|message| {
+            if message.recipient != session {
+                return false;
+            }
+            let (route, code) = match &message.payload {
+                OutboundPayload::Response(RequestResponse::WithData(reply)) => {
+                    (reply.route, reply.code)
+                }
+                OutboundPayload::Response(RequestResponse::WithoutData(reply)) => {
+                    (reply.route, reply.code)
+                }
+                _ => return false,
+            };
+            route == request.route && !matches!(code, WsResponseCode::OK | WsResponseCode::JOINED)
+        });
+        if rejected {
+            return;
+        }
         let Some(key) = service.room_key_of(session) else {
             return;
         };
@@ -449,3 +468,7 @@ mod ordering_tests;
 #[cfg(test)]
 #[path = "game/manual_control_tests.rs"]
 mod manual_control_tests;
+
+#[cfg(test)]
+#[path = "game/rejected_common_tests.rs"]
+mod rejected_common_tests;

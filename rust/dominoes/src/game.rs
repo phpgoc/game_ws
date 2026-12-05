@@ -560,6 +560,25 @@ impl GameHandler for DominoesGameHandler {
             return;
         }
 
+        // Successful AWAY/BACK requests only emit events; reject only explicit errors.
+        let rejected = dispatch.messages.iter().any(|message| {
+            if message.recipient != session_id {
+                return false;
+            }
+            let (route, code) = match &message.payload {
+                OutboundPayload::Response(RequestResponse::WithData(reply)) => {
+                    (reply.route, reply.code)
+                }
+                OutboundPayload::Response(RequestResponse::WithoutData(reply)) => {
+                    (reply.route, reply.code)
+                }
+                _ => return false,
+            };
+            route == request.route && !matches!(code, WsResponseCode::OK | WsResponseCode::JOINED)
+        });
+        if rejected {
+            return;
+        }
         if request.route == Routes::JOIN as i32 && join_succeeded(dispatch, session_id) {
             let Some(room_key) = room_service.room_key_of(session_id) else {
                 return;
@@ -1045,3 +1064,7 @@ mod tests;
 #[cfg(test)]
 #[path = "game/pruning_tests.rs"]
 mod pruning_tests;
+
+#[cfg(test)]
+#[path = "game/rejected_common_tests.rs"]
+mod rejected_common_tests;
