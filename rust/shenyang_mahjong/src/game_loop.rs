@@ -331,20 +331,38 @@ fn advance_window(
     }
 }
 
-async fn sleep_or_stop(
-    state: &Arc<std::sync::Mutex<ShenyangMahjongLoopState>>,
-    duration: Duration,
-) -> bool {
-    let mut remaining = duration.as_millis();
-    while remaining > 0 {
-        if should_stop(&state.lock().unwrap()) {
-            return true;
-        }
-        let step = remaining.min(100) as u64;
-        tokio::time::sleep(Duration::from_millis(step)).await;
-        remaining -= u128::from(step);
+struct LoopIdentity<'a> {
+    key: &'a str,
+    state: &'a Arc<std::sync::Mutex<ShenyangMahjongLoopState>>,
+    common: &'a Arc<std::sync::Mutex<ws_common::CommonGameState>>,
+    loops: &'a LoopStateRegistry,
+}
+
+impl LoopIdentity<'_> {
+    fn should_stop(&self, room: &RoomService) -> bool {
+        // 房间已换局时不能再读旧锁；当前实例仍先检查损坏，再检查索引。
+        !room_uses_common_state(room, self.key, self.common)
+            || should_stop(&self.state.lock().unwrap())
+            || !loop_is_registered(self.loops, self.key, self.state)
     }
-    should_stop(&state.lock().unwrap())
+
+    async fn sleep_or_stop(&self, service: &Arc<Mutex<RoomService>>, duration: Duration) -> bool {
+        let mut remaining = duration.as_millis();
+        loop {
+            {
+                let room = service.lock().await;
+                if self.should_stop(&room) {
+                    return true;
+                }
+            }
+            if remaining == 0 {
+                return false;
+            }
+            let step = remaining.min(100) as u64;
+            tokio::time::sleep(Duration::from_millis(step)).await;
+            remaining -= u128::from(step);
+        }
+    }
 }
 
 pub(crate) fn start_game_loop(
@@ -367,16 +385,26 @@ pub(crate) fn start_game_loop(
             .room_configs(&room_key)
             .unwrap_or_default();
 
+        let identity = LoopIdentity {
+            key: &room_key,
+            state: &state,
+            common: &common,
+            loops: &loop_states,
+        };
         loop {
             let (scheduled, paused) = {
-                let game = state.lock().unwrap();
-                if should_stop(&game) {
+                let room = room_service.lock().await;
+                if identity.should_stop(&room) {
                     break;
                 }
+                let game = state.lock().unwrap();
                 (LoopWindow::current(&game), game.is_paused())
             };
             if paused {
-                if sleep_or_stop(&state, Duration::from_secs(1)).await {
+                if identity
+                    .sleep_or_stop(&room_service, Duration::from_secs(1))
+                    .await
+                {
                     break;
                 }
                 continue;
@@ -386,7 +414,7 @@ pub(crate) fn start_game_loop(
                 ShenyangMahjongPhase::Play => Duration::from_secs(1),
                 ShenyangMahjongPhase::Settlement => Duration::from_secs(settlement_time(&configs)),
             };
-            if !wait.is_zero() && sleep_or_stop(&state, wait).await {
+            if !wait.is_zero() && identity.sleep_or_stop(&room_service, wait).await {
                 break;
             }
 
@@ -484,6 +512,10 @@ mod timer_tests;
 #[cfg(test)]
 #[path = "game_loop/pruned_failure_tests.rs"]
 mod pruned_failure_tests;
+
+#[cfg(test)]
+#[path = "game_loop/wait_tests.rs"]
+mod wait_tests;
 
 #[cfg(test)]
 mod tests {

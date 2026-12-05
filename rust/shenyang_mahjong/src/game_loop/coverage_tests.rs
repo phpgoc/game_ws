@@ -21,8 +21,7 @@ use crate::game_state::{
 
 use super::{
     apply_timeout_control, auto_discard_tile, deliver, room_uses_common_state,
-    should_resolve_timed_out_claims, should_stop, sleep_or_stop, start_game_loop,
-    timed_out_positions,
+    should_resolve_timed_out_claims, should_stop, start_game_loop, timed_out_positions,
 };
 
 fn join_request(name: &str) -> ClientRequest {
@@ -212,10 +211,21 @@ async fn delivery_and_stop_helpers_handle_recipients_and_zero_waits() {
     deliver(dispatch, &senders).await;
     assert!(receiver.recv().await.is_some());
 
-    let state = Arc::new(Mutex::new(state_with_players(4)));
-    assert!(!sleep_or_stop(&state, Duration::ZERO).await);
+    let (service, state, loops) = loop_room(1);
+    let common = state.lock().unwrap().base.clone();
+    let identity = super::LoopIdentity {
+        key: "room",
+        state: &state,
+        common: &common,
+        loops: &loops,
+    };
+    assert!(!identity.sleep_or_stop(&service, Duration::ZERO).await);
     state.lock().unwrap().request_stop();
-    assert!(sleep_or_stop(&state, Duration::from_millis(1)).await);
+    assert!(
+        identity
+            .sleep_or_stop(&service, Duration::from_millis(1))
+            .await
+    );
 }
 
 #[test]
