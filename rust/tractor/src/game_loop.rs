@@ -409,19 +409,6 @@ fn settlement_time(configs: &HashMap<String, i32>) -> u64 {
         .max(1) as u64
 }
 
-async fn sleep_or_stop(state: &TractorStateHandle, duration: Duration) -> bool {
-    let mut remaining = duration.as_millis();
-    while remaining > 0 {
-        if stop_requested(state) {
-            return true;
-        }
-        let step = remaining.min(100) as u64;
-        tokio::time::sleep(Duration::from_millis(step)).await;
-        remaining -= u128::from(step);
-    }
-    stop_requested(state)
-}
-
 mod runtime;
 
 pub(crate) fn start_game_loop(
@@ -435,6 +422,7 @@ pub(crate) fn start_game_loop(
     runtime::start(room_key, state, room_service, senders, states, guard);
 }
 
+#[cfg(test)]
 fn stop_requested(state: &TractorStateHandle) -> bool {
     let common = { Arc::clone(&state.lock().unwrap().base) };
     common.lock().unwrap().stop_requested()

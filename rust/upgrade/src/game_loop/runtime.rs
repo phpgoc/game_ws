@@ -238,6 +238,29 @@ impl Loop {
         Some((delay, turn))
     }
 
+    async fn sleep_or_stop(&self, duration: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + duration;
+        loop {
+            {
+                let room = self.service.lock().await;
+                if self
+                    .current_status(&room)
+                    .is_none_or(|(stopped, _, _)| stopped)
+                {
+                    return true;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            // 逐段检查身份；服务锁竞争耗时计入原等待，不能重新借给旧窗口。
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)),
+            )
+            .await;
+        }
+    }
+
     async fn run(self) {
         // 从已存在的人工操作窗口启动时，也先等完整间隔再扣第一秒。
         let mut scheduled = None;
@@ -246,7 +269,7 @@ impl Loop {
                 Step::Stop => break,
                 Step::Wait(delay) => delay,
                 Step::Settle(delay) => {
-                    if sleep_or_stop(&self.state, delay).await {
+                    if self.sleep_or_stop(delay).await {
                         break;
                     }
                     let Some(delay) = self.finish_settlement().await else {
@@ -258,7 +281,7 @@ impl Loop {
             let Some((delay, turn)) = self.next_wait(delay).await else {
                 break;
             };
-            if sleep_or_stop(&self.state, delay).await {
+            if self.sleep_or_stop(delay).await {
                 break;
             }
             scheduled = turn;
@@ -286,3 +309,7 @@ mod countdown_tests;
 #[cfg(test)]
 #[path = "registry_tests.rs"]
 mod registry_tests;
+
+#[cfg(test)]
+#[path = "wait_tests.rs"]
+mod wait_tests;

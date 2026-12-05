@@ -14,7 +14,7 @@ use ws_common::{ClientRequest, CommonGameState, OutboundPayload, RoomService, Se
 use super::{
     StateRegistry, TractorGameState, TractorStateHandle, automatic, build_deal_dispatch,
     current_bury_time, current_play_time, remove_registered_state_if_same, room_uses_common_state,
-    settlement_event, settlement_time, sleep_or_stop, start_game_loop, stop_requested,
+    settlement_event, settlement_time, start_game_loop, stop_requested,
 };
 use crate::game_setting::{
     KEY_AI_ACTION_TIME, KEY_AWAY_TIME, KEY_PLAY_TIME, KEY_SETTLEMENT_TIME, build_tractor_settings,
@@ -381,10 +381,8 @@ async fn loop_helpers_handle_cleanup_and_stop_requests() {
     assert_eq!(settlement_time(&HashMap::new()), 5);
 
     assert!(!stop_requested(&state));
-    assert!(!sleep_or_stop(&state, Duration::ZERO).await);
     state.lock().unwrap().base.lock().unwrap().request_stop();
     assert!(stop_requested(&state));
-    assert!(sleep_or_stop(&state, Duration::ZERO).await);
 }
 
 #[test]
