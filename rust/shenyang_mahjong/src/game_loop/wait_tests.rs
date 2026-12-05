@@ -296,3 +296,28 @@ async fn in_progress_wait_checks_current_common_damage_before_pruned_index() {
 async fn in_progress_wait_checks_current_round_damage_before_pruned_index() {
     in_progress_wait_checks_current_damage_before_pruned_index(true).await;
 }
+
+#[tokio::test]
+async fn service_lock_contention_counts_toward_existing_wait() {
+    use futures_util::poll;
+    let (service, state, loops) = loop_room(1);
+    let common = state.lock().unwrap().base.clone();
+    let identity = LoopIdentity {
+        key: "room",
+        state: &state,
+        common: &common,
+        loops: &loops,
+    };
+    let work = identity.sleep_or_stop(&service, Duration::from_millis(200));
+    tokio::pin!(work);
+    assert!(poll!(&mut work).is_pending());
+    let room = service.lock().await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(poll!(&mut work).is_pending());
+    drop(room);
+    assert!(
+        !tokio::time::timeout(Duration::from_millis(50), work)
+            .await
+            .expect("expired Mahjong wait must not restart after room lock release")
+    );
+}

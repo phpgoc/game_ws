@@ -347,7 +347,7 @@ impl LoopIdentity<'_> {
     }
 
     async fn sleep_or_stop(&self, service: &Arc<Mutex<RoomService>>, duration: Duration) -> bool {
-        let mut remaining = duration.as_millis();
+        let deadline = tokio::time::Instant::now() + duration;
         loop {
             {
                 let room = service.lock().await;
@@ -355,12 +355,14 @@ impl LoopIdentity<'_> {
                     return true;
                 }
             }
-            if remaining == 0 {
+            if tokio::time::Instant::now() >= deadline {
                 return false;
             }
-            let step = remaining.min(100) as u64;
-            tokio::time::sleep(Duration::from_millis(step)).await;
-            remaining -= u128::from(step);
+            // 服务锁竞争耗时计入原窗口，不能在解锁后再补满旧等待。
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)),
+            )
+            .await;
         }
     }
 }
