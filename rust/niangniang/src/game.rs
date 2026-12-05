@@ -412,7 +412,7 @@ impl GameHandler for NiangniangHandler {
             };
             route == request.route && !matches!(code, WsResponseCode::OK | WsResponseCode::JOINED)
         });
-        if rejected {
+        if rejected || request.route == Routes::MESSAGE as i32 {
             return;
         }
         let Some(key) = service.room_key_of(session) else {

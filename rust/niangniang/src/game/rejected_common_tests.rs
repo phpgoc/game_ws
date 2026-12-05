@@ -177,3 +177,76 @@ fn accepted_common_changes_still_sync_presence_and_snapshots() {
         );
     }
 }
+
+#[test]
+fn accepted_chat_preserves_dispatch_and_round_without_private_snapshots() {
+    for &count in &[4, 6] {
+        let (mut handler, mut service, round) = started(count);
+        for (session, text) in [(1, "hello".to_owned()), (2, "界".repeat(1365) + "x")] {
+            assert!(text.len() <= 4 * 1024);
+            let request = ClientRequest {
+                route: Routes::MESSAGE as i32,
+                data: json!({"message": text}),
+            };
+            let before = format!("{:?}", round.lock().unwrap().core);
+            let common = service.room_common_state(KEY).unwrap();
+            let common_before = format!("{:?}", common.lock().unwrap());
+            let mut dispatch = service
+                .handle_common_request(session, &request, GameId::NIANGNIANG, || {
+                    handler.build_room_settings()
+                })
+                .unwrap();
+            assert_eq!(dispatch.messages.len(), count);
+            let mut recipients = dispatch
+                .messages
+                .iter()
+                .map(|m| m.recipient)
+                .collect::<Vec<_>>();
+            recipients.sort_unstable();
+            assert_eq!(recipients, (1..=count as u64).collect::<Vec<_>>());
+            for delivery in &dispatch.messages {
+                let payload = serde_json::to_value(&delivery.payload).unwrap();
+                if delivery.recipient == session {
+                    assert_eq!(payload["route"], Routes::MESSAGE as i32);
+                    assert_eq!(payload["code"], WsResponseCode::OK as i32);
+                } else {
+                    assert_eq!(payload["code"], WsCode::MESSAGE as i32);
+                    assert_eq!(payload["data"]["name"], format!("p{session}"));
+                    assert_eq!(payload["data"]["message"], text);
+                }
+            }
+            let original = serde_json::to_value(&dispatch).unwrap();
+            handler.after_common_request(&mut service, session, &request, &mut dispatch);
+            assert_eq!(
+                serde_json::to_value(&dispatch).unwrap(),
+                original,
+                "count={count}: accepted chat must not append game snapshots"
+            );
+            assert_eq!(format!("{:?}", round.lock().unwrap().core), before);
+            assert_eq!(format!("{:?}", common.lock().unwrap()), common_before);
+            assert!(Arc::ptr_eq(&round, &handler.state(KEY).unwrap()));
+            assert!(Arc::ptr_eq(
+                &common,
+                &service.room_common_state(KEY).unwrap()
+            ));
+        }
+        let position = round.lock().unwrap().core.state_for(0).current_position as usize;
+        let hand = round.lock().unwrap().core.state_for(position).hand;
+        let played = request(
+            &mut handler,
+            &mut service,
+            position as u64 + 1,
+            NiangniangRoutes::ACTION as i32,
+            json!({"action": {"type": "Play", "data": {"cards": [hand[0]]}}}),
+        );
+        assert!(response(
+            &played,
+            NiangniangRoutes::ACTION as i32,
+            WsResponseCode::OK
+        ));
+        assert_eq!(
+            round.lock().unwrap().core.state_for(position).hand.len(),
+            hand.len() - 1
+        );
+    }
+}
