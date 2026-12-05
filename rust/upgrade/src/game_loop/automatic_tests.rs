@@ -44,13 +44,17 @@ async fn play_calculation_releases_all_live_locks_until_ordered_commit() {
         let table = table.clone();
         async move {
             table
-                .step_with_automatic(Arc::new(Semaphore::new(1)), move |_, snapshot| {
-                    begun
-                        .send(snapshot.private_hand(snapshot.current_position))
-                        .unwrap();
-                    wait.blocking_recv().unwrap();
-                    Some(automatic::Action::Play(vec![2]))
-                })
+                .step_with_automatic(
+                    automatic::Turn::capture(&table.state),
+                    Arc::new(Semaphore::new(1)),
+                    move |_, snapshot| {
+                        begun
+                            .send(snapshot.private_hand(snapshot.current_position))
+                            .unwrap();
+                        wait.blocking_recv().unwrap();
+                        Some(automatic::Action::Play(vec![2]))
+                    },
+                )
                 .await
         }
     });
@@ -108,11 +112,15 @@ async fn taking_control_back_abandons_the_old_play_even_if_the_worker_keeps_runn
         let slots = slots.clone();
         async move {
             table
-                .step_with_automatic(slots, move |_, _| {
-                    begun.send(()).unwrap();
-                    wait.blocking_recv().unwrap();
-                    Some(automatic::Action::Play(vec![2]))
-                })
+                .step_with_automatic(
+                    automatic::Turn::capture(&table.state),
+                    slots,
+                    move |_, _| {
+                        begun.send(()).unwrap();
+                        wait.blocking_recv().unwrap();
+                        Some(automatic::Action::Play(vec![2]))
+                    },
+                )
                 .await
         }
     });
@@ -166,11 +174,15 @@ async fn old_play_cannot_reach_a_replaced_room() {
         let table = table.clone();
         async move {
             table
-                .step_with_automatic(Arc::new(Semaphore::new(1)), move |_, _| {
-                    begun.send(()).unwrap();
-                    wait.blocking_recv().unwrap();
-                    Some(automatic::Action::Play(vec![2]))
-                })
+                .step_with_automatic(
+                    automatic::Turn::capture(&table.state),
+                    Arc::new(Semaphore::new(1)),
+                    move |_, _| {
+                        begun.send(()).unwrap();
+                        wait.blocking_recv().unwrap();
+                        Some(automatic::Action::Play(vec![2]))
+                    },
+                )
                 .await
         }
     });
@@ -238,9 +250,11 @@ async fn failed_automatic_play_worker_uses_a_legal_fallback() {
     let table = playing();
     assert!(matches!(
         table
-            .step_with_automatic(Arc::new(Semaphore::new(1)), |_, _| panic!(
-                "test calculation failure"
-            ))
+            .step_with_automatic(
+                automatic::Turn::capture(&table.state),
+                Arc::new(Semaphore::new(1)),
+                |_, _| panic!("test calculation failure")
+            )
             .await,
         Step::Wait(_)
     ));
@@ -264,14 +278,18 @@ async fn bury_calculation_releases_live_locks_and_commits_notifications_in_order
         let table = table.clone();
         async move {
             table
-                .step_with_automatic(Arc::new(Semaphore::new(1)), move |_, snapshot| {
-                    begun.send(snapshot.private_hand(0)).unwrap();
-                    wait.blocking_recv().unwrap();
-                    Some(automatic::Action::Bury(BuryPlan {
-                        trump: Some(UpgradeSuit::CLUB),
-                        cards: vec![2, 3],
-                    }))
-                })
+                .step_with_automatic(
+                    automatic::Turn::capture(&table.state),
+                    Arc::new(Semaphore::new(1)),
+                    move |_, snapshot| {
+                        begun.send(snapshot.private_hand(0)).unwrap();
+                        wait.blocking_recv().unwrap();
+                        Some(automatic::Action::Bury(BuryPlan {
+                            trump: Some(UpgradeSuit::CLUB),
+                            cards: vec![2, 3],
+                        }))
+                    },
+                )
                 .await
         }
     });
@@ -341,7 +359,7 @@ async fn stale_bury_plan_cannot_change_a_new_trump_selection() {
         assert!(!table.common.lock().unwrap().is_away(0));
     }
     drop(room);
-    table.step().await;
+    table.step(automatic::Turn::capture(&table.state)).await;
     let state = table.state.lock().unwrap();
     assert_eq!(state.phase, UpgradePhase::Play);
     assert_eq!(state.rules.trump_suit, Some(Suit::Club));
@@ -354,9 +372,11 @@ async fn failed_bury_calculation_uses_legal_fallback_and_rolls_back_trump_if_bur
         let table = burying();
         table.state.lock().unwrap().hands.insert(0, hand.clone());
         table
-            .step_with_automatic(Arc::new(Semaphore::new(1)), |_, _| {
-                panic!("test bury calculation failure")
-            })
+            .step_with_automatic(
+                automatic::Turn::capture(&table.state),
+                Arc::new(Semaphore::new(1)),
+                |_, _| panic!("test bury calculation failure"),
+            )
             .await;
         let state = table.state.lock().unwrap();
         if hand.len() >= 2 {
@@ -384,11 +404,15 @@ async fn slow_worker_falls_back_and_keeps_its_slot_until_it_finishes() {
         let slots = slots.clone();
         async move {
             table
-                .step_with_automatic(slots, move |_, _| {
-                    started.send(()).unwrap();
-                    wait_release.blocking_recv().ok()?;
-                    Some(automatic::Action::Play(vec![2]))
-                })
+                .step_with_automatic(
+                    automatic::Turn::capture(&table.state),
+                    slots,
+                    move |_, _| {
+                        started.send(()).unwrap();
+                        wait_release.blocking_recv().ok()?;
+                        Some(automatic::Action::Play(vec![2]))
+                    },
+                )
                 .await
         }
     });

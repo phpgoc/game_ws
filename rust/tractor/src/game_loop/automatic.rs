@@ -54,6 +54,12 @@ impl Turn {
         })
     }
 
+    pub(super) fn capture(state: &TractorStateHandle) -> Option<Self> {
+        let state = state.lock().unwrap();
+        let base = state.base.lock().unwrap();
+        Self::current(&state, &base)
+    }
+
     pub(super) fn matches(self, state: &TractorStateHandle) -> bool {
         let state = state.lock().unwrap();
         let base = state.base.lock().unwrap();

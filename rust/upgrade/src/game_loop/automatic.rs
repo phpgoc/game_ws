@@ -54,6 +54,12 @@ impl Turn {
         })
     }
 
+    pub(super) fn capture(state: &UpgradeStateHandle) -> Option<Self> {
+        let state = state.lock().unwrap();
+        let base = state.base.lock().unwrap();
+        Self::current(&state, &base)
+    }
+
     pub(super) fn matches(self, state: &UpgradeStateHandle) -> bool {
         let guard = state.lock().unwrap();
         let base = guard.base.lock().unwrap();

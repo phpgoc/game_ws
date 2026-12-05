@@ -36,11 +36,15 @@ async fn blocked_worker(
     let (release, wait_release) = oneshot::channel();
     let worker = tokio::spawn(async move {
         table
-            .step_with_automatic(slots, move |turn, state| {
-                started.send(()).unwrap();
-                wait_release.blocking_recv().unwrap();
-                calculate(turn, state)
-            })
+            .step_with_automatic(
+                automatic::Turn::capture(&table.state),
+                slots,
+                move |turn, state| {
+                    started.send(()).unwrap();
+                    wait_release.blocking_recv().unwrap();
+                    calculate(turn, state)
+                },
+            )
             .await
     });
     timeout(TEST_TIMEOUT, wait_started).await.unwrap().unwrap();
@@ -228,9 +232,11 @@ async fn reconnect_and_room_replacement_discard_in_flight_play() {
 #[tokio::test]
 async fn failed_workers_and_invalid_results_use_legal_fallbacks() {
     let bury = table(TractorPhase::Bury);
-    bury.step_with_automatic(Arc::new(Semaphore::new(1)), |_, _| {
-        panic!("test worker failure")
-    })
+    bury.step_with_automatic(
+        automatic::Turn::capture(&bury.state),
+        Arc::new(Semaphore::new(1)),
+        |_, _| panic!("test worker failure"),
+    )
     .await;
     {
         let state = bury.state.lock().unwrap();
@@ -240,12 +246,16 @@ async fn failed_workers_and_invalid_results_use_legal_fallbacks() {
         assert_eq!(state.rules.trump_suit, Some(TractorSuit::SPADE));
     }
     let play = table(TractorPhase::Play);
-    play.step_with_automatic(Arc::new(Semaphore::new(1)), |_, _| {
-        Some(automatic::Action {
-            trump: None,
-            cards: vec![54],
-        })
-    })
+    play.step_with_automatic(
+        automatic::Turn::capture(&play.state),
+        Arc::new(Semaphore::new(1)),
+        |_, _| {
+            Some(automatic::Action {
+                trump: None,
+                cards: vec![54],
+            })
+        },
+    )
     .await;
     let state = play.state.lock().unwrap();
     assert_eq!(state.current_trick[0].cards, vec![2]);
@@ -258,7 +268,7 @@ async fn failed_bury_does_not_leave_an_unannounced_trump_selection() {
     table.state.lock().unwrap().hands.insert(0, vec![2]);
     let (sender, mut receiver, _) = session_sender_channel(16);
     table.senders.lock().await.insert(1, sender);
-    table.step().await;
+    table.step(automatic::Turn::capture(&table.state)).await;
     let state = table.state.lock().unwrap();
     assert_eq!(state.phase, TractorPhase::Bury);
     assert_eq!(state.hands[&0], vec![2]);
@@ -279,7 +289,7 @@ async fn unavailable_calculation_slots_still_advance_the_turn() {
         let invoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let step = timeout(
             Duration::from_secs(5),
-            table.step_with_automatic(slots.clone(), {
+            table.step_with_automatic(automatic::Turn::capture(&table.state), slots.clone(), {
                 let invoked = invoked.clone();
                 move |_, _| {
                     invoked.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -45,7 +45,12 @@ fn snapshot(loop_state: &Loop) -> serde_json::Value {
 #[tokio::test]
 async fn paused_settlement_is_preserved_and_resumes_once() {
     let loop_state = settling();
-    assert!(matches!(loop_state.step().await, Step::Settle(_)));
+    assert!(matches!(
+        loop_state
+            .step(automatic::Turn::capture(&loop_state.state))
+            .await,
+        Step::Settle(_)
+    ));
     {
         let _room = loop_state.service.lock().await;
         loop_state.common.lock().unwrap().paused = true;
@@ -71,7 +76,12 @@ async fn paused_settlement_is_preserved_and_resumes_once() {
 #[tokio::test]
 async fn stopped_settlement_does_not_advance() {
     let loop_state = settling();
-    assert!(matches!(loop_state.step().await, Step::Settle(_)));
+    assert!(matches!(
+        loop_state
+            .step(automatic::Turn::capture(&loop_state.state))
+            .await,
+        Step::Settle(_)
+    ));
     {
         let _room = loop_state.service.lock().await;
         loop_state.common.lock().unwrap().request_stop();
@@ -84,7 +94,12 @@ async fn stopped_settlement_does_not_advance() {
 #[tokio::test]
 async fn manual_next_round_is_not_advanced_again() {
     let loop_state = settling();
-    assert!(matches!(loop_state.step().await, Step::Settle(_)));
+    assert!(matches!(
+        loop_state
+            .step(automatic::Turn::capture(&loop_state.state))
+            .await,
+        Step::Settle(_)
+    ));
     {
         let _room = loop_state.service.lock().await;
         assert!(
@@ -104,7 +119,12 @@ async fn manual_next_round_is_not_advanced_again() {
 #[tokio::test]
 async fn replaced_match_preserves_old_state_and_new_registration() {
     let loop_state = settling();
-    assert!(matches!(loop_state.step().await, Step::Settle(_)));
+    assert!(matches!(
+        loop_state
+            .step(automatic::Turn::capture(&loop_state.state))
+            .await,
+        Step::Settle(_)
+    ));
     let (new_common, new_state) = {
         let mut room = loop_state.service.lock().await;
         let common = room.reset_room_common_state_for_new_game(ROOM_KEY).unwrap();

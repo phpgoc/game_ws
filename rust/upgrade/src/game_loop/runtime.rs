@@ -60,13 +60,18 @@ impl Loop {
         (base.stop_requested(), base.paused, state.phase)
     }
 
-    async fn step(&self) -> Step {
-        self.step_with_automatic(automatic::calculation_slots(), automatic::Turn::calculate)
-            .await
+    async fn step(&self, scheduled: Option<automatic::Turn>) -> Step {
+        self.step_with_automatic(
+            scheduled,
+            automatic::calculation_slots(),
+            automatic::Turn::calculate,
+        )
+        .await
     }
 
     async fn step_with_automatic(
         &self,
+        scheduled: Option<automatic::Turn>,
         slots: Arc<Semaphore>,
         calculate: impl FnOnce(automatic::Turn, UpgradeGameState) -> Option<automatic::Action>
         + Send
@@ -81,6 +86,13 @@ impl Loop {
             return Step::Stop;
         }
         if paused {
+            return Step::Wait(Duration::from_secs(1));
+        }
+        // 睡眠只属于安排它的那一手。暂停往返、人工埋牌或出牌后，旧唤醒
+        // 不能消耗新窗口，也不能沿用短 AI 间隔扣减新的人类操作时间。
+        if matches!(phase, UpgradePhase::Bury | UpgradePhase::Play)
+            && scheduled != automatic::Turn::capture(&self.state)
+        {
             return Step::Wait(Duration::from_secs(1));
         }
         let play_time = self
@@ -198,9 +210,26 @@ impl Loop {
         advanced.then_some(Duration::from_secs(1))
     }
 
+    async fn next_wait(&self, delay: Duration) -> Option<(Duration, Option<automatic::Turn>)> {
+        let room = self.service.lock().await;
+        if !room_uses_common_state(&room, &self.key, &self.common) {
+            return None;
+        }
+        let turn = automatic::Turn::capture(&self.state);
+        // 最后一张发完牌时，下一次等待应是完整的埋牌间隔，而非逐张发牌间隔。
+        let delay = if turn.is_some() {
+            Duration::from_secs(1)
+        } else {
+            delay
+        };
+        Some((delay, turn))
+    }
+
     async fn run(self) {
+        // 从已存在的人工操作窗口启动时，也先等完整间隔再扣第一秒。
+        let mut scheduled = None;
         loop {
-            let delay = match self.step().await {
+            let delay = match self.step(scheduled.take()).await {
                 Step::Stop => break,
                 Step::Wait(delay) => delay,
                 Step::Settle(delay) => {
@@ -213,9 +242,13 @@ impl Loop {
                     delay
                 }
             };
+            let Some((delay, turn)) = self.next_wait(delay).await else {
+                break;
+            };
             if sleep_or_stop(&self.state, delay).await {
                 break;
             }
+            scheduled = turn;
         }
         self.service
             .lock()
@@ -232,3 +265,7 @@ mod tests;
 #[cfg(test)]
 #[path = "automatic_tests.rs"]
 mod automatic_tests;
+
+#[cfg(test)]
+#[path = "countdown_tests.rs"]
+mod countdown_tests;
