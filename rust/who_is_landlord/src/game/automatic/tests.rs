@@ -4,6 +4,8 @@ use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{mpsc, oneshot};
 
+mod registry;
+
 struct Fixture {
     active: ActiveRoom,
     handler: WhoIsLandlordHandler,
@@ -49,6 +51,7 @@ impl Fixture {
                 common,
                 round,
                 service: Arc::new(AsyncMutex::new(service)),
+                states: handler.states.clone(),
             },
             handler,
             senders: Arc::default(),
@@ -149,7 +152,6 @@ async fn running_loop_keeps_other_rooms_responsive_and_stops_before_worker_finis
     let loop_task = tokio::spawn(run_loop(
         active.clone(),
         Arc::default(),
-        fixture.handler.states.clone(),
         slots.clone(),
         calculate,
     ));
@@ -362,7 +364,6 @@ async fn new_round_rejects_the_old_lifecycle_and_preserves_the_replacement() {
     let task = tokio::spawn(run_loop(
         old.clone(),
         Arc::default(),
-        fixture.handler.states.clone(),
         Arc::new(Semaphore::new(1)),
         calculate,
     ));
@@ -501,7 +502,6 @@ async fn actual_loop_delivers_presence_then_a_legal_state_and_stops_cleanly() {
     let task = tokio::spawn(run_loop(
         fixture.active.clone(),
         senders,
-        fixture.handler.states.clone(),
         Arc::new(Semaphore::new(1)),
         AutomaticTurn::calculate,
     ));
@@ -542,7 +542,6 @@ async fn background_action_keeps_service_locked_until_its_state_is_queued() {
     let task = tokio::spawn(run_loop(
         fixture.active.clone(),
         senders.clone(),
-        fixture.handler.states.clone(),
         Arc::new(Semaphore::new(1)),
         calculate,
     ));
@@ -611,7 +610,6 @@ async fn background_presence_keeps_service_locked_until_its_state_is_queued() {
     let task = tokio::spawn(run_loop(
         fixture.active.clone(),
         senders.clone(),
-        fixture.handler.states.clone(),
         Arc::new(Semaphore::new(1)),
         AutomaticTurn::calculate,
     ));

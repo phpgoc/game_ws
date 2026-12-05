@@ -24,6 +24,7 @@ struct ActiveRoom {
     common: Arc<Mutex<CommonGameState>>,
     round: RoundHandle,
     service: Arc<AsyncMutex<RoomService>>,
+    states: Registry,
 }
 
 fn calculation_slots() -> Arc<Semaphore> {
@@ -59,6 +60,16 @@ fn inspect_current_round<T>(
             .common
             .lock()
             .expect("who_is_landlord common state lock");
+        // 先检查当前实例的锁，再确认索引；被提前清索引的损坏房间仍须交给监督层。
+        if !active
+            .states
+            .lock()
+            .expect("who_is_landlord registry lock")
+            .get(&active.key)
+            .is_some_and(|round| Arc::ptr_eq(round, &active.round))
+        {
+            return None;
+        }
         round.sync_presence(&base);
         Status {
             stopped: base.stop_requested,
@@ -178,9 +189,9 @@ pub(super) fn start_loop(
                 common,
                 round,
                 service,
+                states,
             },
             senders,
-            states,
             calculation_slots(),
             AutomaticTurn::calculate,
         ),
@@ -190,7 +201,6 @@ pub(super) fn start_loop(
 async fn run_loop(
     active: ActiveRoom,
     senders: SessionSenders,
-    states: Registry,
     slots: Arc<Semaphore>,
     calculate: impl Fn(&AutomaticTurn) -> WhoIsLandlordAction + Clone + Send + 'static,
 ) {
@@ -230,7 +240,7 @@ async fn run_loop(
             apply_prepared(&active, &prepared, &senders).await;
         }
     }
-    if let Ok(mut states) = states.lock()
+    if let Ok(mut states) = active.states.lock()
         && states
             .get(&active.key)
             .is_some_and(|current| Arc::ptr_eq(current, &active.round))
