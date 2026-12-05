@@ -36,6 +36,12 @@ impl GameLoopGuard {
         senders: SessionSenders,
         game_loop: impl Future<Output = ()> + Send + 'static,
     ) -> bool {
+        // 只有房间当前实例持有身份的强引用；旧守卫不能为新局登记任务。
+        // 已接受循环仍由自身的状态校验退出，以保留其清理和异常报告。
+        if self.identity.strong_count() == 0 {
+            tracing::debug!(room_key = %self.key, "stale game loop rejected");
+            return false;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             tracing::error!(room_key = %self.key, "game loop requires a Tokio runtime");
             return false;

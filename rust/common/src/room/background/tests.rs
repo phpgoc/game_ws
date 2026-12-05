@@ -22,6 +22,82 @@ fn room() -> RoomService {
 }
 
 #[tokio::test]
+async fn stale_guards_never_poll_a_loop_after_its_game_has_been_replaced() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for replacement in 0..5 {
+        let service = Arc::new(Mutex::new(room()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let senders = Arc::new(Mutex::new(HashMap::new()));
+        let (tasks, failures) = {
+            let mut room = service.lock().await;
+            let guard = room.game_loop_guard("broken").unwrap();
+            match replacement {
+                0 => {
+                    room.reset_room_common_state_for_new_game("broken").unwrap();
+                }
+                1 => room.clear_room_game_state("broken"),
+                2 => room.set_room_game_state("broken", Box::new(crate::SharedGameState::new())),
+                3 => {
+                    let old = room.room_common_state("broken").unwrap();
+                    assert!(room.clear_room_game_state_if_same("broken", &old));
+                }
+                _ => {
+                    room.retire_room("broken", true, None).unwrap();
+                    room.handle_common_request(
+                        2,
+                        &ClientRequest {
+                            route: Routes::JOIN as i32,
+                            data: serde_json::json!({"name":"replacement", "password":"broken",
+                            "game_id":GameId::LANDLORD as i32}),
+                        },
+                        GameId::LANDLORD,
+                        || (GameSettings::new(1, 3), HashMap::new()),
+                    )
+                    .unwrap();
+                }
+            }
+            let stale_calls = calls.clone();
+            let capture = Arc::new(());
+            let dropped = Arc::downgrade(&capture);
+            assert!(!guard.spawn(service.clone(), senders.clone(), async move {
+                let _capture = capture;
+                stale_calls.fetch_add(1, Ordering::SeqCst);
+            }));
+            assert!(
+                dropped.upgrade().is_none(),
+                "rejected loop must release captures"
+            );
+            let replacement_calls = calls.clone();
+            assert!(room.game_loop_guard("broken").unwrap().spawn(
+                service.clone(),
+                senders.clone(),
+                async move {
+                    replacement_calls.fetch_add(100, Ordering::SeqCst);
+                }
+            ));
+            let fresh_calls = calls.clone();
+            assert!(room.game_loop_guard("healthy").unwrap().spawn(
+                service.clone(),
+                senders,
+                async move {
+                    fresh_calls.fetch_add(10, Ordering::SeqCst);
+                }
+            ));
+            room.close_runtime_tasks()
+        };
+        assert!(failures.is_empty());
+        assert_eq!(crate::official::drain_official_tasks(tasks).await, 0);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            110,
+            "replacement {replacement}"
+        );
+        assert!(service.lock().await.room_exists("broken"));
+    }
+}
+
+#[tokio::test]
 async fn poisoned_game_loop_retires_only_its_room_and_preserves_other_accepted_tasks() {
     let service = Arc::new(Mutex::new(room()));
     let common = service.lock().await.room_common_state("broken").unwrap();
