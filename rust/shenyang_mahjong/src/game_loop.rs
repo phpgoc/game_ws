@@ -391,9 +391,7 @@ pub(crate) fn start_game_loop(
             }
 
             let room = room_service.lock().await;
-            if !room_uses_common_state(&room, &room_key, &common)
-                || !loop_is_registered(&loop_states, &room_key, &state)
-            {
+            if !room_uses_common_state(&room, &room_key, &common) {
                 break;
             }
             let mut dispatch = ws_common::Dispatch::default();
@@ -401,7 +399,8 @@ pub(crate) fn start_game_loop(
             let mut pending = None;
             {
                 let mut game = state.lock().unwrap();
-                if should_stop(&game) {
+                // 先检查当前实例是否损坏，避免索引被提前清理后静默退出。
+                if should_stop(&game) || !loop_is_registered(&loop_states, &room_key, &state) {
                     break;
                 }
                 #[cfg(feature = "official")]
@@ -481,6 +480,10 @@ mod ordering_tests;
 #[cfg(test)]
 #[path = "game_loop/timer_tests.rs"]
 mod timer_tests;
+
+#[cfg(test)]
+#[path = "game_loop/pruned_failure_tests.rs"]
+mod pruned_failure_tests;
 
 #[cfg(test)]
 mod tests {
