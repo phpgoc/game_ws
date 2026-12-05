@@ -101,8 +101,33 @@ enum LoopStep {
     Stop,
     Again,
     Poll,
-    Countdown(i32),
+    Countdown(Countdown),
     Decide(automatic::Decision),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Countdown {
+    revision: i32,
+    pause_revision: u64,
+}
+
+impl Countdown {
+    fn current(state: &DominoesRoundState) -> Self {
+        Self {
+            revision: state.turn_revision,
+            pause_revision: state
+                .base
+                .lock()
+                .expect("dominoes common state lock")
+                .automatic_control_token(state.current_position)
+                .0,
+        }
+    }
+
+    fn matches(self, state: &DominoesRoundState) -> bool {
+        let current = Self::current(state);
+        self.revision == current.revision && self.pause_revision == current.pause_revision
+    }
 }
 
 /// 调用方持有房间锁和牌局锁；状态变更、快照及私牌属于同一次提交。
@@ -111,7 +136,7 @@ fn advance_loop(
     state: &mut DominoesRoundState,
     room_service: &RoomService,
     room_key: &str,
-    tick_revision: Option<i32>,
+    tick_revision: Option<Countdown>,
     dispatch: &mut Dispatch,
 ) -> LoopStep {
     if state_should_stop(state) {
@@ -120,11 +145,13 @@ fn advance_loop(
     if is_paused(state) {
         return LoopStep::Poll;
     }
-    let mut changed = if let Some(revision) = tick_revision {
+    // 暂停和恢复可能全部发生在这一次睡眠中；仅检查当前 paused 或公开
+    // turn_revision 无法识别旧计时。控制代次只在服务端校验，不续满操作时间。
+    let mut changed = if let Some(tick) = tick_revision.filter(|tick| tick.matches(state)) {
         match state.phase {
-            DominoesPhase::StarterSelection => state.tick_starter_selection(revision),
-            DominoesPhase::Play => state.tick_remaining_seconds(revision),
-            DominoesPhase::RoundOver => state.tick_round_transition(revision),
+            DominoesPhase::StarterSelection => state.tick_starter_selection(tick.revision),
+            DominoesPhase::Play => state.tick_remaining_seconds(tick.revision),
+            DominoesPhase::RoundOver => state.tick_round_transition(tick.revision),
             DominoesPhase::GameOver => false,
         }
     } else {
@@ -208,7 +235,7 @@ fn advance_loop(
     if changed {
         append_snapshot_and_turn(room_service, room_key, &state.table_snapshot(), dispatch);
     }
-    LoopStep::Countdown(state.turn_revision)
+    LoopStep::Countdown(Countdown::current(state))
 }
 
 fn commit_automatic_play(
@@ -232,7 +259,7 @@ fn commit_automatic_play(
             );
             state.remaining_seconds = 1;
             append_snapshot_and_turn(room, room_key, &state.table_snapshot(), dispatch);
-            LoopStep::Countdown(state.turn_revision)
+            LoopStep::Countdown(Countdown::current(state))
         }
     }
 }
@@ -248,7 +275,7 @@ struct GameLoop {
 impl GameLoop {
     async fn advance(
         &self,
-        tick_revision: Option<i32>,
+        tick_revision: Option<Countdown>,
         slots: Arc<Semaphore>,
         choose: impl FnOnce(&DominoesRoundState, usize, &[WsDominoesLegalPlay]) -> WsDominoesLegalPlay
         + Send

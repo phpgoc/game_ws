@@ -11,9 +11,16 @@ mod ordering;
 #[path = "tests/automatic.rs"]
 mod automatic;
 
+#[path = "tests/countdown.rs"]
+mod countdown;
+
 fn step(state: &mut DominoesRoundState, tick: Option<i32>) -> LoopStep {
     let room = RoomService::default();
     let mut dispatch = Dispatch::default();
+    let tick = tick.map(|revision| Countdown {
+        revision,
+        ..Countdown::current(state)
+    });
     match advance_loop(state, &room, "test", tick, &mut dispatch) {
         LoopStep::Decide(decision) => {
             let source = automatic_source_and_cap(state).0.unwrap();
@@ -56,12 +63,12 @@ fn old_countdown_does_not_consume_time_from_a_new_turn() {
     assert_ne!(revision, new_revision);
     assert!(matches!(
         step(&mut state, Some(revision)),
-        LoopStep::Countdown(current) if current == new_revision
+        LoopStep::Countdown(current) if current.revision == new_revision
     ));
     assert_eq!(state.remaining_seconds, 30);
     assert!(matches!(
         step(&mut state, Some(new_revision)),
-        LoopStep::Countdown(current) if current == new_revision
+        LoopStep::Countdown(current) if current.revision == new_revision
     ));
     assert_eq!(state.remaining_seconds, 29);
 }
@@ -75,7 +82,9 @@ fn ai_waits_one_tick_then_uses_the_same_action_pipeline() {
         .unwrap()
         .mark_ai_position(state.current_position);
     let revision = state.turn_revision;
-    assert!(matches!(step(&mut state, None), LoopStep::Countdown(current) if current == revision));
+    assert!(
+        matches!(step(&mut state, None), LoopStep::Countdown(current) if current.revision == revision)
+    );
     assert_eq!(state.remaining_seconds, 1);
     assert!(state.placements.is_empty());
     assert!(matches!(step(&mut state, Some(revision)), LoopStep::Again));
