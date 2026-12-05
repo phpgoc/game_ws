@@ -886,6 +886,11 @@ async fn handle_connection(
                     }
                 };
                 if let Some(mut dispatch) = common_dispatch {
+                    // JOIN 成功后才能取得新房身份；QUIT 解绑后则沿用请求前身份。
+                    // 回调可能部分修改游戏态，失败时不能只断开请求者而保留该局。
+                    let completion_failure_token = room
+                        .game_request_failure_token(session_id)
+                        .or(common_failure_token);
                     // 通用路由的状态已提交。游戏扩展失败时，仍须把已提交的通知
                     // 按顺序交给其他成员；扩展可能改写整批消息，先保留独立快照。
                     let committed_dispatch = Dispatch {
@@ -944,7 +949,8 @@ async fn handle_connection(
                     if let Err(panic) = completion {
                         // 请求者仍沿既有 panic 出口断开，不能确认其游戏扩展已完成。
                         // 初始化未完成时移除房间，不能留下可跳过工厂的占位状态；
-                        // 其余扩展失败只保留已提交的通用通知，丢弃部分游戏扩展消息。
+                        // 其余扩展先保留已提交通知，再按身份终止受损房间；
+                        // 丢弃部分游戏消息，且不能终止回调中重建的同名新房间。
                         drop(handler);
                         if initializing_room {
                             if let Some(join) = parsed_join.as_ref() {
@@ -953,12 +959,17 @@ async fn handle_connection(
                                 )
                                 .await;
                             }
-                        } else if let Err(error) = deliver(committed_dispatch, &senders).await {
-                            warn!(
-                                session_id,
-                                ?error,
-                                "failed to deliver committed common events after game callback panic"
-                            );
+                        } else {
+                            if let Err(error) = deliver(committed_dispatch, &senders).await {
+                                warn!(
+                                    session_id,
+                                    ?error,
+                                    "failed to deliver committed common events after game callback panic"
+                                );
+                            }
+                            lifecycle::GameRequestFailure::new(completion_failure_token, panic)
+                                .retire(&mut room, &senders, session_id)
+                                .await;
                         }
                         std::panic::resume_unwind(panic);
                     }

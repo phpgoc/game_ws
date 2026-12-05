@@ -17,6 +17,9 @@ mod departure;
 #[path = "failure/committed_dispatch.rs"]
 mod committed_dispatch;
 
+#[path = "failure/common_hook_mutation.rs"]
+mod common_hook_mutation;
+
 #[path = "failure/join_mutation.rs"]
 mod join_mutation;
 
@@ -172,7 +175,7 @@ async fn assert_listener_survives_panic(during_join: bool) {
         loop {
             let disconnected = {
                 let service = room.lock().await;
-                service.room_exists("panic-room") == during_join
+                !service.room_exists("panic-room")
                     && service.connected_session_ids("panic-room").is_empty()
             };
             if disconnected && stats.client_count().await == 0 {
@@ -301,15 +304,10 @@ async fn assert_panic_cleans_connection(during_join: bool) {
         room.connected_session_ids("panic-room").is_empty(),
         "panic disconnects the room member"
     );
-    if during_join {
-        let common = room.room_common_state("panic-room").unwrap();
-        assert!(common.lock().unwrap().is_disconnected(0));
-    } else {
-        assert!(
-            !room.room_exists("panic-room"),
-            "failed game request must retire its room"
-        );
-    }
+    assert!(
+        !room.room_exists("panic-room"),
+        "failed game request or JOIN hook must retire its room"
+    );
     drop(room);
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {

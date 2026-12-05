@@ -199,20 +199,19 @@ async fn assert_committed_dispatch(route: Routes, actor_is_owner: bool, check_or
     if route as i32 == Routes::JOIN as i32 {
         assert_eq!(
             event["data"]["is_active"], true,
-            "JOIN must precede the disconnect event"
+            "JOIN must precede the retirement event"
         );
     }
     if route as i32 == Routes::SETTING as i32 {
         assert_eq!(event["data"]["current_configs"]["rounds"], 4);
-        assert_eq!(
-            service.lock().await.room_configs("shared").unwrap()["rounds"],
-            4
-        );
     }
-    if route as i32 == Routes::JOIN as i32 || route as i32 == Routes::SETTING as i32 {
-        let disconnected = next_json(peer).await;
-        assert_eq!(disconnected["code"], WsCode::JOIN as i32);
-        assert_eq!(disconnected["data"]["is_active"], false);
+    if route as i32 == Routes::JOIN as i32
+        || route as i32 == Routes::SETTING as i32
+        || (route as i32 == Routes::QUIT as i32 && !actor_is_owner)
+    {
+        let retired = next_json(peer).await;
+        assert_eq!(retired["code"], WsCode::DISBAND as i32);
+        assert!(retired.get("route").is_none());
     }
     tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(Ok(frame)) = actor.next().await {
@@ -252,11 +251,7 @@ async fn assert_committed_dispatch(route: Routes, actor_is_owner: bool, check_or
         "no partial hook event can remain in the peer queue"
     );
     assert_eq!(response["code"], WsResponseCode::NOT_IN_RANGE as i32);
-    if route as i32 == Routes::DISBAND as i32
-        || (route as i32 == Routes::QUIT as i32 && actor_is_owner)
-    {
-        assert!(!service.lock().await.room_exists("shared"));
-    }
+    assert!(!service.lock().await.room_exists("shared"));
     stop.stop();
     tokio::time::timeout(Duration::from_secs(2), server)
         .await
