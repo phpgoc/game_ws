@@ -173,3 +173,25 @@ async fn delayed_cleanup_registration_cannot_retire_a_rebuilt_room() {
     assert_eq!(state.turn_countdown, 23);
     assert!(receiver.try_recv().is_err());
 }
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_deadline_includes_delay_between_disconnect_and_scheduling() {
+    let (service, senders, mut receiver, token, common) = fixture().await;
+    tokio::time::advance(Duration::from_secs(20)).await;
+    let task = schedule_abandoned_room_cleanup(service.clone(), senders, token, GRACE).await;
+    tokio::time::advance(Duration::from_secs(9)).await;
+    assert!(service.lock().await.room_exists(ROOM));
+    assert!(!common.lock().unwrap().stop_requested);
+    assert_eq!(common.lock().unwrap().turn_countdown, 17);
+    assert!(receiver.try_recv().is_err());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_expired(&service, &mut receiver, &common, task).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_deadline_already_elapsed_before_scheduling_does_not_wait_again() {
+    let (service, senders, mut receiver, token, common) = fixture().await;
+    tokio::time::advance(GRACE + Duration::from_secs(1)).await;
+    let task = schedule_abandoned_room_cleanup(service.clone(), senders, token, GRACE).await;
+    assert_expired(&service, &mut receiver, &common, task).await;
+}

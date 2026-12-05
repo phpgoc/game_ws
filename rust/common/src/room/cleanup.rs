@@ -15,12 +15,13 @@ impl RoomService {
         let Some(mut session) = self.sessions.remove(&session_id) else {
             return (dispatch, None);
         };
+        let disconnected_at = tokio::time::Instant::now();
         let room_key = session.room_key.clone();
         let cleanup = catch_unwind(AssertUnwindSafe(|| {
             self.mark_disconnected(session_id, &mut session, &mut dispatch);
             room_key
                 .as_deref()
-                .and_then(|key| self.begin_abandoned_room_cleanup(key))
+                .and_then(|key| self.begin_abandoned_room_cleanup(key, disconnected_at))
         }));
         match cleanup {
             Ok(cleanup) => (dispatch, cleanup),

@@ -87,6 +87,7 @@ pub(crate) struct RoomCleanupToken {
     room_key: String,
     generation: u64,
     force: bool,
+    pub(crate) disconnected_at: tokio::time::Instant,
 }
 
 #[derive(Debug, Default)]
@@ -299,7 +300,11 @@ impl RoomService {
         dispatch
     }
 
-    fn begin_abandoned_room_cleanup(&mut self, room_key: &str) -> Option<RoomCleanupToken> {
+    fn begin_abandoned_room_cleanup(
+        &mut self,
+        room_key: &str,
+        disconnected_at: tokio::time::Instant,
+    ) -> Option<RoomCleanupToken> {
         let owner_disconnected = self
             .rooms
             .get(room_key)
@@ -323,6 +328,7 @@ impl RoomService {
             room_key: room_key.to_owned(),
             generation,
             force: owner_disconnected,
+            disconnected_at,
         })
     }
 

@@ -473,8 +473,8 @@ fn cleanup_abandoned_room_after(
     cleanup: RoomCleanupToken,
     grace: Duration,
 ) -> impl Future<Output = ()> {
-    // 构造时固定截止时间；任务登记等锁及首次轮询的延迟都计入宽限期。
-    let deadline = tokio::time::Instant::now() + grace;
+    // 从断线登记计时，通知入队、任务登记等锁和首次调度均计入宽限期。
+    let deadline = cleanup.disconnected_at + grace;
     async move {
         tokio::time::sleep_until(deadline).await;
         // 与请求和游戏循环保持相同的顺序：先变更房间，再在锁内把消息入队，
