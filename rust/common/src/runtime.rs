@@ -1031,6 +1031,9 @@ async fn handle_connection(
     tasks.writer.abort();
     tasks.heartbeat.abort();
     let _ = tokio::join!(&mut tasks.reader, &mut tasks.writer, &mut tasks.heartbeat);
+    // 排队请求已取消，不再等待房间锁才释放其 payload 和全服入站预算。
+    // 读取任务已结束，丢弃 receiver 后不会再有新帧入队。
+    drop(incoming);
     senders.lock().await.remove(&session_id);
     let cleanup_result = if let Some(slot) = connected_slot {
         let mut room = slot.room_service.lock().await;

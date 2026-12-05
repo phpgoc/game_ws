@@ -8,6 +8,9 @@ use super::{SendError, channel};
 #[path = "inbound_queue/websocket.rs"]
 mod websocket;
 
+#[path = "inbound_queue/cleanup_budget.rs"]
+mod cleanup_budget;
+
 #[test]
 fn queued_frames_share_a_runtime_byte_budget_until_handling_finishes() {
     let total_budget = Arc::new(Semaphore::new(8));
