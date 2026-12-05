@@ -445,3 +445,7 @@ mod pruning_tests;
 #[cfg(test)]
 #[path = "game/ordering_tests.rs"]
 mod ordering_tests;
+
+#[cfg(test)]
+#[path = "game/manual_control_tests.rs"]
+mod manual_control_tests;

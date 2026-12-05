@@ -10,6 +10,7 @@ struct Player {
     hand: Vec<i32>,
     connected: bool,
     away: bool,
+    automated: bool,
     intelligent: bool,
     prefer_ai: bool,
 }
@@ -126,6 +127,7 @@ impl Room {
                 hand: Vec::new(),
                 connected: true,
                 away: false,
+                automated: false,
                 intelligent: false,
                 prefer_ai: false,
             })
@@ -222,13 +224,20 @@ impl Room {
         for (p, player) in self.players.iter_mut().enumerate() {
             let connected = common.players.contains_key(&p) && !common.is_disconnected(p);
             let away = common.is_away(p) || !connected;
+            let automated = cfg!(feature = "official")
+                && (common.is_ai_position(p) || common.is_ai_takeover_position(p));
             let intelligent = cfg!(feature = "official")
                 && (common.is_ai_position(p)
                     || (common.is_ai_takeover_position(p) && player.prefer_ai));
-            changed |= (player.connected, player.away, player.intelligent)
-                != (connected, away, intelligent);
+            changed |= (
+                player.connected,
+                player.away,
+                player.automated,
+                player.intelligent,
+            ) != (connected, away, automated, intelligent);
             player.connected = connected;
             player.away = away;
+            player.automated = automated;
             player.intelligent = intelligent;
         }
         if changed {
@@ -247,7 +256,11 @@ impl Room {
             }
             return true;
         }
-        if p >= self.player_count() || self.players[p].away || self.players[p].intelligent {
+        if p >= self.player_count()
+            || self.players[p].away
+            || self.players[p].automated
+            || self.players[p].intelligent
+        {
             return false;
         }
         self.apply_turn(p, action)

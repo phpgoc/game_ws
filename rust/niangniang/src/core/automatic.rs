@@ -77,7 +77,9 @@ impl Room {
         self.phase == NiangniangPhase::PLAY
             && self.current == token.position
             && self.turn_revision == token.revision
-            && (self.players[self.current].away || self.players[self.current].intelligent)
+            && (self.players[self.current].away
+                || self.players[self.current].automated
+                || self.players[self.current].intelligent)
     }
 
     pub(crate) fn apply_automatic_action(
