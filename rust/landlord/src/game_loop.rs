@@ -932,17 +932,14 @@ pub(crate) fn start_game_loop(
                         let s = state.lock().unwrap();
                         (!s.action_received()).then(|| {
                             (
-                                s.phase,
-                                s.current_position,
+                                WaitingTurn::current(&s),
                                 s.is_ai_controlled_position(s.current_position),
                             )
                         })
                     };
-                    if let Some((waiting_phase, waiting_position, waiting_for_ai)) = pending_turn {
-                        let turn = WaitingTurn {
-                            phase: waiting_phase,
-                            position: waiting_position,
-                        };
+                    if let Some((turn, waiting_for_ai)) = pending_turn {
+                        let waiting_phase = turn.phase;
+                        let waiting_position = turn.position;
                         let mut ai_plan = if waiting_for_ai {
                             let Some(plan) = prepare_ai_action(&state).await else {
                                 continue;

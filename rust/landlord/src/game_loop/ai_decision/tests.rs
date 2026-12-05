@@ -204,10 +204,7 @@ async fn calculation_after_timeout_promotion_keeps_service_available() {
     }
     let senders = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let context = Context::new("room", &state, &room, &senders, &common);
-    let turn = WaitingTurn {
-        phase: LandlordPhase::Play,
-        position: 0,
-    };
+    let turn = WaitingTurn::capture(&state);
     assert_eq!(context.prepare(turn).await, Step::Continue);
     let release = Release::new();
     let task =
@@ -378,10 +375,7 @@ async fn a_timed_out_landlord_is_committed_once_with_the_timeout_play() {
     assert_eq!(slots.available_permits(), 0);
     let senders = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let context = Context::new("room", &state, &room, &senders, &common);
-    let turn = WaitingTurn {
-        phase: LandlordPhase::Play,
-        position: 0,
-    };
+    let turn = WaitingTurn::capture(&state);
     assert_eq!(context.commit(turn, Some(prepared)).await, Step::Continue);
     release.unblock();
     let _permit = tokio::time::timeout(Duration::from_secs(2), slots.acquire())

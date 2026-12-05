@@ -6,10 +6,40 @@ use super::*;
 type State = Arc<std::sync::Mutex<LandlordLoopState>>;
 type Common = Arc<std::sync::Mutex<ws_common::CommonGameState>>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct WaitingTurn {
     pub(super) phase: LandlordPhase,
     pub(super) position: usize,
+    round: i32,
+    calls: usize,
+    plays: usize,
+    pause_revision: u64,
+    countdown: u32,
+}
+
+impl WaitingTurn {
+    #[cfg(test)]
+    pub(super) fn capture(state: &State) -> Self {
+        Self::current(&state.lock().unwrap())
+    }
+
+    pub(super) fn current(state: &LandlordLoopState) -> Self {
+        let base = state.base.lock().unwrap();
+        Self {
+            phase: state.phase,
+            position: state.current_position,
+            round: state.settlement_round,
+            calls: state.call_history.len(),
+            plays: state.play_history.len(),
+            pause_revision: base.automatic_control_token(state.current_position).0,
+            countdown: base.turn_countdown,
+        }
+    }
+
+    fn matches(self, state: &LandlordLoopState) -> bool {
+        // 阶段与座位相同也可能已换手；暂停往返不能借用旧等待扣秒或接管。
+        Self::current(state) == self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,10 +77,7 @@ impl<'a> Context<'a> {
     fn check(state: &LandlordLoopState, turn: WaitingTurn) -> Step {
         if state.stop_requested() || state.players_snapshot().len() != 3 {
             Step::Stop
-        } else if state.is_paused()
-            || state.phase != turn.phase
-            || state.current_position != turn.position
-        {
+        } else if state.is_paused() || !turn.matches(state) {
             Step::Retry
         } else {
             Step::Continue
@@ -199,3 +226,6 @@ impl<'a> Context<'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod countdown_tests;
