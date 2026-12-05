@@ -46,8 +46,13 @@ fn next_dealer_after_settlement(
     next_four_player_dealer(current_dealer, side)
 }
 
+type TestRoomService = std::sync::Arc<tokio::sync::Mutex<RoomService>>;
+
 #[derive(Default)]
-struct TestTractorHandler(TractorGameHandler);
+struct TestTractorHandler(
+    TractorGameHandler,
+    Option<tokio::sync::oneshot::Sender<TestRoomService>>,
+);
 
 impl GameHandler for TestTractorHandler {
     fn after_common_request(
@@ -128,6 +133,9 @@ impl GameHandler for TestTractorHandler {
         senders: SessionSenders,
         room_service: std::sync::Arc<tokio::sync::Mutex<RoomService>>,
     ) {
+        if let Some(ready) = self.1.take() {
+            let _ = ready.send(std::sync::Arc::clone(&room_service));
+        }
         self.0.set_context(senders, room_service);
     }
 }
@@ -161,6 +169,17 @@ impl Drop for TestRuntime {
 
 #[cfg(not(feature = "official"))]
 async fn start_test_runtime(service_name: &'static str, timeout: Duration) -> TestRuntime {
+    start_test_runtime_with_service(service_name, timeout)
+        .await
+        .0
+}
+
+#[cfg(not(feature = "official"))]
+async fn start_test_runtime_with_service(
+    service_name: &'static str,
+    timeout: Duration,
+) -> (TestRuntime, TestRoomService) {
+    let (service_tx, service_rx) = tokio::sync::oneshot::channel();
     let (stop_handle, stop_signal) = runtime_stop_channel();
     let (ready_tx, ready_rx) = sync_channel(1);
     let task = tokio::spawn(async move {
@@ -171,7 +190,7 @@ async fn start_test_runtime(service_name: &'static str, timeout: Duration) -> Te
                 idle_timeout: timeout,
                 heartbeat_interval: Duration::from_secs(5),
             },
-            TestTractorHandler::default(),
+            TestTractorHandler(TractorGameHandler::default(), Some(service_tx)),
             stop_signal,
             ready_tx,
         )
@@ -185,11 +204,15 @@ async fn start_test_runtime(service_name: &'static str, timeout: Duration) -> Te
     })
     .await
     .expect("read tractor test runtime readiness");
-    TestRuntime {
-        url: format!("ws://{}", stats.listen_addr()),
-        stop_handle,
-        task,
-    }
+    let service = service_rx.await.expect("tractor test room service");
+    (
+        TestRuntime {
+            url: format!("ws://{}", stats.listen_addr()),
+            stop_handle,
+            task,
+        },
+        service,
+    )
 }
 
 #[cfg(not(feature = "official"))]
@@ -2283,7 +2306,8 @@ async fn tractor_disconnected_first_dealer_keeps_the_full_bottom_window_for_rejo
 #[cfg(not(feature = "official"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tractor_ws_rejoin_preserves_running_bury_state() {
-    let runtime = start_test_runtime("tractor-rejoin-bury-test", Duration::from_secs(30)).await;
+    let (runtime, service) =
+        start_test_runtime_with_service("tractor-rejoin-bury-test", Duration::from_secs(30)).await;
     let url = runtime.url.clone();
 
     let mut a = connect_client(&url).await;
@@ -2344,9 +2368,28 @@ async fn tractor_ws_rejoin_preserves_running_bury_state() {
         .collect::<Vec<_>>();
     assert_eq!(bottom_cards.len(), 8);
 
-    // The old socket is deliberately closed while the game is waiting for
-    // the dealer to bury. The replacement must reclaim the same seat instead
-    // of receiving a fresh position or resetting the game state.
+    // Observe an elapsed tick before disconnecting: the presence change
+    // invalidates an old wait, so wall-clock sleep alone proves no elapsed tick.
+    let countdown_before_disconnect = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let countdown = {
+                let service = service.lock().await;
+                let common = service
+                    .room_common_state(room)
+                    .expect("running common state");
+                common.lock().unwrap().turn_countdown
+            };
+            if countdown < 90 {
+                assert!(countdown > 0, "dealer must still have time to bury");
+                break countdown;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("bury countdown must advance before disconnect");
+
+    // The replacement must reclaim the same seat and elapsed bury window.
     clients[dealer_position]
         .close(None)
         .await
@@ -2383,8 +2426,10 @@ async fn tractor_ws_rejoin_preserves_running_bury_state() {
     assert!(
         snapshot["data"]["turn_countdown"]
             .as_i64()
-            .is_some_and(|countdown| (1..=89).contains(&countdown)),
-        "rejoin must preserve the elapsed bury countdown: {snapshot}"
+            .is_some_and(|countdown| {
+                countdown > 0 && countdown <= i64::from(countdown_before_disconnect)
+            }),
+        "rejoin must preserve the observed countdown {countdown_before_disconnect}: {snapshot}"
     );
 
     send_request(
