@@ -60,6 +60,20 @@ impl Loop {
         (base.stop_requested(), base.paused, state.phase)
     }
 
+    fn current_status(&self, room: &RoomService) -> Option<(bool, bool, UpgradePhase)> {
+        if !room_uses_common_state(room, &self.key, &self.common) {
+            return None;
+        }
+        // 当前实例先检查锁中毒，再查索引；损坏索引提前清理不能绕过监督。
+        let status = self.status();
+        self.states
+            .lock()
+            .unwrap()
+            .get(&self.key)
+            .is_some_and(|state| Arc::ptr_eq(state, &self.state))
+            .then_some(status)
+    }
+
     async fn step(&self, scheduled: Option<automatic::Turn>) -> Step {
         self.step_with_automatic(
             scheduled,
@@ -78,10 +92,9 @@ impl Loop {
         + 'static,
     ) -> Step {
         let room = self.service.lock().await;
-        if !room_uses_common_state(&room, &self.key, &self.common) {
+        let Some((stopped, paused, phase)) = self.current_status(&room) else {
             return Step::Stop;
-        }
-        let (stopped, paused, phase) = self.status();
+        };
         if stopped {
             return Step::Stop;
         }
@@ -134,7 +147,7 @@ impl Loop {
 
     async fn is_current(&self, turn: automatic::Turn) -> bool {
         let room = self.service.lock().await;
-        room_uses_common_state(&room, &self.key, &self.common) && turn.matches(&self.state)
+        self.current_status(&room).is_some() && turn.matches(&self.state)
     }
 
     async fn run_automatic(
@@ -158,7 +171,7 @@ impl Loop {
             return;
         };
         let room = self.service.lock().await;
-        if room_uses_common_state(&room, &self.key, &self.common) {
+        if self.current_status(&room).is_some() {
             let dispatch = automatic::apply(&self.key, &self.state, &room, play_time, turn, action);
             deliver(dispatch, &self.senders).await;
         }
@@ -166,10 +179,9 @@ impl Loop {
 
     async fn finish_settlement(&self) -> Option<Duration> {
         let mut room = self.service.lock().await;
-        if !room_uses_common_state(&room, &self.key, &self.common) {
+        let Some((stopped, paused, phase)) = self.current_status(&room) else {
             return None;
-        }
-        let (stopped, paused, phase) = self.status();
+        };
         if stopped {
             return None;
         }
@@ -212,7 +224,8 @@ impl Loop {
 
     async fn next_wait(&self, delay: Duration) -> Option<(Duration, Option<automatic::Turn>)> {
         let room = self.service.lock().await;
-        if !room_uses_common_state(&room, &self.key, &self.common) {
+        let (stopped, _, _) = self.current_status(&room)?;
+        if stopped {
             return None;
         }
         let turn = automatic::Turn::capture(&self.state);
@@ -250,10 +263,10 @@ impl Loop {
             }
             scheduled = turn;
         }
-        self.service
-            .lock()
-            .await
-            .clear_room_game_state_if_same(&self.key, &self.common);
+        let mut room = self.service.lock().await;
+        if self.current_status(&room).is_some() {
+            room.clear_room_game_state_if_same(&self.key, &self.common);
+        }
         remove_registered_state_if_same(&self.states, &self.key, &self.state);
     }
 }
@@ -269,3 +282,7 @@ mod automatic_tests;
 #[cfg(test)]
 #[path = "countdown_tests.rs"]
 mod countdown_tests;
+
+#[cfg(test)]
+#[path = "registry_tests.rs"]
+mod registry_tests;
