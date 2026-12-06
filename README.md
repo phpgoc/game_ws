@@ -27,7 +27,7 @@
 
 ## 支持平台与发布规则
 
-维护脚本使用 Python 3.11+ 标准库，无需 pip、uv 或虚拟环境。
+维护脚本使用 Python 3.11+ 标准库；跨平台 Linux 编译工具由安装入口放入隔离的本地 Python 环境。
 **下载运行发布二进制和安装 Android APK 不需要 Python**；Docker 原生命令的 Python 只在构建镜像中安装。
 `ci/public.py` 与 `build_script/build.py` 完全独立于私有主项目。
 
@@ -42,16 +42,17 @@
 | 目标平台 | 编译方式 | 公开 release |
 | --- | --- | --- |
 | Linux x86_64 musl | `python3 build_script/build.py server` | 是，发布 `ws_server` 和 `p2p` 两个静态可执行文件 |
-| Windows x86_64 | 使用 `Dockerfile.windows` 交叉编译 GNU 版，或按本文 PowerShell 命令编译 MSVC 版 | 否 |
-| Android APK | 使用 Gradle 或 `Dockerfile.android` 自行编译 | 否 |
-| ARM64 Linux musl | 使用交叉工具链或 `Dockerfile.arm64` 自行编译 | 否 |
+| Windows x86_64 | 在 Windows 运行 `py -3 build_script/build.py server windows`，使用 MSVC | 否 |
+| Android APK | 运行 `python3 build_script/build.py android all` 或使用 Gradle/Docker | 否 |
+| ARM64 Linux musl | 运行 `python3 build_script/build.py server linux-arm64` 或使用 Docker | 否 |
 
 本文的 Docker 命令可在 Linux、Intel Mac 和 Apple Silicon Mac 上使用。统一指定
 `linux/amd64` 是为了让 Android SDK 与交叉编译器使用一致的容器架构；Apple Silicon
 会通过 Docker Desktop 的 amd64 模拟运行，因此首次构建会比 Intel/AMD 主机慢。
 
 `python3 build_script/build.py server` 和 `python3 build_script/build.py docker` 只负责正式发布的
-两个 Linux x86_64 musl server，不构建 APK、Windows 或 ARM Linux 产物。
+两个 Linux x86_64 musl server；显式指定目标可另构建 ARM64、Windows 和 Android 服务端，见
+[统一构建说明](build_script/README.md)。
 
 独立检出开源仓库后，手动运行 Cargo 或 Gradle 命令前先准备不包含私有实现的依赖边界：
 
@@ -305,221 +306,38 @@ crate、`runtime_common` 和 AI 模块。
 AI 源码保存在私有仓库；`official` feature 接入服务端 AI，并额外启用会员校验与统计数据。
 JOIN 响应通过 `supports_ai_players` 声明当前 WS 实例是否支持 AI，客户端不得根据连接地址或自身打包类型推断该能力。
 
-推荐下载 Linux x86_64 musl release 产物。该产物是静态单文件，适合大多数 x86_64 Linux 服务器直接运行。
+推荐部署 Linux musl 静态单文件；Windows 和 Android 支持自行构建，但不是推荐部署平台。
+完整的环境安装、宿主/目标矩阵、输出位置和 Docker 用法见
+[构建说明](build_script/README.md)。
 
-### Linux x86_64 musl（公开 release）
+在 ws 根目录运行：
 
-Ubuntu / Debian 安装依赖：
+~~~sh
+# Linux/macOS：安装 Python、Rust 和 Linux x86_64/ARM64 构建环境
+bash build_script/install.sh server
+python3 build_script/build.py server linux-x86_64
+python3 build_script/build.py server linux-arm64
 
-```sh
-sudo apt update
-sudo apt install -y build-essential musl-tools pkg-config
-rustup toolchain install stable
-rustup target add x86_64-unknown-linux-musl
-```
+# 安装 Android 环境；一次构建全部七个单游戏 APK
+bash build_script/install.sh android
+python3 build_script/build.py android all
+~~~
 
-在 `ws` 根目录构建两个发布文件：
+Windows 原生 PowerShell：
 
-```sh
-python3 build_script/build.py server
-```
+~~~powershell
+./build_script/install.ps1 windows
+py -3 build_script/build.py server windows
+~~~
 
-产物位置：
+server all 构建两种 Linux 架构，Windows 宿主另构建 Windows MSVC 版。
+Windows server 只在 Windows 上编译，不要求跨宿主构建。macOS 作为构建宿主，
+不产生 macOS server。Android 环境与 APK 支持 Linux、macOS、Windows 三种宿主。
 
-```text
-build_script/output/ws_server
-build_script/output/p2p
-```
-
-不想在主机安装 Rust 和 musl 工具链时，可用 Docker 构建相同的两个文件：
-
-```sh
-python3 build_script/build.py docker
-```
-
-宿主只有 Docker 时也可直接执行：
-
-```sh
-mkdir -p build_script/output
-docker build --platform linux/amd64 -t lan-game-ws-builder -f build_script/Dockerfile .
-docker run --rm --platform linux/amd64 -v "$PWD/build_script/output:/workspace/build_script/output" lan-game-ws-builder
-```
-
-
-#### macOS 交叉编译 Linux musl
-
-macOS 上交叉编译到 Linux musl 需要额外安装 linker。可以用 Homebrew 安装 [`FiloSottile/musl-cross`](https://github.com/FiloSottile/homebrew-musl-cross)：
-
-```sh
-brew install FiloSottile/musl-cross/musl-cross
-rustup target add x86_64-unknown-linux-musl
-```
-
-确认 linker 已经在 PATH 中：
-
-```sh
-which x86_64-linux-musl-gcc
-which x86_64-linux-musl-cc
-```
-
-临时指定 linker 构建：
-
-```sh
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc \
-python3 build_script/build.py server
-```
-
-也可以写进本机 `~/.cargo/config.toml`，这样以后不用每次传环境变量：
-
-```toml
-[target.x86_64-unknown-linux-musl]
-linker = "x86_64-linux-musl-gcc"
-```
-
-也可用 `python3 build_script/build.py deps-macos` 安装这套 x86_64 Linux 发布工具链。
-
-### Android APK（用户自行编译）
-
-每个 APK 只包含一个 server。`-Pgame` 可填写 `landlord`、
-`shenyang_mahjong`、`holdem`、`tractor`、`dominoes`、`upgrade` 或 `p2p`。
-
-本机安装 JDK 17、Android SDK 35、NDK 27 后，再安装 Rust Android 工具链：
-
-```sh
-cargo install cargo-ndk --version 4.1.2 --locked
-rustup target add aarch64-linux-android x86_64-linux-android
-```
-
-构建可直接安装的 debug APK；默认同时包含 ARM64 真机与 x86_64 模拟器：
-
-```sh
-cd android
-./gradlew --no-daemon :app:assembleDebug -Pgame=tractor
-```
-
-产物位于 `android/app/build/outputs/apk/debug/app-debug.apk`。Windows 主机把
-`./gradlew` 换成 `.\gradlew.bat`。完整的环境变量、单 ABI、release APK 与签名说明见
-[`android/README.md`](android/README.md)。
-
-也可以完全用 Docker 编译。下面以拖拉机 APK 为例，替换 `GAME` 即可编译其余 6 个：
-
-```sh
-mkdir -p build_script/output/android
-docker build \
-  --platform linux/amd64 \
-  --file build_script/Dockerfile.android \
-  --build-arg GAME=tractor \
-  --output type=local,dest=build_script/output/android \
-  .
-```
-
-产物为 `build_script/output/android/tractor.apk`。该 Dockerfile 默认打包
-`arm64-v8a,x86_64`；只要真机版本时增加 `--build-arg RUST_ABIS=arm64-v8a`。
-
-### ARM64 Linux（用户自行编译）
-
-推荐直接使用独立 Dockerfile 交叉编译两个 ARM64 musl Linux server：
-
-```sh
-mkdir -p build_script/output/arm64
-docker build \
-  --platform linux/amd64 \
-  --file build_script/Dockerfile.arm64 \
-  --output type=local,dest=build_script/output/arm64 \
-  .
-```
-
-输出目录包含 `ws_server` 和 `p2p`。这些是 `aarch64-unknown-linux-musl` 静态可执行文件，
-适用于 64 位 ARM Linux。每个服务只需分发一个文件，不依赖目标机器的 glibc 或其他外部 `.so`。
-
-不用 Docker 时，需要先自行安装提供 `aarch64-linux-musl-gcc` 的 musl 交叉工具链，
-然后安装 Rust target：
-
-```sh
-rustup target add aarch64-unknown-linux-musl
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc
-
-cargo build --release \
-  --target aarch64-unknown-linux-musl \
-  --manifest-path Cargo.toml \
-  -p ws_server \
-  -p p2p \
-  --no-default-features
-```
-
-本机构建产物位于 `target/aarch64-unknown-linux-musl/release/`。如果设备显示
-`armv7l` 而不是 `aarch64`，则需改用 `armv7-unknown-linux-musleabihf` target 和
-对应的 ARMv7 musl 交叉工具链；ARMv7 不使用 `Dockerfile.arm64`。
-
-### Windows x86_64（兼容构建，不进入 release）
-
-Windows 不是推荐运行环境。WS 服务端即使能运行，也要额外考虑 Windows 防火墙、局域网发现、杀毒软件、端口开放和执行策略等问题。Windows release 仅用于验证或自行构建；公开发布页优先提供 Linux musl 静态产物。
-
-#### Docker 交叉编译 GNU 版
-
-Linux Docker 可以使用 MinGW-w64 为 64 位 Windows 交叉编译两个 `.exe`。Dockerfile
-使用 Rust 的 `x86_64-pc-windows-gnu` target；它不是 MSVC ABI，但产物可直接在 64 位
-Windows 上运行：
-
-```sh
-mkdir -p build_script/output/windows-x86_64
-docker build \
-  --platform linux/amd64 \
-  --file build_script/Dockerfile.windows \
-  --output type=local,dest=build_script/output/windows-x86_64 \
-  .
-```
-
-输出目录包含 `ws_server.exe` 和 `p2p.exe`。
-
-#### Windows 原生编译 MSVC 版
-
-需要 MSVC ABI 时，应在 Windows 原生环境编译。先安装 Rust stable，并在 Visual Studio
-Installer 中安装“使用 C++ 的桌面开发”和 Windows SDK。然后在 `ws` 根目录的
-PowerShell 中静态链接 MSVC CRT：
-
-```powershell
-rustup target add x86_64-pc-windows-msvc
-$env:RUSTFLAGS = "-C target-feature=+crt-static"
-try {
-  cargo build --release `
-    --target x86_64-pc-windows-msvc `
-    --manifest-path Cargo.toml `
-    -p ws_server `
-    -p p2p `
-    --no-default-features
-} finally {
-  Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
-}
-```
-
-产物位置：
-
-```powershell
-target\x86_64-pc-windows-msvc\release\ws_server.exe
-target\x86_64-pc-windows-msvc\release\p2p.exe
-```
-
-例如运行统一非官方 server：
-
-```powershell
-.\target\x86_64-pc-windows-msvc\release\ws_server.exe --host 0.0.0.0 --port 9003
-```
-
-首次运行要允许 Windows 防火墙放行对应 TCP 端口。`p2p` 还需要放行 UDP 3478 和
-UDP 49160-49200；公网部署还要配置路由器端口映射。
-
-### 维护约束
-
-维护 release 脚本、CI 或自动生成的构建说明时，保持以下约束：
-
-```text
-推荐 release 产物：Linux x86_64 musl 静态单文件。
-release 包范围：`ws_server`、`p2p`。
-`build.py server` 和 `build.py docker` 只生成上述两个 Linux x86_64 文件。
-Android APK、ARM64 Linux musl 与 Windows GNU 可以使用独立 Dockerfile，但只能由用户按文档自行构建，不进入 release。
-Windows 不作为推荐运行环境；Docker 交叉编译使用 x86_64-pc-windows-gnu，本机编译使用 x86_64-pc-windows-msvc + crt-static，并提醒防火墙、杀毒软件、端口开放和执行策略需要额外处理。
-```
+Linux x86_64 的既有 server/docker 无目标参数入口继续可用，公开 release 仍只发布
+ws_server、p2p 两个 Linux x86_64 musl 文件。ARM64、Windows、Android 的脚本支持
+不改变公开 release 范围。每个 Android APK 只包含一个服务，详细说明见
+[Android 文档](android/README.md)。
 
 ## 网络配置
 

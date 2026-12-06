@@ -88,7 +88,7 @@ class PublicTests(unittest.TestCase):
                     artifact = cache / 'linux' / build.TARGET / 'release' / service
                     artifact.parent.mkdir(parents=True, exist_ok=True)
                     artifact.write_text(service)
-                with patch.object(build, 'public_prepare'), patch.object(build, 'run', side_effect=run), patch.dict(os.environ, {'OUTPUT_DIR': str(output), 'BUILD_DIR': str(cache)}):
+                with patch.object(build, 'public_prepare'), patch.object(build, 'run', side_effect=run), patch.object(build.shutil, 'which', return_value='musl-gcc'), patch.dict(os.environ, {'OUTPUT_DIR': str(output), 'BUILD_DIR': str(cache)}):
                     if failure:
                         with self.assertRaises(subprocess.CalledProcessError):
                             build.server()

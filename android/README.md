@@ -158,8 +158,23 @@ Docker 会缓存 JDK、SDK、NDK 和 Rust 工具链。编译全部 7 个 APK 时
 - 模拟器或真机报 ABI 不匹配：模拟器使用 `x86_64`，常见真机使用 `arm64-v8a`；不确定时保留默认双 ABI。
 - Android 最低版本为 API 26，即 Android 8.0。
 
+## 统一构建入口
+
+从 ws 根目录可以自动安装本机工具链，逐个构建并归档 APK：
+
+~~~sh
+bash build_script/install.sh android
+python3 build_script/build.py android tractor
+python3 build_script/build.py android all
+python3 build_script/build.py android tractor --abis arm64-v8a --release
+~~~
+
+Windows 使用 ./build_script/install.ps1 android 安装环境，构建命令里的 python3
+换成 py -3。产物位于 build_script/output/android/，按游戏命名；未签名 release APK
+带 -release-unsigned 后缀。环境安装与各平台用法见[统一构建说明](../build_script/README.md)。
+
 ## 发布规则
 
-Android APK 仅供用户自行构建，不进入官方 release。`python3 build_script/build.py server` 和
-`python3 build_script/build.py docker` 只生成统一的 `ws_server` 与独立 `p2p` 两个 Linux x86_64 musl server；
-`Dockerfile.android` 只在用户执行本文命令时构建所选 APK。
+Android APK 供用户自行构建，不进入官方 release。Linux x86_64 release 仍只发布
+ws_server 与 p2p。统一入口另支持 Linux ARM64 和 Windows 原生 MSVC 服务端；
+Windows 不提供跨宿主编译。

@@ -39,13 +39,15 @@ val rustShareTypesDir = layout.projectDirectory.dir("../../share_type_public")
 val rustJniLibsDir = layout.projectDirectory.dir("src/main/jniLibs")
 val rustLibraries = rustAbis.map { rustJniLibsDir.file("$it/libws_server.so") }
 val cargoBinDir = file("${System.getProperty("user.home")}/.cargo/bin")
+val cargoFileName = if (System.getProperty("os.name").startsWith("Windows")) "cargo.exe" else "cargo"
 val cargoExecutable = providers.gradleProperty("cargo")
-    .orElse(cargoBinDir.resolve("cargo").absolutePath)
+    .orElse(cargoBinDir.resolve(cargoFileName).absolutePath)
     .get()
 
 android {
     namespace = "com.example.langameserver"
     compileSdk = 35
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = gameConfig.applicationId
@@ -81,6 +83,8 @@ kotlin {
 val buildRustGame by tasks.registering(Exec::class) {
     group = "rust"
     description = "Builds the $game Rust websocket server as Android native libraries."
+    inputs.property("game", game)
+    inputs.property("rustAbis", rustAbis)
     workingDir = rustWorkspaceDir.asFile
     val rustPath = listOf(cargoBinDir.absolutePath, System.getenv("PATH").orEmpty())
         .filter { it.isNotEmpty() }
