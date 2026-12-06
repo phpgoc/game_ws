@@ -7,6 +7,9 @@ use std::{
 use tokio::sync::Notify;
 use tokio_tungstenite::connect_async;
 
+#[path = "lock_cancellation/completion.rs"]
+mod completion;
+
 struct LockHandler {
     normalized: Arc<Notify>,
     handled: Arc<AtomicUsize>,

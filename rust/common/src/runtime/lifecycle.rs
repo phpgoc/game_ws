@@ -172,7 +172,19 @@ pub(super) async fn while_connected<T>(
         biased;
         _ = stop.stopped() => None,
         _ = disconnect.changed() => None,
-        result = work => Some(result),
+        result = work => {
+            // 工作 Future 也可能在本次 poll 中触发断线或停服；select 不会
+            // 重新轮询先前检查过的取消分支，不能把已取得的锁交给业务提交。
+            if *disconnect.borrow()
+                || disconnect.has_changed().is_err()
+                || stop.is_stopped()
+                || stop.rx.has_changed().is_err()
+            {
+                None
+            } else {
+                Some(result)
+            }
+        },
     }
 }
 
