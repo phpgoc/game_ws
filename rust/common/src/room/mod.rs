@@ -66,6 +66,7 @@ struct RoomEntry {
     state: Box<dyn crate::game_state::GameState>,
     official_match: Option<OfficialMatchHandle>,
     pending_cleanup_generation: Option<u64>,
+    owner_disconnected_at: Option<tokio::time::Instant>,
     cleanup_task: Option<tokio::task::AbortHandle>,
     membership_checked_positions: HashSet<usize>,
     official_user_ids_by_position: HashMap<usize, i32>,
@@ -323,6 +324,13 @@ impl RoomService {
         if let Some(task) = entry.cleanup_task.take() {
             task.abort();
         }
+        // 客人后续断线仍替换清理令牌，但不能延长本次房主断线的宽限期。
+        let disconnected_at = if owner_disconnected {
+            *entry.owner_disconnected_at.get_or_insert(disconnected_at)
+        } else {
+            entry.owner_disconnected_at = None;
+            disconnected_at
+        };
         entry.pending_cleanup_generation = Some(generation);
         Some(RoomCleanupToken {
             room_key: room_key.to_owned(),
@@ -916,6 +924,7 @@ impl RoomService {
                     state: Box::new(crate::game_state::SharedGameState::new()),
                     official_match: None,
                     pending_cleanup_generation: None,
+                    owner_disconnected_at: None,
                     cleanup_task: None,
                     membership_checked_positions: HashSet::new(),
                     official_user_ids_by_position: HashMap::new(),
@@ -1001,6 +1010,7 @@ impl RoomService {
                 entry.membership_checked_positions.remove(&position);
                 if position == 0 {
                     entry.pending_cleanup_generation = None;
+                    entry.owner_disconnected_at = None;
                     if let Some(task) = entry.cleanup_task.take() {
                         task.abort();
                     }

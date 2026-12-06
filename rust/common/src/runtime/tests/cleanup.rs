@@ -16,6 +16,9 @@ mod deadline;
 #[path = "cleanup/disconnect_deadline.rs"]
 mod disconnect_deadline;
 
+#[path = "cleanup/churn.rs"]
+mod churn;
+
 fn join(service: &mut RoomService, session_id: SessionId, name: &str) {
     service.connect(session_id);
     let dispatch = service
