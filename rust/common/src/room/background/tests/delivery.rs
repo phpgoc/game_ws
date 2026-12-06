@@ -30,15 +30,22 @@ async fn failed_loop_rejects_full_or_closed_queues_without_skipping_healthy_reci
         } else {
             slow.send(Message::Text("already full".into())).unwrap();
         }
-        let (healthy, mut healthy_messages, healthy_disconnected) = session_sender_channel(8);
+        // 让第一个待通知成员就是坏队列，避免依赖 HashMap 恰好先遍历健康成员。
+        let recipients = service.lock().await.connected_session_ids("broken");
+        assert_eq!(recipients.len(), 3);
+        let slow_session = recipients[0];
         let (other, mut other_messages, other_disconnected) = session_sender_channel(8);
-        let senders = Arc::new(Mutex::new(HashMap::from([
-            (2, slow),
-            (4, healthy),
-            (3, other),
-        ])));
+        let mut senders = HashMap::from([(slow_session, slow), (3, other)]);
+        let mut healthy_channels = Vec::new();
+        for &session in &recipients[1..] {
+            let (sender, messages, disconnected) = session_sender_channel(8);
+            senders.insert(session, sender);
+            healthy_channels.push((session, messages, disconnected));
+        }
+        let senders = Arc::new(Mutex::new(senders));
+        let healthy_common = service.lock().await.room_common_state("healthy").unwrap();
         let (finished, finalizer) = tokio::sync::oneshot::channel();
-        let (tasks, failures) = {
+        {
             let mut room = service.lock().await;
             room.rooms.get_mut("broken").unwrap().official_match =
                 crate::OfficialMatchHandle::spawn(
@@ -54,8 +61,29 @@ async fn failed_loop_rejects_full_or_closed_queues_without_skipping_healthy_reci
                 senders,
                 async { panic!("injected loop failure with an unavailable recipient") },
             ));
-            room.close_runtime_tasks()
-        };
+        }
+        for (session, messages, disconnected) in &mut healthy_channels {
+            let Message::Text(text) = tokio::time::timeout(Duration::from_secs(2), messages.recv())
+                .await
+                .expect("bad first recipient cannot block the next healthy recipient")
+                .unwrap()
+            else {
+                panic!("healthy peer {session} receives a text event");
+            };
+            let event: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(event["code"], WsCode::DISBAND as i32);
+            assert!(messages.try_recv().is_err(), "only one DISBAND");
+            assert!(!*disconnected.borrow());
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), finalizer)
+                .await
+                .expect("retirement must finish the match before runtime shutdown")
+                .unwrap(),
+            101,
+        );
+        assert!(!healthy_common.lock().unwrap().stop_requested);
+        let (tasks, failures) = service.lock().await.close_runtime_tasks();
         assert!(failures.is_empty());
         assert_eq!(
             tokio::time::timeout(
@@ -66,14 +94,6 @@ async fn failed_loop_rejects_full_or_closed_queues_without_skipping_healthy_reci
             .expect("a full or closed client queue cannot block loop retirement"),
             1,
         );
-        assert_eq!(finalizer.await.unwrap(), 101);
-        let Message::Text(text) = healthy_messages.try_recv().unwrap() else {
-            panic!("healthy peer receives a text event");
-        };
-        let event: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(event["code"], WsCode::DISBAND as i32);
-        assert!(healthy_messages.try_recv().is_err(), "only one DISBAND");
-        assert!(!*healthy_disconnected.borrow());
         assert!(!*other_disconnected.borrow());
         assert!(other_messages.try_recv().is_err(), "no cross-room event");
         if !closed {
