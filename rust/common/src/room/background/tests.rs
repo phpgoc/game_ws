@@ -3,6 +3,8 @@ use crate::{ClientRequest, GameSettings, session_sender_channel};
 use share_type_public::{GameId, Routes, WsCode};
 use std::{collections::HashMap, time::Duration};
 
+mod delivery;
+
 fn room() -> RoomService {
     let mut room = RoomService::default();
     for (session, key) in [(1, "broken"), (2, "broken"), (3, "healthy")] {
