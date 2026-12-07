@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 
 use crate::{SessionId, TransportError};
+use tokio_tungstenite::tungstenite::Error as WebSocketError;
 
 const MAX_LOGGED_INVALID_FRAMES: u64 = 4;
 
@@ -65,4 +66,26 @@ fn invalid_frame(session_id: SessionId, peer: SocketAddr, error: &TransportError
             "invalid ws frame, ignored"
         ),
     }
+}
+
+pub(super) fn connection_reset(session_id: SessionId, peer: SocketAddr, error: &WebSocketError) {
+    let transport_error = match error {
+        WebSocketError::ConnectionClosed => "connection_closed",
+        WebSocketError::AlreadyClosed => "already_closed",
+        WebSocketError::Io(_) => "io",
+        WebSocketError::Tls(_) => "tls",
+        WebSocketError::Capacity(_) => "capacity",
+        WebSocketError::Protocol(_) => "protocol",
+        WebSocketError::WriteBufferFull(_) => "write_buffer_full",
+        WebSocketError::Utf8(_) => "utf8",
+        WebSocketError::AttackAttempt => "attack_attempt",
+        WebSocketError::Url(_) => "url",
+        _ => "other",
+    };
+    tracing::debug!(
+        session_id,
+        peer = %peer,
+        transport_error,
+        "connection reset, treating as disconnect"
+    );
 }

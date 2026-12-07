@@ -559,7 +559,7 @@ async fn handle_connection(
                 let frame = match tokio::time::timeout(idle_timeout, source.next()).await {
                     Ok(Some(Ok(frame))) => frame,
                     Ok(Some(Err(error))) => {
-                        debug!(session_id, peer = %peer, ?error, "connection reset, treating as disconnect");
+                        diagnostics::connection_reset(session_id, peer, &error);
                         break;
                     }
                     Ok(None) => break,

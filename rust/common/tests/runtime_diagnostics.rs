@@ -7,7 +7,11 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use share_type_public::{GameId, Routes, WsResponseCode};
-use tokio::time::timeout;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use ws_common::{
     ClientRequest, Dispatch, GameHandler, GameSettings, RoomService, RuntimeConfig, SessionId,
@@ -63,7 +67,7 @@ async fn malformed_frames_log_bounded_diagnostics_without_values_and_allow_the_n
         tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(tracing::Level::DEBUG)
             .with_writer(move || LogBuffer(Arc::clone(&writer)))
             .finish(),
     )
@@ -142,6 +146,48 @@ async fn malformed_frames_log_bounded_diagnostics_without_values_and_allow_the_n
     assert_eq!(response["route"], Routes::JOIN as i32);
     assert_eq!(response["code"], WsResponseCode::JOINED as i32);
 
+    const TRANSPORT_SECRET: &[u8] = b"transport-secret:\xff";
+    let mut raw = TcpStream::connect(stats.listen_addr()).await.unwrap();
+    raw.write_all(
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut handshake = [0_u8; 512];
+    let handshake_bytes = timeout(Duration::from_secs(5), raw.read(&mut handshake))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&handshake[..handshake_bytes])
+            .unwrap()
+            .starts_with("HTTP/1.1 101")
+    );
+    let mask = [0x17, 0x28, 0x39, 0x4a];
+    let mut frame = Vec::with_capacity(2 + 4 + TRANSPORT_SECRET.len());
+    frame.extend_from_slice(&[0x81, 0x80 | TRANSPORT_SECRET.len() as u8]);
+    frame.extend_from_slice(&mask);
+    frame.extend(
+        TRANSPORT_SECRET
+            .iter()
+            .enumerate()
+            .map(|(index, byte)| byte ^ mask[index % mask.len()]),
+    );
+    raw.write_all(&frame).await.unwrap();
+    for _ in 0..100 {
+        if String::from_utf8_lossy(&output.lock().unwrap())
+            .contains("connection reset, treating as disconnect")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        String::from_utf8_lossy(&output.lock().unwrap())
+            .contains("connection reset, treating as disconnect")
+    );
+    drop(raw);
+
     stop.stop();
     timeout(Duration::from_secs(5), server)
         .await
@@ -154,6 +200,14 @@ async fn malformed_frames_log_bounded_diagnostics_without_values_and_allow_the_n
     assert!(
         !logs.contains(SECRET),
         "malformed client values must not appear in server logs"
+    );
+    assert!(
+        !logs.contains("transport-secret"),
+        "transport errors must not expose invalid UTF-8 payloads"
+    );
+    assert!(
+        logs.contains("transport_error=\"utf8\""),
+        "the invalid UTF-8 frame must reach the transport error logger"
     );
     let diagnostics = logs
         .lines()
