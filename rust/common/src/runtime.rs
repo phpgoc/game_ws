@@ -609,6 +609,7 @@ async fn handle_connection(
         heartbeat,
     };
     let authorization_timeout = idle_timeout.min(AUTHORIZATION_TIMEOUT);
+    let mut invalid_frame_diagnostics = diagnostics::InvalidFrameDiagnostics::new(session_id, peer);
     // 在调用游戏处理器前记录实际登记过会话的 slot，首次 JOIN 的回调 panic
     // 也必须能断开临时会话；捕获范围内的锁会先随 future 释放，再执行清理。
     let mut connected_slot = None;
@@ -656,7 +657,7 @@ async fn handle_connection(
                 Ok(Some(request)) => request,
                 Ok(None) => continue,
                 Err(err) => {
-                    diagnostics::invalid_frame(session_id, peer, &err);
+                    invalid_frame_diagnostics.record(&err);
                     continue;
                 }
             };
@@ -1021,6 +1022,7 @@ async fn handle_connection(
         Ok::<(), anyhow::Error>(())
     };
     let outcome = AssertUnwindSafe(handle_requests).catch_unwind().await;
+    invalid_frame_diagnostics.finish();
 
     // 无论循环返回错误还是 panic，先关闭传输任务，避免已失效会话继续占用 socket。
     tasks.reader.abort();

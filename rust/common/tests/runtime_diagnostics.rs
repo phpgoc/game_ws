@@ -107,6 +107,12 @@ async fn malformed_frames_log_bounded_diagnostics_without_values_and_allow_the_n
     ] {
         client.send(frame).await.unwrap();
     }
+    for _ in 0..20 {
+        client
+            .send(Message::Text("{\"route\":0,\"data\":!}".into()))
+            .await
+            .unwrap();
+    }
     client
         .send(Message::Text(
             serde_json::json!({
@@ -154,6 +160,13 @@ async fn malformed_frames_log_bounded_diagnostics_without_values_and_allow_the_n
         .filter(|line| line.contains("invalid ws frame, ignored"))
         .collect::<Vec<_>>();
     assert_eq!(diagnostics.len(), 4);
+    let suppressed = logs
+        .lines()
+        .filter(|line| line.contains("suppressed invalid ws frame diagnostics"))
+        .collect::<Vec<_>>();
+    assert_eq!(suppressed.len(), 1);
+    assert!(suppressed[0].contains("suppressed=20"));
+    assert!(suppressed[0].len() < 512);
     for diagnostic in &diagnostics {
         assert!(
             diagnostic.len() < 512,

@@ -2,7 +2,48 @@ use std::net::SocketAddr;
 
 use crate::{SessionId, TransportError};
 
-pub(super) fn invalid_frame(session_id: SessionId, peer: SocketAddr, error: &TransportError) {
+const MAX_LOGGED_INVALID_FRAMES: u64 = 4;
+
+pub(super) struct InvalidFrameDiagnostics {
+    session_id: SessionId,
+    peer: SocketAddr,
+    logged: u64,
+    suppressed: u64,
+}
+
+impl InvalidFrameDiagnostics {
+    pub(super) fn new(session_id: SessionId, peer: SocketAddr) -> Self {
+        Self {
+            session_id,
+            peer,
+            logged: 0,
+            suppressed: 0,
+        }
+    }
+
+    pub(super) fn record(&mut self, error: &TransportError) {
+        if self.logged < MAX_LOGGED_INVALID_FRAMES {
+            self.logged += 1;
+            invalid_frame(self.session_id, self.peer, error);
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+        }
+    }
+
+    pub(super) fn finish(self) {
+        if self.suppressed > 0 {
+            tracing::warn!(
+                target: "lan_game_security",
+                session_id = self.session_id,
+                peer = %self.peer,
+                suppressed = self.suppressed,
+                "suppressed invalid ws frame diagnostics"
+            );
+        }
+    }
+}
+
+fn invalid_frame(session_id: SessionId, peer: SocketAddr, error: &TransportError) {
     // Serde's Display/Debug error can include the rejected client value.
     // Keep diagnostics independent of that value's contents and length.
     match error {
