@@ -51,6 +51,7 @@ const ACCEPT_RETRY_MIN_DELAY: Duration = Duration::from_millis(100);
 const ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+mod diagnostics;
 mod heartbeat;
 mod inbound_queue;
 mod lifecycle;
@@ -655,13 +656,7 @@ async fn handle_connection(
                 Ok(Some(request)) => request,
                 Ok(None) => continue,
                 Err(err) => {
-                    warn!(
-                        target: "lan_game_security",
-                        session_id,
-                        peer = %peer,
-                        ?err,
-                        "invalid ws frame, ignored"
-                    );
+                    diagnostics::invalid_frame(session_id, peer, &err);
                     continue;
                 }
             };
