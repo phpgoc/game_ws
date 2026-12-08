@@ -8,6 +8,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use super::super::MAX_RUNTIME_BYTES;
 use crate::runtime::*;
 
+#[path = "websocket/cleanup.rs"]
+mod cleanup;
+
 type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn start(

@@ -564,6 +564,8 @@ async fn handle_connection(
     tasks.heartbeat.abort();
     tasks.writer.abort();
     let _ = tokio::join!(&mut tasks.reader, &mut tasks.writer, &mut tasks.heartbeat);
+    // 读取任务已结束，先释放已取消的排队请求及共享预算，再等待退房锁。
+    drop(incoming);
     deliver(leave_room(&state, session_id).await);
     #[cfg(feature = "official")]
     tracing::debug!(session_id, peer = %_peer, "p2p websocket disconnected");
