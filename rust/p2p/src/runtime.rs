@@ -45,6 +45,7 @@ mod heartbeat;
 mod message_queue;
 mod outbound;
 mod rate_limit;
+mod transport;
 use dispatch::PendingDispatch;
 use message_queue::{QueuedMessage, RuntimeBudgets, Sender, message_channel};
 use outbound::write_messages;
@@ -434,60 +435,64 @@ async fn handle_connection(
     let heartbeat_sender = sender.clone();
     let writer_disconnect = disconnect.clone();
     let reader_disconnect = disconnect.clone();
+    let heartbeat_disconnect = disconnect.clone();
     let (incoming_tx, mut incoming) =
         message_channel(INBOUND_QUEUE_CAPACITY, MAX_INBOUND_BYTES, disconnect);
     let incoming_tx = incoming_tx.with_runtime_budget(Arc::clone(&queue_budgets.inbound));
 
-    let writer = tokio::spawn(write_messages(
-        sink,
-        receiver,
+    let writer = transport::spawn(
+        write_messages(sink, receiver, writer_disconnect.clone(), WRITE_TIMEOUT),
         writer_disconnect,
-        WRITE_TIMEOUT,
-    ));
+    );
     // 鉴权等待期间继续读取 Close / EOF；应用请求仍顺序执行，队列满则断开连接。
-    let reader = tokio::spawn(async move {
-        let mut rate_limiter = MessageRateLimiter::new();
-        loop {
-            let frame = match tokio::time::timeout(idle_timeout, source.next()).await {
-                Ok(Some(Ok(frame))) => frame,
-                Ok(Some(Err(_error))) => {
+    let reader = transport::spawn(
+        async move {
+            let mut rate_limiter = MessageRateLimiter::new();
+            loop {
+                let frame = match tokio::time::timeout(idle_timeout, source.next()).await {
+                    Ok(Some(Ok(frame))) => frame,
+                    Ok(Some(Err(_error))) => {
+                        #[cfg(feature = "official")]
+                        tracing::debug!(session_id, error = %_error, "p2p websocket read failed");
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        #[cfg(feature = "official")]
+                        tracing::debug!(session_id, "p2p websocket idle timeout");
+                        break;
+                    }
+                };
+                // 控制消息也消耗额度，不能用 Ping/Pong 绕过应用队列限制。
+                if !rate_limiter.allow() {
                     #[cfg(feature = "official")]
-                    tracing::debug!(session_id, error = %_error, "p2p websocket read failed");
+                    tracing::warn!(
+                        target: "lan_game_security", session_id, peer = %_peer,
+                        "p2p inbound message rate limit exceeded"
+                    );
                     break;
                 }
-                Ok(None) => break,
-                Err(_) => {
+                match frame {
+                    Message::Close(_) => break,
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    _ => {}
+                }
+                if incoming_tx.send(frame).is_err() {
                     #[cfg(feature = "official")]
-                    tracing::debug!(session_id, "p2p websocket idle timeout");
+                    tracing::warn!(
+                        target: "lan_game_security", session_id,
+                        "p2p inbound request queue unavailable"
+                    );
                     break;
                 }
-            };
-            // 控制消息也消耗额度，不能用 Ping/Pong 绕过应用队列限制。
-            if !rate_limiter.allow() {
-                #[cfg(feature = "official")]
-                tracing::warn!(
-                    target: "lan_game_security", session_id, peer = %_peer,
-                    "p2p inbound message rate limit exceeded"
-                );
-                break;
             }
-            match frame {
-                Message::Close(_) => break,
-                Message::Ping(_) | Message::Pong(_) => continue,
-                _ => {}
-            }
-            if incoming_tx.send(frame).is_err() {
-                #[cfg(feature = "official")]
-                tracing::warn!(
-                    target: "lan_game_security", session_id,
-                    "p2p inbound request queue unavailable"
-                );
-                break;
-            }
-        }
-        let _ = reader_disconnect.send(true);
-    });
-    let heartbeat = tokio::spawn(heartbeat::run(heartbeat_sender, heartbeat_interval));
+        },
+        reader_disconnect,
+    );
+    let heartbeat = transport::spawn(
+        heartbeat::run(heartbeat_sender, heartbeat_interval),
+        heartbeat_disconnect,
+    );
 
     let mut tasks = ConnectionTasks {
         reader,
