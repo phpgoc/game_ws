@@ -41,6 +41,7 @@ mod dispatch;
 #[cfg(test)]
 #[path = "runtime/tests/dispatch_ordering.rs"]
 mod dispatch_ordering_tests;
+mod heartbeat;
 mod message_queue;
 mod outbound;
 mod rate_limit;
@@ -486,18 +487,7 @@ async fn handle_connection(
         }
         let _ = reader_disconnect.send(true);
     });
-    let heartbeat = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(heartbeat_interval);
-        loop {
-            interval.tick().await;
-            if heartbeat_sender
-                .send(Message::Ping(Vec::new().into()))
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
+    let heartbeat = tokio::spawn(heartbeat::run(heartbeat_sender, heartbeat_interval));
 
     let mut tasks = ConnectionTasks {
         reader,
