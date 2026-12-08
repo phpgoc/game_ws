@@ -1,12 +1,37 @@
 use super::*;
 use async_trait::async_trait;
 use std::any::Any;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum Failure {
     Receive,
     Panic,
+    Io {
+        kind: std::io::ErrorKind,
+        remaining: Arc<AtomicUsize>,
+    },
+}
+
+impl Failure {
+    pub(crate) fn io(kind: std::io::ErrorKind, count: usize) -> (Self, Arc<AtomicUsize>) {
+        let remaining = Arc::new(AtomicUsize::new(count));
+        (
+            Self::Io {
+                kind,
+                remaining: remaining.clone(),
+            },
+            remaining,
+        )
+    }
+
+    fn is_pending(&self) -> bool {
+        match self {
+            Self::Io { remaining, .. } => remaining.load(Ordering::Relaxed) > 0,
+            Self::Receive | Self::Panic => true,
+        }
+    }
 }
 
 struct FailingConn {
@@ -71,11 +96,14 @@ impl Conn for FailingConn {
         let mut failure = self.failure.clone();
         tokio::select! {
             biased;
-            failed = failure.wait_for(Option::is_some) => {
-                match *failed.expect("keep failure sender alive") {
-                    Some(Failure::Receive) => Err(util::Error::Other("injected TURN receive failure".into())),
-                    Some(Failure::Panic) => panic!("injected TURN receive panic"),
-                    None => unreachable!(),
+            failed = failure.wait_for(|failure| failure.as_ref().is_some_and(Failure::is_pending)) => {
+                match failed.expect("keep failure sender alive").as_ref().unwrap() {
+                    Failure::Receive => Err(util::Error::Other("injected TURN receive failure".into())),
+                    Failure::Panic => panic!("injected TURN receive panic"),
+                    Failure::Io { kind, remaining } => {
+                        remaining.fetch_sub(1, Ordering::Relaxed);
+                        Err(std::io::Error::from(*kind).into())
+                    }
                 }
             }
             result = self.socket.recv_from(buffer) => result.map_err(Into::into),

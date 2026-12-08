@@ -109,6 +109,12 @@ nonce 专项回归位于 `turn_server/nonce_tests.rs`：真实 UDP 连续挑战�
 WebSocket 入房和 UDP allocation，并用清理屏障验证信令提前退房、完整服务
 等待资源释放，未模拟操作系统网络设备故障。
 
+TURN 控制接收仅对 `io::ErrorKind::Interrupted` 退避 10 毫秒后重试，连续中断不会
+无等待自旋；退避可被停服信号取消。其他接收错误和 panic 仍进入上述故障清理。
+接收回归使用受控 I/O 错误与暂停时钟验证退避、及时停服及原始错误保留，另以真实
+WebSocket 房间、UDP Binding 和已建立 allocation 的双向转发验证一次及连续三次
+中断后的恢复和停服端口释放；未在操作系统中制造真实信号中断。
+
 ## Tauri 内置模式
 
 `web` 的 `embedded-p2p-server` feature 会复用本 crate，但不使用上述固定控制端口：

@@ -212,3 +212,7 @@ mod write_timeout_tests;
 #[cfg(test)]
 #[path = "turn_server/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "turn_server/receive_tests.rs"]
+mod receive_tests;

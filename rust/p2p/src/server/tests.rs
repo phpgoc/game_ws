@@ -7,6 +7,7 @@ mod cancellation;
 mod config_consistency;
 mod lifecycle;
 mod prepared;
+mod recovery;
 mod supervision;
 
 fn config(turn_addr: std::net::SocketAddr) -> P2pServiceConfig {

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, io::ErrorKind, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use futures_util::FutureExt;
@@ -20,6 +20,7 @@ use super::nonces;
 
 // 与 turn::Server 的 UDP 接收边界相同；请求解码和响应均复用其 Request 实现。
 const INBOUND_MTU: usize = 1500;
+const RECEIVE_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 pub(super) struct TurnRuntime {
     stop: watch::Sender<bool>,
@@ -112,7 +113,7 @@ async fn run(
                     nonces::maintain(&nonces, Instant::now()).await;
                     continue;
                 }
-                received = conn.recv_from(&mut buffer) => match received {
+                received = receive(conn.as_ref(), &mut buffer) => match received {
                     Ok(received) => received,
                     Err(error) => break Err(error).context("receive embedded TURN datagram"),
                 },
@@ -143,5 +144,20 @@ async fn run(
     match result {
         Ok(result) => result.and(close_allocations).and(close_control),
         Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+async fn receive(
+    conn: &(dyn Conn + Send + Sync),
+    buffer: &mut [u8],
+) -> util::Result<(usize, SocketAddr)> {
+    loop {
+        match conn.recv_from(buffer).await {
+            Err(util::Error::Io(error)) if error.0.kind() == ErrorKind::Interrupted => {
+                // 只重试中断；连续立即报错也须退避。外层 select 可取消等待并停服。
+                tokio::time::sleep(RECEIVE_RETRY_DELAY).await;
+            }
+            result => return result,
+        }
     }
 }
