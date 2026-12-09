@@ -1,15 +1,6 @@
-//! 自建服务启动时的本地地址和端口选择。
+//! 自建服务启动时的本地地址选择；端口由运行时实际绑定。
 
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
-
-fn find_bindable_port(host: Ipv4Addr) -> Option<u16> {
-    (9001..=u16::MAX).find(|port| is_bindable(host, *port))
-}
-
-fn is_bindable(host: Ipv4Addr, port: u16) -> bool {
-    let addr = SocketAddrV4::new(host, port);
-    TcpListener::bind(addr).is_ok()
-}
+use std::net::Ipv4Addr;
 
 pub(crate) fn resolve_host(host: Option<String>) -> anyhow::Result<Ipv4Addr> {
     // 未指定地址时优先选择私网 IPv4，方便局域网联机；显式地址必须能解析
@@ -19,23 +10,6 @@ pub(crate) fn resolve_host(host: Option<String>) -> anyhow::Result<Ipv4Addr> {
             .parse::<Ipv4Addr>()
             .map_err(|_| anyhow::anyhow!("invalid host: {host}")),
         None => select_private_ipv4().ok_or_else(|| anyhow::anyhow!("no private ipv4 found")),
-    }
-}
-
-pub(crate) fn resolve_port(host: Ipv4Addr, port: Option<u16>) -> anyhow::Result<u16> {
-    // 端口必须高于系统保留范围；未指定时从 9001 开始寻找当前可绑定端口。
-    match port {
-        Some(port) => {
-            if port <= 9000 {
-                return Err(anyhow::anyhow!("port must be > 9000, got {port}"));
-            }
-            if !is_bindable(host, port) {
-                return Err(anyhow::anyhow!("port is not bindable: {host}:{port}"));
-            }
-            Ok(port)
-        }
-        None => find_bindable_port(host)
-            .ok_or_else(|| anyhow::anyhow!("no bindable port found above 9000 for host {host}")),
     }
 }
 

@@ -30,12 +30,7 @@ use tracing::{debug, error, warn};
 
 use crate::{
     ClientRequest, Dispatch, OfficialStartIdentity, OutboundPayload, RequestResponse, RoomService,
-    SessionId, SettingsBuilderResult,
-    cli::parse_bind_cli,
-    from_message,
-    net::{resolve_host, resolve_port},
-    room::RoomCleanupToken,
-    to_text_message,
+    SessionId, SettingsBuilderResult, from_message, room::RoomCleanupToken, to_text_message,
 };
 
 const MAX_CONNECTIONS: usize = 4_096;
@@ -1113,65 +1108,6 @@ fn annotate_request_id(
             _ => {}
         }
     }
-}
-
-async fn run_game_server<H>(
-    service_name: &'static str,
-    host: Option<String>,
-    port: Option<u16>,
-    idle_timeout: Duration,
-    handler: H,
-) -> anyhow::Result<()>
-where
-    H: GameHandler,
-{
-    let host = resolve_host(host)?;
-    let port = resolve_port(host, port)?;
-
-    run_room_runtime(
-        RuntimeConfig {
-            service_name,
-            listen_addr: format!("{host}:{port}"),
-            idle_timeout,
-            heartbeat_interval: Duration::from_secs(20),
-        },
-        handler,
-    )
-    .await
-}
-
-/// 解析通用命令行地址参数，并启动指定游戏的 WebSocket 服务。
-pub async fn run_game_server_with_cli<H>(
-    service_name: &'static str,
-    idle_timeout: Duration,
-    handler: H,
-) -> anyhow::Result<()>
-where
-    H: GameHandler,
-{
-    let cli = parse_bind_cli();
-    run_game_server(service_name, cli.host, cli.port, idle_timeout, handler).await
-}
-
-/// 与通用命令行入口相同，但在未指定 `--port` 时使用游戏自己的默认端口。
-pub async fn run_game_server_with_cli_default_port<H>(
-    service_name: &'static str,
-    default_port: u16,
-    idle_timeout: Duration,
-    handler: H,
-) -> anyhow::Result<()>
-where
-    H: GameHandler,
-{
-    let cli = parse_bind_cli();
-    run_game_server(
-        service_name,
-        cli.host,
-        cli.port.or(Some(default_port)),
-        idle_timeout,
-        handler,
-    )
-    .await
 }
 
 /// 解析通用命令行地址参数，并启动注册了多个游戏的 WebSocket 服务。

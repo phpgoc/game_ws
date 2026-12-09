@@ -6,8 +6,7 @@
 use std::time::Duration;
 
 use ws_common::{
-    RuntimeConfig, RuntimeStats, StopSignal, run_game_server_with_cli,
-    run_room_runtime_until_stopped_with_ready,
+    RuntimeConfig, RuntimeStats, StopSignal, run_room_runtime_until_stopped_with_ready,
 };
 
 use crate::game::ShenyangMahjongGameHandler;
@@ -20,7 +19,7 @@ pub fn shenyang_mahjong_runtime_config(
     service_name: &'static str,
     listen_addr: String,
 ) -> RuntimeConfig {
-    // 心跳和空闲超时使用固定服务契约，CLI 只负责监听地址等部署参数。
+    // 嵌入式运行时与统一服务保持相同的心跳和空闲超时约定。
     RuntimeConfig {
         service_name,
         listen_addr,
@@ -39,15 +38,6 @@ pub async fn run_shenyang_mahjong_runtime_until_stopped_with_ready(
         ShenyangMahjongGameHandler::default(),
         stop_signal,
         ready,
-    )
-    .await
-}
-
-pub async fn run_shenyang_mahjong_server_with_cli() -> anyhow::Result<()> {
-    run_game_server_with_cli(
-        SHENYANG_MAHJONG_SERVICE_NAME,
-        SHENYANG_MAHJONG_IDLE_TIMEOUT,
-        ShenyangMahjongGameHandler::default(),
     )
     .await
 }

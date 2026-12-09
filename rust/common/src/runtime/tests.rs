@@ -16,8 +16,8 @@ use crate::{
 use super::{
     GameHandler, JoinAuthorization, RuntimeConfig, RuntimeStats, SessionSendError, SessionSender,
     WEBSOCKET_HANDSHAKE_TIMEOUT, accept_websocket_with_timeout, cleanup_abandoned_room_after,
-    deliver, run_game_server, run_room_runtime, run_room_runtime_until_stopped,
-    runtime_stop_channel, session_sender_channel, tests::TestHandler,
+    deliver, run_room_runtime, run_room_runtime_until_stopped, runtime_stop_channel,
+    session_sender_channel, tests::TestHandler,
 };
 
 #[path = "tests/cleanup.rs"]
@@ -280,28 +280,6 @@ async fn runtime_stats_expose_empty_room_and_takeover_state() {
 
 #[tokio::test]
 async fn runtime_startup_helpers_validate_addresses_and_stop_cleanly() {
-    let invalid_host = run_game_server(
-        "test",
-        Some("invalid-host".to_owned()),
-        Some(9001),
-        std::time::Duration::from_secs(1),
-        DefaultHookHandler,
-    )
-    .await
-    .expect_err("invalid hosts must not start a runtime");
-    assert!(invalid_host.to_string().contains("invalid host"));
-
-    let reserved_port = run_game_server(
-        "test",
-        Some("127.0.0.1".to_owned()),
-        Some(9000),
-        std::time::Duration::from_secs(1),
-        DefaultHookHandler,
-    )
-    .await
-    .expect_err("reserved ports must not start a runtime");
-    assert!(reserved_port.to_string().contains("port must be > 9000"));
-
     let (stop_handle, stop_signal) = runtime_stop_channel();
     stop_handle.stop();
     let stats = run_room_runtime_until_stopped(
@@ -323,17 +301,6 @@ async fn runtime_startup_helpers_validate_addresses_and_stop_cleanly() {
 async fn runtime_startup_helpers_report_listener_conflicts() {
     let (listener, port) = reserve_high_port().await;
 
-    let helper_error = run_game_server(
-        "test",
-        Some("127.0.0.1".to_owned()),
-        Some(port),
-        std::time::Duration::from_secs(1),
-        DefaultHookHandler,
-    )
-    .await
-    .expect_err("an occupied port cannot start through the helper");
-    assert!(helper_error.to_string().contains("port is not bindable"));
-
     let runtime_error = run_room_runtime(
         RuntimeConfig {
             service_name: "test",
@@ -348,39 +315,6 @@ async fn runtime_startup_helpers_report_listener_conflicts() {
     assert!(!runtime_error.to_string().is_empty());
 
     drop(listener);
-}
-
-#[tokio::test]
-async fn game_server_helper_starts_on_a_bindable_port() {
-    let (reserved, port) = reserve_high_port().await;
-    drop(reserved);
-
-    let server = tokio::spawn(run_game_server(
-        "test",
-        Some("127.0.0.1".to_owned()),
-        Some(port),
-        std::time::Duration::from_secs(1),
-        DefaultHookHandler,
-    ));
-    let client = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        loop {
-            match TcpStream::connect(("127.0.0.1", port)).await {
-                Ok(stream) => break stream,
-                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
-            }
-        }
-    })
-    .await
-    .expect("game server starts listening");
-    drop(client);
-
-    server.abort();
-    assert!(
-        server
-            .await
-            .expect_err("server task is cancelled")
-            .is_cancelled()
-    );
 }
 
 #[test]

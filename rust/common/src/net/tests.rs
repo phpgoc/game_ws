@@ -1,6 +1,6 @@
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::Ipv4Addr;
 
-use super::{resolve_host, resolve_port};
+use super::resolve_host;
 
 #[test]
 fn resolve_host_accepts_ipv4_literal() {
@@ -22,27 +22,4 @@ fn resolve_host_uses_a_private_interface_when_one_is_available() {
         Ok(host) => assert!(host.is_private()),
         Err(error) => assert_eq!(error.to_string(), "no private ipv4 found"),
     }
-}
-
-#[test]
-fn resolve_port_accepts_explicit_and_automatically_selected_ports() {
-    let port = resolve_port(Ipv4Addr::LOCALHOST, None).unwrap();
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
-
-    let error = resolve_port(Ipv4Addr::LOCALHOST, Some(port)).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        format!("port is not bindable: 127.0.0.1:{port}")
-    );
-    drop(listener);
-
-    assert_eq!(resolve_port(Ipv4Addr::LOCALHOST, Some(port)).unwrap(), port);
-    let selected = resolve_port(Ipv4Addr::LOCALHOST, None).unwrap();
-    assert!(selected > 9000);
-}
-
-#[test]
-fn resolve_port_rejects_reserved_range() {
-    let error = resolve_port(Ipv4Addr::LOCALHOST, Some(9000)).unwrap_err();
-    assert_eq!(error.to_string(), "port must be > 9000, got 9000");
 }

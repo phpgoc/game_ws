@@ -21,7 +21,7 @@
 - `rust/p2p/`: 独立的两人 WebRTC 信令服务与 STUN/TURN 临时凭证签发器，不依赖其他游戏 crate。
 - `rust/server/`: 非官方多游戏统一 WebSocket 服务，按 JOIN 中的 `GameId` 路由到对应游戏；不包含 P2P。
 - `rust/dominoes/`: 3–4 人双六西洋骨牌游戏 crate，由统一 `ws_server` 注册。
-- `rust/niangniang/`: 四人娘娘升级游戏 crate，由统一 `ws_server` 注册。
+- `rust/niangniang/`: 四人或六人娘娘升级游戏 crate，由统一 `ws_server` 注册。
 - `rust/android_server/`: Android JNI bridge，按单游戏 feature 产出 `libws_server.so`。
 - `android/`: Rust 服务共用的 Android 前台服务壳，每个 APK 只打包一个单游戏 `libws_server.so`。
 
@@ -32,7 +32,7 @@
 `ci/public.py` 与 `build_script/build.py` 完全独立于私有主项目。
 
 
-各游戏 crate 仍可单独编译测试；部署时推荐使用统一入口和独立 P2P 服务：
+各游戏 crate 只提供规则与 handler，可单独编译测试；可执行服务只有统一入口和独立 P2P 服务：
 
 - `ws_server`（斗地主、沈阳麻将、德州、拖拉机、升级、西洋骨牌、谁是地主、娘娘升级）
 - `p2p`（独立的 P2P 信令与 TURN 服务）

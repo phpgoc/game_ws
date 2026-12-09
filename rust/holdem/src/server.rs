@@ -1,8 +1,7 @@
 use std::time::Duration;
 
 use ws_common::{
-    RuntimeConfig, RuntimeStats, StopSignal, run_game_server_with_cli,
-    run_room_runtime_until_stopped_with_ready,
+    RuntimeConfig, RuntimeStats, StopSignal, run_room_runtime_until_stopped_with_ready,
 };
 
 use crate::game::HoldemGameHandler;
@@ -30,15 +29,6 @@ pub async fn run_holdem_runtime_until_stopped_with_ready(
         HoldemGameHandler::default(),
         stop_signal,
         ready,
-    )
-    .await
-}
-
-pub async fn run_holdem_server_with_cli() -> anyhow::Result<()> {
-    run_game_server_with_cli(
-        HOLDEM_SERVICE_NAME,
-        HOLDEM_IDLE_TIMEOUT,
-        HoldemGameHandler::default(),
     )
     .await
 }

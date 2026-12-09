@@ -10,13 +10,9 @@
 
 ## 运行
 
-在公开 ws 工作区：
-
-    cargo run -p niangniang -- --host 0.0.0.0 --port 9012
-
-在主仓库启用官方准入和整场统计：
-
-    cargo run -p niangniang@0.1.0-official.1 --features official -- --host 127.0.0.1 --port 9012
+公开服务统一运行 `cargo run -p ws_server -- --host 0.0.0.0 --port 9003`，
+客户端 JOIN 携带 `GameId::NIANGNIANG`（13）。官方部署使用主仓库的统一 `official`
+服务。游戏 crate 只提供规则与 handler，不再提供独立可执行服务。
 
 网页入口 /niangniang，可以选择官方服或输入自建 ws/wss 地址。使用统一浏览器 WebSocket / Tauri 原生传输。官方服务器支持添加 AI。默认托管能管就管。AI 托管根据本人手牌和公开记牌判断同张数的牌力，结合当前出牌人和各家的剩余张数决定顺牌、抢牌或让牌。
 
