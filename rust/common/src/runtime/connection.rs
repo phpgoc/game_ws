@@ -1,6 +1,7 @@
 //! 单条连接的有界收发、请求分发与断连清理。
 
 use super::*;
+use serde::Deserialize;
 
 pub(super) struct ConnectionContext {
     pub(super) idle_timeout: Duration,
@@ -213,13 +214,10 @@ pub(super) async fn handle_connection(
             };
 
             let request_route = request.route;
-            let request_data = request.data.clone();
+            let request_id = request_id_from_data(&request.data);
 
             let parsed_join = (request.route == share_type_public::Routes::JOIN as i32)
-                .then(|| {
-                    serde_json::from_value::<share_type_public::WsJoinRequest>(request.data.clone())
-                        .ok()
-                })
+                .then(|| share_type_public::WsJoinRequest::deserialize(&request.data).ok())
                 .flatten();
             let requested_game_id = request
                 .data
@@ -264,7 +262,12 @@ pub(super) async fn handle_connection(
                 };
                 let mut dispatch = room.error_response(session_id, request.route, code);
                 drop(room);
-                annotate_request_id(&mut dispatch, session_id, request_route, &request_data);
+                annotate_request_id(
+                    &mut dispatch,
+                    session_id,
+                    request_route,
+                    request_id.as_deref(),
+                );
                 deliver(dispatch, &senders).await?;
                 continue;
             };
@@ -288,7 +291,12 @@ pub(super) async fn handle_connection(
                     share_type_public::WsResponseCode::WRONG_GAME,
                 );
                 drop(room);
-                annotate_request_id(&mut dispatch, session_id, request_route, &request_data);
+                annotate_request_id(
+                    &mut dispatch,
+                    session_id,
+                    request_route,
+                    request_id.as_deref(),
+                );
                 deliver(dispatch, &senders).await?;
                 continue;
             }
@@ -554,7 +562,12 @@ pub(super) async fn handle_connection(
             let joined_room = request_route == share_type_public::Routes::JOIN as i32
                 && room.room_key_of(session_id).is_some();
             let mut dispatch = dispatch;
-            annotate_request_id(&mut dispatch, session_id, request_route, &request_data);
+            annotate_request_id(
+                &mut dispatch,
+                session_id,
+                request_route,
+                request_id.as_deref(),
+            );
             deliver(dispatch, &senders).await?;
             drop(room);
 
@@ -648,13 +661,9 @@ pub(super) fn annotate_request_id(
     dispatch: &mut Dispatch,
     session_id: SessionId,
     route: i32,
-    data: &serde_json::Value,
+    request_id: Option<&str>,
 ) {
-    let Some(request_id) = data
-        .get("request_id")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty() && value.len() <= 64 && value.is_ascii())
-    else {
+    let Some(request_id) = request_id else {
         return;
     };
     for delivery in &mut dispatch.messages {
@@ -675,4 +684,11 @@ pub(super) fn annotate_request_id(
             _ => {}
         }
     }
+}
+
+pub(super) fn request_id_from_data(data: &serde_json::Value) -> Option<String> {
+    data.get("request_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= 64 && value.is_ascii())
+        .map(ToOwned::to_owned)
 }

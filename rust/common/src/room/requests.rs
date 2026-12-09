@@ -60,7 +60,7 @@ impl RoomService {
         match request.route {
             r if r == Routes::JOIN as i32 => Some(self.handle_join_request(
                 session_id,
-                request.data.clone(),
+                &request.data,
                 accepts_game_id,
                 official_user_id,
                 room_settings_builder,
@@ -71,20 +71,20 @@ impl RoomService {
                 Some(self.handle_setting_request(session_id, &request.data))
             }
             r if r == Routes::MESSAGE as i32 => {
-                Some(self.handle_message_request(session_id, request.data.clone()))
+                Some(self.handle_message_request(session_id, &request.data))
             }
             r if r == Routes::PAUSE as i32 => Some(self.handle_pause_request(session_id)),
             r if r == Routes::RESUME as i32 => Some(self.handle_resume_request(session_id)),
             r if r == Routes::AWAY as i32 => Some(self.handle_away_request(session_id)),
             r if r == Routes::BACK as i32 => Some(self.handle_back_request(session_id)),
             r if r == Routes::ADD_AI as i32 => {
-                Some(self.handle_add_ai_request(session_id, request.data.clone()))
+                Some(self.handle_add_ai_request(session_id, &request.data))
             }
             r if r == Routes::REMOVE_AI as i32 => {
-                Some(self.handle_remove_ai_request(session_id, request.data.clone()))
+                Some(self.handle_remove_ai_request(session_id, &request.data))
             }
             r if r == Routes::SWAP as i32 => {
-                Some(self.handle_swap_request(session_id, request.data.clone()))
+                Some(self.handle_swap_request(session_id, &request.data))
             }
             _ => None,
         }
@@ -110,13 +110,13 @@ impl RoomService {
     pub(super) fn handle_message_request(
         &mut self,
         session_id: SessionId,
-        data: Value,
+        data: &Value,
     ) -> Dispatch {
         let mut dispatch = Dispatch::default();
         if !self.require_room_membership(session_id, Routes::MESSAGE as i32, &mut dispatch) {
             return dispatch;
         }
-        let Ok(payload) = Self::parse_payload::<WsMessageRequest>(data) else {
+        let Ok(payload) = Self::parse_payload_ref::<WsMessageRequest>(data) else {
             return self.error_response(
                 session_id,
                 Routes::MESSAGE as i32,
@@ -286,7 +286,7 @@ impl RoomService {
                 WsResponseCode::NOT_LOGIN,
             );
         };
-        let Ok(payload) = Self::parse_payload::<share_type_public::WsSettingPayload>(data.clone())
+        let Ok(payload) = Self::parse_payload_ref::<share_type_public::WsSettingPayload>(data)
         else {
             return self.error_response(
                 session_id,
@@ -327,7 +327,7 @@ impl RoomService {
         }
     }
 
-    pub(super) fn handle_swap_request(&mut self, session_id: SessionId, data: Value) -> Dispatch {
+    pub(super) fn handle_swap_request(&mut self, session_id: SessionId, data: &Value) -> Dispatch {
         let mut dispatch = Dispatch::default();
         if !self.require_room_membership(session_id, Routes::SWAP as i32, &mut dispatch) {
             return dispatch;
@@ -339,7 +339,7 @@ impl RoomService {
                 WsResponseCode::NO_PERMISSION,
             );
         }
-        let Ok(payload) = Self::parse_payload::<WsSwapPositionPayload>(data) else {
+        let Ok(payload) = Self::parse_payload_ref::<WsSwapPositionPayload>(data) else {
             return self.error_response(
                 session_id,
                 Routes::SWAP as i32,

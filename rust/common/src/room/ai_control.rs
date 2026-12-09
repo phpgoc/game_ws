@@ -3,7 +3,11 @@
 use super::*;
 
 impl RoomService {
-    pub(super) fn handle_add_ai_request(&mut self, session_id: SessionId, data: Value) -> Dispatch {
+    pub(super) fn handle_add_ai_request(
+        &mut self,
+        session_id: SessionId,
+        data: &Value,
+    ) -> Dispatch {
         if !self.ai_players_enabled {
             return self.error_response(
                 session_id,
@@ -29,7 +33,7 @@ impl RoomService {
                 WsResponseCode::NOT_LOGIN,
             );
         };
-        let Ok(payload) = Self::parse_payload::<WsAddAiRequest>(data) else {
+        let Ok(payload) = Self::parse_payload_ref::<WsAddAiRequest>(data) else {
             return self.error_response(
                 session_id,
                 Routes::ADD_AI as i32,
@@ -186,7 +190,7 @@ impl RoomService {
     pub(super) fn handle_remove_ai_request(
         &mut self,
         session_id: SessionId,
-        data: Value,
+        data: &Value,
     ) -> Dispatch {
         if !self.ai_players_enabled {
             return self.error_response(
@@ -213,7 +217,7 @@ impl RoomService {
                 WsResponseCode::NOT_LOGIN,
             );
         };
-        let Ok(payload) = Self::parse_payload::<WsRemoveAiRequest>(data) else {
+        let Ok(payload) = Self::parse_payload_ref::<WsRemoveAiRequest>(data) else {
             return self.error_response(
                 session_id,
                 Routes::REMOVE_AI as i32,

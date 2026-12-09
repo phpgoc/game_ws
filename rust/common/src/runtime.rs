@@ -75,7 +75,9 @@ mod server;
 
 use connection::{ConnectionContext, handle_connection};
 #[cfg(test)]
-use connection::{MessageRateLimiter, accept_websocket_with_timeout, annotate_request_id};
+use connection::{
+    MessageRateLimiter, accept_websocket_with_timeout, annotate_request_id, request_id_from_data,
+};
 pub use handler::{
     GameHandler, JoinAuthorization, JoinAuthorizationFuture, StartAuthorizationFuture,
 };

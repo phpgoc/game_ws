@@ -167,9 +167,10 @@ async fn ordered_dispatch_preserves_request_ids_without_annotating_peer_events()
     annotate_request_id(
         &mut dispatch,
         P2pRoutes::NETWORK_RESULT as i32,
-        &serde_json::json!({
+        request_id_from_data(&serde_json::json!({
             "request_id": "network-1",
-        }),
+        }))
+        .as_deref(),
     );
     deliver(dispatch);
     let own = drain(&mut first_rx);

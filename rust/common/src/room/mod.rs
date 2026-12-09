@@ -497,6 +497,11 @@ impl RoomService {
         }
     }
 
+    /// 借用请求 JSON，只复制目标业务类型使用的字段。
+    fn parse_payload_ref<T: DeserializeOwned>(value: &Value) -> Result<T, serde_json::Error> {
+        T::deserialize(value)
+    }
+
     /// 将 JSON 请求数据反序列化为指定类型。
     pub fn parse_payload<T: DeserializeOwned>(value: Value) -> Result<T, serde_json::Error> {
         serde_json::from_value(value)

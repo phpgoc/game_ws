@@ -6,7 +6,7 @@ impl RoomService {
     pub(super) fn handle_join_request<F>(
         &mut self,
         session_id: SessionId,
-        data: Value,
+        data: &Value,
         accepts_game_id: impl Fn(GameId) -> bool,
         official_user_id: Option<i32>,
         room_settings_builder: F,
@@ -14,7 +14,7 @@ impl RoomService {
     where
         F: Fn() -> SettingsBuilderResult,
     {
-        let Ok(payload) = Self::parse_payload::<WsJoinRequest>(data) else {
+        let Ok(payload) = Self::parse_payload_ref::<WsJoinRequest>(data) else {
             return self.error_response(
                 session_id,
                 Routes::JOIN as i32,

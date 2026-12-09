@@ -563,7 +563,7 @@ async fn handle_connection(
                 }
             };
             let request_route = request.route;
-            let request_data = request.data.clone();
+            let request_id = request_id_from_data(&request.data);
             let mut deliveries = handle_request(
                 &state,
                 &ice_config,
@@ -573,7 +573,7 @@ async fn handle_connection(
                 request,
             )
             .await;
-            annotate_request_id(&mut deliveries, request_route, &request_data);
+            annotate_request_id(&mut deliveries, request_route, request_id.as_deref());
             deliver(deliveries);
         }
 
@@ -682,12 +682,8 @@ async fn handle_request<'a>(
 
 /// 将请求 payload 中的合法 request_id 回显到同一路由的响应 envelope。
 /// 事件消息没有 route，因此不会被错误地标记。
-fn annotate_request_id(deliveries: &mut [Delivery], route: i32, data: &Value) {
-    let Some(request_id) = data
-        .get("request_id")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty() && value.len() <= 64 && value.is_ascii())
-    else {
+fn annotate_request_id(deliveries: &mut [Delivery], route: i32, request_id: Option<&str>) {
+    let Some(request_id) = request_id else {
         return;
     };
     for delivery in deliveries {
@@ -703,6 +699,13 @@ fn annotate_request_id(deliveries: &mut [Delivery], route: i32, data: &Value) {
         value["request_id"] = Value::String(request_id.to_owned());
         *text = value.to_string().into();
     }
+}
+
+fn request_id_from_data(data: &Value) -> Option<String> {
+    data.get("request_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= 64 && value.is_ascii())
+        .map(ToOwned::to_owned)
 }
 
 async fn join_room<'a>(
@@ -1416,7 +1419,7 @@ mod tests {
         annotate_request_id(
             &mut deliveries,
             5001,
-            &serde_json::json!({"request_id":"p2p-1"}),
+            request_id_from_data(&serde_json::json!({"request_id":"p2p-1"})).as_deref(),
         );
         let response = match &deliveries[0].message {
             Message::Text(text) => serde_json::from_str::<Value>(text).expect("response JSON"),

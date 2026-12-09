@@ -10,8 +10,8 @@ use crate::{
 
 use super::{
     GameHandler, INBOUND_MESSAGE_BURST, MessageRateLimiter, RuntimeConfig, SessionSendError,
-    annotate_request_id, run_room_runtime_until_stopped_with_ready, runtime_stop_channel,
-    session_sender_channel,
+    annotate_request_id, request_id_from_data, run_room_runtime_until_stopped_with_ready,
+    runtime_stop_channel, session_sender_channel,
 };
 
 pub(super) struct TestHandler;
@@ -39,12 +39,8 @@ fn request_id_is_echoed_on_private_response_only() {
             )),
         }],
     };
-    annotate_request_id(
-        &mut dispatch,
-        7,
-        10,
-        &serde_json::json!({"request_id": "req-1"}),
-    );
+    let request_id = request_id_from_data(&serde_json::json!({"request_id": "req-1"}));
+    annotate_request_id(&mut dispatch, 7, 10, request_id.as_deref());
     let crate::OutboundPayload::Response(crate::RequestResponse::WithoutData(response)) =
         &dispatch.messages[0].payload
     else {
