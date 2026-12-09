@@ -1,0 +1,98 @@
+//! 由 handler 声明 GameId 的服务内路由表。
+
+use super::*;
+
+pub(super) struct GameSlot {
+    pub(super) handler: Arc<Mutex<Box<dyn GameHandler>>>,
+    pub(super) room_service: Arc<Mutex<RoomService>>,
+}
+
+/// 按 JOIN 中的 GameId 将连接分发到各自游戏运行时的注册表。
+pub struct GameRegistry {
+    pub(super) slots_by_game_id: HashMap<i32, Arc<GameSlot>>,
+    pub(super) slots: Vec<Arc<GameSlot>>,
+    pub(super) allow_unbound_single_game_requests: bool,
+    pub(super) inbound_budget: Arc<Semaphore>,
+    pub(super) outbound_budget: Arc<Semaphore>,
+}
+
+impl Default for GameRegistry {
+    fn default() -> Self {
+        Self {
+            slots_by_game_id: HashMap::new(),
+            slots: Vec::new(),
+            allow_unbound_single_game_requests: false,
+            inbound_budget: inbound_queue::runtime_budget(),
+            outbound_budget: message_queue::runtime_budget(),
+        }
+    }
+}
+
+impl GameRegistry {
+    /// 创建空注册表。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 注册处理器声明的游戏编号；每个处理器拥有一个独立房间服务。
+    pub fn register<H>(&mut self, handler: H) -> anyhow::Result<()>
+    where
+        H: GameHandler,
+    {
+        let accepted_ids = handler.game_ids();
+        anyhow::ensure!(!accepted_ids.is_empty(), "game handler declares no GameId");
+        anyhow::ensure!(
+            accepted_ids.contains(&handler.game_id()),
+            "game handler must declare its primary GameId"
+        );
+        let mut declared_ids = std::collections::HashSet::new();
+        for game_id in &accepted_ids {
+            anyhow::ensure!(
+                declared_ids.insert(i32::from(*game_id)),
+                "GameId {game_id:?} is declared more than once"
+            );
+            anyhow::ensure!(
+                !self.slots_by_game_id.contains_key(&i32::from(*game_id)),
+                "GameId {game_id:?} is already registered"
+            );
+        }
+
+        let room_service = Arc::new(Mutex::new(RoomService::with_ai_players_enabled(
+            handler.supports_ai_players(),
+        )));
+        let handler: Arc<Mutex<Box<dyn GameHandler>>> = Arc::new(Mutex::new(Box::new(handler)));
+        let slot = Arc::new(GameSlot {
+            handler: Arc::clone(&handler),
+            room_service: Arc::clone(&room_service),
+        });
+        for game_id in accepted_ids {
+            self.slots_by_game_id
+                .insert(i32::from(game_id), Arc::clone(&slot));
+        }
+        self.slots.push(Arc::clone(&slot));
+
+        Ok(())
+    }
+
+    pub(super) async fn set_context(&self, senders: SessionSenders) -> anyhow::Result<()> {
+        for (index, slot) in self.slots.iter().enumerate() {
+            let mut handler = slot.handler.lock().await;
+            std::panic::catch_unwind(AssertUnwindSafe(|| {
+                handler.set_context(Arc::clone(&senders), Arc::clone(&slot.room_service));
+            }))
+            .map_err(|_| anyhow::anyhow!("game context initialization panicked in slot {index}"))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn slot_for_game_id(
+        &self,
+        game_id: share_type_public::GameId,
+    ) -> Option<Arc<GameSlot>> {
+        self.slots_by_game_id.get(&i32::from(game_id)).cloned()
+    }
+
+    pub(super) fn first_slot(&self) -> Option<Arc<GameSlot>> {
+        self.slots.first().cloned()
+    }
+}

@@ -1,0 +1,284 @@
+//! 统一监听入口、连接监督与停服排空。
+
+use super::*;
+
+/// 解析通用命令行地址参数，并启动注册了多个游戏的 WebSocket 服务。
+pub async fn run_game_registry_server_with_cli(
+    service_name: &'static str,
+    idle_timeout: Duration,
+    registry: GameRegistry,
+) -> anyhow::Result<()> {
+    let (stop, stop_signal) = runtime_stop_channel();
+    shutdown::run_until_shutdown(
+        run_game_registry_server_with_cli_until_stopped(
+            service_name,
+            idle_timeout,
+            registry,
+            stop_signal,
+        ),
+        stop,
+    )
+    .await
+}
+
+/// 解析命令行地址参数，由宿主提供停止信号；本接口不注册系统信号。
+pub async fn run_game_registry_server_with_cli_until_stopped(
+    service_name: &'static str,
+    idle_timeout: Duration,
+    registry: GameRegistry,
+    stop_signal: StopSignal,
+) -> anyhow::Result<()> {
+    GameRegistryListener::bind_with_cli(service_name, idle_timeout)
+        .await?
+        .run_until_stopped(registry, stop_signal)
+        .await
+        .map(|_| ())
+}
+
+/// 以给定配置启动房间运行时，SIGTERM 或 Ctrl+C 触发正常停服。
+pub async fn run_room_runtime<H>(config: RuntimeConfig, handler: H) -> anyhow::Result<()>
+where
+    H: GameHandler,
+{
+    let (stop, stop_signal) = runtime_stop_channel();
+    shutdown::run_until_shutdown(
+        run_room_runtime_until_stopped(config, handler, stop_signal),
+        stop,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// 以给定停止信号运行房间服务，并在停止后返回运行时统计信息。
+pub async fn run_room_runtime_until_stopped<H>(
+    config: RuntimeConfig,
+    handler: H,
+    stop_signal: StopSignal,
+) -> anyhow::Result<RuntimeStats>
+where
+    H: GameHandler,
+{
+    let mut registry = GameRegistry::new();
+    registry.register(handler)?;
+    registry.allow_unbound_single_game_requests = true;
+    run_game_registry_runtime_until_stopped_inner(config, registry, stop_signal, None, None).await
+}
+
+/// 运行注册表中的多个游戏，共用 WebSocket 监听端口。
+pub async fn run_multi_game_runtime(
+    config: RuntimeConfig,
+    registry: GameRegistry,
+) -> anyhow::Result<()> {
+    let (stop, stop_signal) = runtime_stop_channel();
+    shutdown::run_until_shutdown(
+        run_multi_game_runtime_until_stopped(config, registry, stop_signal),
+        stop,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// 运行多游戏房间服务，并在停止后返回聚合统计。
+pub async fn run_multi_game_runtime_until_stopped(
+    config: RuntimeConfig,
+    registry: GameRegistry,
+    stop_signal: StopSignal,
+) -> anyhow::Result<RuntimeStats> {
+    run_game_registry_runtime_until_stopped_inner(config, registry, stop_signal, None, None).await
+}
+
+/// 多游戏运行时在监听就绪后报告统计句柄，供集成测试使用。
+pub async fn run_multi_game_runtime_until_stopped_with_ready(
+    config: RuntimeConfig,
+    registry: GameRegistry,
+    stop_signal: StopSignal,
+    ready: SyncSender<RuntimeStats>,
+) -> anyhow::Result<RuntimeStats> {
+    run_game_registry_runtime_until_stopped_inner(config, registry, stop_signal, Some(ready), None)
+        .await
+}
+
+pub(super) async fn run_game_registry_runtime_until_stopped_inner(
+    config: RuntimeConfig,
+    registry: GameRegistry,
+    stop_signal: StopSignal,
+    ready: Option<SyncSender<RuntimeStats>>,
+    listener: Option<TcpListener>,
+) -> anyhow::Result<RuntimeStats> {
+    let (stop, signal) = runtime_stop_channel();
+    lifecycle::run_owned_runtime(
+        run_game_registry_runtime(config, registry, signal, ready, listener),
+        stop,
+        stop_signal,
+    )
+    .await
+}
+
+pub(super) async fn run_game_registry_runtime(
+    config: RuntimeConfig,
+    registry: GameRegistry,
+    mut stop_signal: StopSignal,
+    ready: Option<SyncSender<RuntimeStats>>,
+    listener: Option<TcpListener>,
+) -> anyhow::Result<RuntimeStats> {
+    anyhow::ensure!(!registry.slots.is_empty(), "game registry is empty");
+    config.validate()?;
+    let listener = match listener {
+        Some(listener) => listener,
+        None => TcpListener::bind(&config.listen_addr)
+            .await
+            .with_context(|| format!("bind {} failed", config.listen_addr))?,
+    };
+    let listen_addr = listener
+        .local_addr()
+        .context("read websocket listen address")?;
+    let senders: SessionSenders = Arc::new(Mutex::new(HashMap::new()));
+    let stats = RuntimeStats {
+        room_services: registry
+            .slots
+            .iter()
+            .map(|slot| Arc::clone(&slot.room_service))
+            .collect(),
+        senders: Arc::clone(&senders),
+        listen_addr,
+    };
+    let startup = async {
+        registry.set_context(Arc::clone(&senders)).await?;
+        if let Some(ready) = ready {
+            ready.try_send(stats.clone()).map_err(|error| match error {
+                std::sync::mpsc::TrySendError::Full(_) => {
+                    anyhow::anyhow!("websocket ready channel is full")
+                }
+                std::sync::mpsc::TrySendError::Disconnected(_) => {
+                    anyhow::anyhow!("websocket ready receiver is disconnected")
+                }
+            })?;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(startup_error) = startup {
+        // 初始化回调可能已登记房间和官方任务。先释放端口，再走正常清理，
+        // 避免提前返回给宿主，导致数据库在已登记的结算完成前关闭。
+        drop(listener);
+        if let Err(cleanup_error) = lifecycle::close_games(&registry).await {
+            error!(%startup_error, %cleanup_error, "websocket startup cleanup also failed");
+        }
+        return Err(startup_error);
+    }
+    debug!(
+        service = config.service_name,
+        listen = %format!(" ws://{listen_addr}"),
+        registered_games = registry.slots_by_game_id.len(),
+        "ws server started"
+    );
+    let registry = Arc::new(registry);
+
+    let next_session = Arc::new(AtomicU64::new(1));
+    let connection_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut accept_retry_delay = ACCEPT_RETRY_MIN_DELAY;
+    let mut connections = JoinSet::new();
+
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            _ = stop_signal.stopped() => break,
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = result {
+                    error!(?error, "connection task failed");
+                }
+                continue;
+            }
+            result = listener.accept() => result,
+        };
+        let (stream, peer) = match accepted {
+            Ok(connection) => {
+                accept_retry_delay = ACCEPT_RETRY_MIN_DELAY;
+                connection
+            }
+            Err(error) => {
+                warn!(
+                    service = config.service_name,
+                    %error,
+                    retry_in_ms = accept_retry_delay.as_millis() as u64,
+                    "listener accept failed; retrying"
+                );
+                tokio::select! {
+                    _ = stop_signal.stopped() => break,
+                    _ = tokio::time::sleep(accept_retry_delay) => {}
+                }
+                accept_retry_delay = next_accept_retry_delay(accept_retry_delay);
+                continue;
+            }
+        };
+        let Ok(connection_permit) = Arc::clone(&connection_slots).try_acquire_owned() else {
+            warn!(
+                target: "lan_game_security",
+                peer = %peer,
+                max_connections = MAX_CONNECTIONS,
+                "connection limit reached"
+            );
+            drop(stream);
+            continue;
+        };
+        let session_id = next_session.fetch_add(1, Ordering::Relaxed);
+        let context = ConnectionContext {
+            idle_timeout: config.idle_timeout,
+            heartbeat_interval: config.heartbeat_interval,
+            senders: Arc::clone(&senders),
+            registry: Arc::clone(&registry),
+            stop_signal: stop_signal.clone(),
+            connection_permit,
+        };
+
+        connections.spawn(async move {
+            match AssertUnwindSafe(handle_connection(stream, peer, session_id, context))
+                .catch_unwind()
+                .await
+            {
+                Ok(Err(err)) => {
+                    debug!(session_id, peer = %peer, ?err, "connection ended with transport error");
+                }
+                Ok(Ok(())) => debug!(session_id, peer = %peer, "connection closed"),
+                Err(_) => {
+                    error!(session_id, peer = %peer, "connection task panicked");
+                }
+            }
+        });
+    }
+
+    // 先停止接受连接，再等所有连接完成自己的异步会话清理；不能直接 abort，
+    // 否则已登记的房间成员和发送器会留在 RuntimeStats 中。
+    drop(listener);
+    while let Some(result) = connections.join_next().await {
+        if let Err(error) = result {
+            error!(?error, "connection task failed during shutdown");
+        }
+    }
+    // 连接退出后停止所有房间及清理计时器，再封闭官方任务登记；
+    // 包括房间已清理但结算仍在运行的旧对局。
+    // 等待期间不持有房间锁，允许已派发任务完成创建、结算及首次结束标记。
+    lifecycle::close_games(&registry).await?;
+    Ok(stats)
+}
+
+fn next_accept_retry_delay(current: Duration) -> Duration {
+    current.saturating_mul(2).min(ACCEPT_RETRY_MAX_DELAY)
+}
+
+/// 运行房间服务，在监听就绪后经同步通道报告统计句柄，供集成测试使用。
+pub async fn run_room_runtime_until_stopped_with_ready<H>(
+    config: RuntimeConfig,
+    handler: H,
+    stop_signal: StopSignal,
+    ready: SyncSender<RuntimeStats>,
+) -> anyhow::Result<RuntimeStats>
+where
+    H: GameHandler,
+{
+    let mut registry = GameRegistry::new();
+    registry.register(handler)?;
+    registry.allow_unbound_single_game_requests = true;
+    run_game_registry_runtime_until_stopped_inner(config, registry, stop_signal, Some(ready), None)
+        .await
+}
