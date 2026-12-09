@@ -1296,7 +1296,7 @@ pub(crate) async fn wait_for_stop(stop_signal: &mut watch::Receiver<bool>) {
 impl ClientCountGuard {
     fn try_new(client_count: Arc<AtomicUsize>, max_connections: usize) -> Option<Self> {
         client_count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 (count < max_connections).then(|| count + 1)
             })
             .ok()?;
