@@ -47,6 +47,7 @@ mod message_queue;
 mod outbound;
 mod rate_limit;
 mod transport;
+mod transport_diagnostics;
 use dispatch::PendingDispatch;
 use handshake::HandshakeAdmission;
 #[cfg(test)]
@@ -471,7 +472,7 @@ async fn handle_connection(
                     Ok(Some(Ok(frame))) => frame,
                     Ok(Some(Err(_error))) => {
                         #[cfg(feature = "official")]
-                        tracing::debug!(session_id, error = %_error, "p2p websocket read failed");
+                        transport_diagnostics::read_failed(session_id, _peer, &_error);
                         break;
                     }
                     Ok(None) => break,
@@ -1217,10 +1218,7 @@ async fn run_p2p_listener_inner(
                     )
                     .await
                     {
-                        #[cfg(feature = "official")]
-                        tracing::debug!(session_id, peer = %peer, error = %error, "p2p connection ended with transport error");
-                        #[cfg(not(feature = "official"))]
-                        eprintln!("p2p session {session_id} connection from {peer} failed: {error}");
+                        transport_diagnostics::connection_failed(session_id, peer, &error);
                     }
                 });
             }
@@ -1242,6 +1240,9 @@ mod limits_tests;
 #[cfg(test)]
 #[path = "runtime/tests/shutdown.rs"]
 mod shutdown_tests;
+#[cfg(all(test, feature = "official"))]
+#[path = "runtime/tests/transport_logging.rs"]
+mod transport_logging_tests;
 
 fn send_serialized<T: serde::Serialize>(sender: &Sender, payload: &T) {
     let text = serialize_payload(payload);

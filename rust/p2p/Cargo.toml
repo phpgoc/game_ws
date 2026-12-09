@@ -33,3 +33,4 @@ ws_common = { path = "../common" }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
