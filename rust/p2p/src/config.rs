@@ -83,6 +83,15 @@ fn ice_host(ip: IpAddr) -> String {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn generate_ephemeral_turn_secret() -> anyhow::Result<String> {
+    let mut secret = [0; 32];
+    rand::rng()
+        .try_fill_bytes(&mut secret)
+        .context("failed to generate ephemeral TURN secret")?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret))
+}
+
 pub(crate) fn turn_password(secret: &str, username: &str) -> anyhow::Result<String> {
     let mut mac = HmacSha1::new_from_slice(secret.as_bytes())
         .context("invalid embedded TURN shared secret")?;

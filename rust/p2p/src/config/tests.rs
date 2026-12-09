@@ -1,5 +1,30 @@
 use super::*;
 
+#[test]
+fn generated_android_turn_secret_has_256_bits_and_passes_turn_validation() {
+    let secret = generate_ephemeral_turn_secret().expect("system RNG provides an ephemeral secret");
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&secret)
+        .expect("ephemeral secret is URL-safe base64");
+    assert_eq!(decoded.len(), 32);
+    let config = P2pServiceConfig::for_lan_embedded(0, secret.clone())
+        .expect("ephemeral secret is accepted by the embedded service config");
+    config.validate().expect("ICE and TURN configuration match");
+
+    let ice = config
+        .ice_for_bound_turn(SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_TURN_PORT)))
+        .expect("bound TURN endpoint produces a valid ICE config");
+    let event = ice
+        .issue_event_at(7, 0, 1000)
+        .expect("ephemeral secret signs the advertised TURN credential");
+    let username = format!("{}:7", event.credential_expires_at);
+    let expected_password = turn_password(&config.turn.turn_secret, &username).unwrap();
+    assert_eq!(
+        event.ice_servers[1].credential.as_deref(),
+        Some(expected_password.as_str()),
+    );
+}
+
 fn service_config(port: u16) -> P2pServiceConfig {
     P2pServiceConfig {
         ice: IceServiceConfig::new(

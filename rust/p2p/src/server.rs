@@ -207,13 +207,7 @@ pub async fn run_p2p_android_runtime_until_stopped_with_ready(
     ready: SyncSender<P2pRuntimeStats>,
 ) -> anyhow::Result<P2pRuntimeStats> {
     let listener = TcpListener::bind(listen_addr).await?;
-    let secret = format!(
-        "lan-game-android-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos(),
-    );
+    let secret = crate::config::generate_ephemeral_turn_secret()?;
     let config = P2pServiceConfig::for_lan_embedded(0, secret)?;
     run_p2p_server_on_listener_until_stopped(listener, config, stop_signal.into_receiver(), ready)
         .await
