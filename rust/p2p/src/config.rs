@@ -7,6 +7,8 @@ use std::{
 use anyhow::{Context, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
+#[cfg(any(target_os = "android", test))]
+use rand::TryRngCore;
 use sha1::Sha1;
 use share_type_public::{WsP2pIceConfigEvent, WsP2pIceServer};
 
