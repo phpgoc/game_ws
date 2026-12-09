@@ -33,6 +33,16 @@ fn config(turn_addr: std::net::SocketAddr) -> P2pServiceConfig {
     }
 }
 
+fn isolated_config(last_octet: u8) -> P2pServiceConfig {
+    // 20–24 分配给取消和预绑定用例。释放后重绑的端口不能被其他用例的
+    // 127.0.0.1 出站连接或临时 listener 抢占，否则会把端口复用误判为泄漏。
+    let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, last_octet));
+    let mut result = config(std::net::SocketAddr::new(ip, 0));
+    result.turn.public_ip = ip;
+    result.turn.relay_bind_ip = ip;
+    result
+}
+
 #[tokio::test]
 async fn invalid_capacity_fails_before_starting_embedded_turn() {
     let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();

@@ -6,9 +6,10 @@ const BINDING_REQUEST: [u8; 20] = [
 
 #[tokio::test]
 async fn prepared_listener_holds_both_ports_without_starting_services_and_drop_releases_them() {
+    let config = isolated_config(22);
     let prepared = P2pServerListener::bind(
-        "127.0.0.1:0",
-        config("127.0.0.1:0".parse().unwrap()),
+        &config.turn.listen_addr.to_string(),
+        config,
         P2pRuntimeOptions::default(),
     )
     .await
@@ -45,9 +46,10 @@ async fn prepared_listener_holds_both_ports_without_starting_services_and_drop_r
 
 #[tokio::test]
 async fn cancelling_unpolled_activation_releases_prepared_sockets() {
+    let config = isolated_config(23);
     let prepared = P2pServerListener::bind(
-        "127.0.0.1:0",
-        config("127.0.0.1:0".parse().unwrap()),
+        &config.turn.listen_addr.to_string(),
+        config,
         P2pRuntimeOptions::default(),
     )
     .await
@@ -66,9 +68,10 @@ async fn cancelling_unpolled_activation_releases_prepared_sockets() {
 
 #[tokio::test]
 async fn activation_serves_the_reserved_ports_and_stop_releases_them() {
+    let config = isolated_config(24);
     let prepared = P2pServerListener::bind(
-        "127.0.0.1:0",
-        config("127.0.0.1:0".parse().unwrap()),
+        &config.turn.listen_addr.to_string(),
+        config,
         P2pRuntimeOptions::default(),
     )
     .await

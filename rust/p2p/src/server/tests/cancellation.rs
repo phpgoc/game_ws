@@ -16,19 +16,20 @@ async fn cancelling_standalone_server_releases_peer_and_live_turn_allocation() {
 }
 
 async fn assert_server_cancellation(on_listener: bool) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = isolated_config(if on_listener { 20 } else { 21 });
+    let listener = TcpListener::bind(config.turn.listen_addr).await.unwrap();
     let tcp = listener.local_addr().unwrap();
-    let reserved = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let reserved = UdpSocket::bind(config.turn.listen_addr).await.unwrap();
     let udp = reserved.local_addr().unwrap();
     drop(reserved);
-    let config = config(udp);
+    config.turn.listen_addr = udp;
     let ice = config.ice_for_bound_turn(udp).unwrap();
     let event = ice.issue_event(7, 0).unwrap();
     let credentials = &event.ice_servers[1];
     let realm = config.turn.realm.clone();
     let (_stop, signal) = watch::channel(false);
     let (ready, receiver) = std::sync::mpsc::sync_channel(1);
-    let (task, stats) = if on_listener {
+    let (mut task, stats) = if on_listener {
         let task = tokio::spawn(async move {
             run_p2p_server_on_listener_until_stopped(listener, config, signal, ready)
                 .await
@@ -53,7 +54,10 @@ async fn assert_server_cancellation(on_listener: bool) {
             if let Ok(peer) = connect_async(format!("ws://{tcp}")).await {
                 break peer;
             }
-            assert!(!task.is_finished(), "P2P service must finish startup");
+            if task.is_finished() {
+                let result = (&mut task).await;
+                panic!("P2P service stopped during startup: {result:?}");
+            }
             tokio::task::yield_now().await;
         }
     })
