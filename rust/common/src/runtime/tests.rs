@@ -20,6 +20,8 @@ use super::{
     session_sender_channel, tests::TestHandler,
 };
 
+#[path = "tests/authorization_capacity.rs"]
+mod authorization_capacity;
 #[path = "tests/cleanup.rs"]
 mod cleanup;
 #[path = "tests/configuration.rs"]

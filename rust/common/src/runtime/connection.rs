@@ -304,12 +304,18 @@ pub(super) async fn handle_connection(
                 };
                 let join_authorization = if valid_join {
                     let join = parsed_join.as_ref().expect("membership join parsed");
-                    // 授权 future 不借用 handler；数据库/缓存查询期间释放全服处理器锁。
-                    let authorization = slot.handler.lock().await.authorize_join(join);
                     Some(
-                        tokio::time::timeout(authorization_timeout, authorization)
-                            .await
-                            .context("JOIN authorization timed out")?,
+                        authorization::run(
+                            &registry.authorization_slots,
+                            authorization_timeout,
+                            "JOIN",
+                            async {
+                                // 取得名额后再构造查询；查询期间释放处理器锁。
+                                let authorization = slot.handler.lock().await.authorize_join(join);
+                                authorization.await
+                            },
+                        )
+                        .await?,
                     )
                 } else {
                     None
@@ -328,14 +334,20 @@ pub(super) async fn handle_connection(
                         .await
                         .official_start_identity(session_id);
                     Some(if let Some(identity) = identity {
-                        let authorization = slot
-                            .handler
-                            .lock()
-                            .await
-                            .refresh_start_membership(identity.clone());
-                        let authorized = tokio::time::timeout(authorization_timeout, authorization)
-                            .await
-                            .context("START authorization timed out")?;
+                        let authorized = authorization::run(
+                            &registry.authorization_slots,
+                            authorization_timeout,
+                            "START",
+                            async {
+                                let authorization = slot
+                                    .handler
+                                    .lock()
+                                    .await
+                                    .refresh_start_membership(identity.clone());
+                                authorization.await
+                            },
+                        )
+                        .await?;
                         Some((identity, authorized))
                     } else {
                         None

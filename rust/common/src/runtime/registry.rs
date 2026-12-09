@@ -14,6 +14,7 @@ pub struct GameRegistry {
     pub(super) allow_unbound_single_game_requests: bool,
     pub(super) inbound_budget: Arc<Semaphore>,
     pub(super) outbound_budget: Arc<Semaphore>,
+    pub(super) authorization_slots: Arc<Semaphore>,
 }
 
 impl Default for GameRegistry {
@@ -24,6 +25,7 @@ impl Default for GameRegistry {
             allow_unbound_single_game_requests: false,
             inbound_budget: inbound_queue::runtime_budget(),
             outbound_budget: message_queue::runtime_budget(),
+            authorization_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_AUTHORIZATIONS)),
         }
     }
 }

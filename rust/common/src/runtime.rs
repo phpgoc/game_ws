@@ -34,6 +34,7 @@ use crate::{
 };
 
 const MAX_CONNECTIONS: usize = 4_096;
+const MAX_CONCURRENT_AUTHORIZATIONS: usize = 64;
 const OUTBOUND_QUEUE_CAPACITY: usize = 256;
 const MAX_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
 const INBOUND_QUEUE_CAPACITY: usize = 32;
@@ -46,6 +47,7 @@ const ACCEPT_RETRY_MIN_DELAY: Duration = Duration::from_millis(100);
 const ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+mod authorization;
 mod delivery;
 mod diagnostics;
 mod heartbeat;
