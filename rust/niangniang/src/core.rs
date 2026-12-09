@@ -90,7 +90,7 @@ pub(crate) fn next_seat(
     (partner.unwrap_or(next), true)
 }
 
-fn terminal_tribute(player_count: usize, order: &[usize]) -> Option<i32> {
+pub(crate) fn terminal_tribute(player_count: usize, order: &[usize]) -> Option<i32> {
     let [first, second, ..] = order else {
         return None;
     };

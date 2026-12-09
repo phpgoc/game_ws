@@ -144,3 +144,61 @@ fn wind_skips_the_next_finished_teammate_before_reaching_the_last_short_hand() {
     assert!(r.apply_turn(0, action));
     assert!(r.passed.is_empty());
 }
+
+#[test]
+fn six_player_fourth_place_can_be_conceded_to_guarantee_the_allied_fifth() {
+    let mut r = residual_room([&[], &[], &[13, 8, 8], &[], &[3, 4], &[9]], 2);
+    r.finished = vec![0, 1, 3];
+    r.level = 14;
+    r.levels = [14, 7];
+    finished_owner(&mut r, 3, 6, &[4, 5]);
+    // 让 5 位第四后，剩下的 2、4 都是本队，第五名必属本队。
+    assert_eq!(r.choose(2, true), NiangniangAction::Pass);
+    assert!(r.apply_turn(2, NiangniangAction::Pass));
+    assert_eq!(r.current, 5);
+    let last = r.players[5].hand.clone();
+    assert!(r.apply_turn(5, NiangniangAction::Play { cards: last }));
+    assert!(
+        r.result.is_none(),
+        "第四名尚不能直接结算六人分队头两名的局面"
+    );
+    assert_eq!(r.current, 2);
+    assert!(r.apply_turn(2, NiangniangAction::Pass));
+    assert!(r.apply_turn(4, NiangniangAction::Pass));
+    assert!(r.last.is_none());
+    let pair = r.choose(2, true);
+    assert_eq!(normalized(pair.clone()), Some((8, 2)));
+    assert!(r.apply_turn(2, pair));
+    assert!(r.apply_turn(4, NiangniangAction::Pass));
+    let king = r.choose(2, true);
+    assert!(r.apply_turn(2, king));
+    assert_eq!(r.result.as_ref().unwrap().tribute_count, 1);
+    assert_eq!(r.winner, Some(0));
+}
+
+#[test]
+fn four_player_second_place_records_two_tributes_and_only_the_dealer_passes_a() {
+    for dealer in [0, 1] {
+        let mut r = residual_room([&[], &[3, 4], &[8, 8], &[5]], 2);
+        r.level = 14;
+        r.dealer = dealer;
+        let action = r.choose(2, true);
+        assert_eq!(normalized(action.clone()), Some((8, 2)));
+        assert!(r.apply_turn(2, action));
+        let result = r.result.as_ref().unwrap();
+        assert_eq!(result.tribute_count, 2);
+        assert_eq!(result.dealer_won, dealer == 0);
+        assert_eq!(r.winner, (dealer == 0).then_some(0));
+    }
+}
+
+#[test]
+fn six_player_third_teammate_finishes_to_lock_three_tributes() {
+    let mut r = residual_room([&[], &[3, 4], &[], &[5, 6], &[8, 8], &[9]], 4);
+    let action = r.choose(4, true);
+    assert_eq!(normalized(action.clone()), Some((8, 2)));
+    assert!(r.apply_turn(4, action));
+    let result = r.result.unwrap();
+    assert_eq!(result.finish_order, [0, 2, 4]);
+    assert_eq!(result.tribute_count, 3);
+}
