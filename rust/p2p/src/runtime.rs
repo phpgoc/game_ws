@@ -773,6 +773,22 @@ async fn join_room<'a>(
             )]
             .into();
         }
+        let pairing_id = if rooms
+            .get(&key)
+            .is_some_and(|room| room.peers.iter().any(Option::is_some))
+        {
+            let Some(next) = next_pairing_id.checked_add(1) else {
+                return vec![response_delivery(
+                    sender,
+                    P2pRoutes::JOIN as i32,
+                    WsResponseCode::NO_PERMISSION,
+                )]
+                .into();
+            };
+            Some((next, next.to_string()))
+        } else {
+            None
+        };
         let room = rooms.entry(key.clone()).or_insert_with(Room::new);
         let Some(position) = room.peers.iter().position(Option::is_none) else {
             return vec![response_delivery(
@@ -795,8 +811,9 @@ async fn join_room<'a>(
         });
         let room_is_full = room.peers.iter().all(Option::is_some);
         if room_is_full {
-            *next_pairing_id = next_pairing_id.wrapping_add(1);
-            room.pairing_id = Some(next_pairing_id.to_string());
+            let (next, pairing_id) = pairing_id.expect("a second room member needs a pairing ID");
+            *next_pairing_id = next;
+            room.pairing_id = Some(pairing_id);
         }
         let ice_targets = if room_is_full {
             room.peers

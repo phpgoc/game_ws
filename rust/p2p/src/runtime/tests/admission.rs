@@ -44,6 +44,44 @@ async fn repeated_join_is_rejected_without_starting_permission_lookup() {
 }
 
 #[tokio::test]
+async fn pairing_id_exhaustion_rejects_the_second_join_without_mutating_the_room() {
+    let (stop, stats, address, task) = start(P2pRuntimeOptions::default()).await;
+    let url = format!("ws://{address}");
+    let (mut first, _) = connect_async(&url).await.unwrap();
+    let (mut second, _) = connect_async(&url).await.unwrap();
+
+    join(&mut first, "first").await;
+    joined(&mut first).await;
+    stats.state.lock().await.next_pairing_id = u64::MAX;
+
+    join(&mut second, "second").await;
+    let rejected = receive(&mut second, |value| {
+        value["route"] == P2pRoutes::JOIN as i32
+    })
+    .await;
+    assert_eq!(rejected["code"], WsResponseCode::NO_PERMISSION as i32);
+    {
+        let state = stats.state.lock().await;
+        assert_eq!(state.memberships.len(), 1);
+        assert_eq!(state.rooms.len(), 1);
+        let room = state.rooms.values().next().unwrap();
+        assert_eq!(room.peers.iter().flatten().count(), 1);
+        assert_eq!(room.pairing_id, None);
+    }
+
+    stats.state.lock().await.next_pairing_id = 0;
+    join(&mut second, "second").await;
+    joined(&mut second).await;
+    let peer_state = receive(&mut first, |value| {
+        value["code"] == P2pWsCode::PEER_STATE as i32
+    })
+    .await;
+    assert_eq!(peer_state["data"]["pairing_id"], "1");
+    assert_eq!(stats.state.lock().await.memberships.len(), 2);
+    finish(stop, task).await;
+}
+
+#[tokio::test]
 async fn full_room_is_rejected_without_permission_lookup_and_allows_retry() {
     let (options, calls, dropped) = counted_permission();
     let (stop, stats, address, task) = start(options).await;
