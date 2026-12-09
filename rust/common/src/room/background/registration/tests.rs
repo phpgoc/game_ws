@@ -62,7 +62,7 @@ async fn rejected_and_unpolled_tasks_release_their_index_without_reading_the_old
             }
             room.close_runtime_tasks()
         };
-        assert_eq!(failures, 0);
+        assert!(failures.is_empty());
         assert_eq!(crate::official::drain_official_tasks(tasks).await, 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(!registry.lock().unwrap().contains_key("room"));
