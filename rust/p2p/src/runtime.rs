@@ -37,6 +37,7 @@ use crate::config::IceServiceConfig;
 #[cfg(test)]
 use tokio::sync::mpsc;
 
+mod diagnostics;
 mod dispatch;
 #[cfg(test)]
 #[path = "runtime/tests/dispatch_ordering.rs"]
@@ -51,6 +52,7 @@ mod outbound;
 mod rate_limit;
 mod transport;
 mod transport_diagnostics;
+use diagnostics::ConnectionFrameDiagnostics;
 use dispatch::PendingDispatch;
 use handshake::HandshakeAdmission;
 #[cfg(test)]
@@ -525,18 +527,13 @@ async fn handle_connection(
         writer,
         heartbeat,
     };
+    let mut frame_diagnostics = ConnectionFrameDiagnostics::new(session_id, _peer);
     let request_loop = async {
         while let Some(QueuedMessage { message, _budget }) = incoming.recv().await {
             let text = match message {
                 Message::Text(text) => text,
                 Message::Binary(_) => {
-                    #[cfg(feature = "official")]
-                    tracing::warn!(
-                        target: "lan_game_security",
-                        session_id,
-                        peer = %_peer,
-                        "binary P2P websocket frame rejected"
-                    );
+                    frame_diagnostics.record("binary");
                     continue;
                 }
                 _ => continue,
@@ -544,13 +541,7 @@ async fn handle_connection(
             let request = match serde_json::from_str::<WsRequest<Value>>(&text) {
                 Ok(request) => request,
                 Err(_) => {
-                    #[cfg(feature = "official")]
-                    tracing::warn!(
-                        target: "lan_game_security",
-                        session_id,
-                        peer = %_peer,
-                        "invalid P2P websocket payload rejected"
-                    );
+                    frame_diagnostics.record("json");
                     send_serialized(
                         &sender,
                         &WsWithoutDataResponse {
@@ -598,6 +589,7 @@ async fn handle_connection(
     // 读取任务已结束，先释放已取消的排队请求及共享预算，再等待退房锁。
     drop(incoming);
     deliver(leave_room(&state, session_id).await);
+    frame_diagnostics.finish();
     #[cfg(feature = "official")]
     tracing::debug!(session_id, peer = %_peer, "p2p websocket disconnected");
     match outcome {
