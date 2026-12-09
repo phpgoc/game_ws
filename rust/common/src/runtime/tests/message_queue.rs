@@ -9,6 +9,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "message_queue/serialization.rs"]
+mod serialization;
 #[path = "message_queue/shared.rs"]
 mod shared;
 #[path = "message_queue/websocket.rs"]

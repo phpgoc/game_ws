@@ -6,6 +6,8 @@
 - `runtime/handler.rs`：处理器接口、游戏编号声明、AI 能力和准入回调。
 - `runtime/registry.rs`：建立游戏编号与处理器、房间服务的映射；注册冲突先校验后写入。
 - `runtime/connection.rs`：WebSocket 握手、请求队列、限流、JOIN 绑定和连接任务清理。
+- `runtime/delivery.rs`：通用请求与游戏后台事件共用的发送入口，按接收者隔离背压。
+- `runtime/message_queue/serialization.rs`：JSON 编码前预留字节预算，额度随消息保留到写入完成。
 - `runtime/server.rs`：统一监听入口、连接监督和正常停服。
 - `room/join.rs`：入房、座位恢复和成员快照。
 - `room/requests.rs`：公共路由、设置、退出、解散等请求。

@@ -4,6 +4,9 @@ use super::SessionSendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
+mod serialization;
+pub(super) use serialization::SendSerializedError;
+
 const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -22,6 +25,40 @@ pub(super) struct QueuedMessage {
 }
 
 impl Sender {
+    /// 逐步预留编码字节，避免先创建不受预算约束的完整 JSON。
+    pub(super) fn send_serialized<T: serde::Serialize>(
+        &self,
+        payload: &T,
+    ) -> Result<(), SendSerializedError> {
+        if *self.disconnect.borrow() || self.tx.is_closed() {
+            return Err(SendSerializedError::Queue(
+                self.reject(SessionSendError::Closed),
+            ));
+        }
+        let slot = self.tx.try_reserve().map_err(|error| {
+            SendSerializedError::Queue(self.reject(match error {
+                mpsc::error::TrySendError::Full(_) => SessionSendError::Full,
+                mpsc::error::TrySendError::Closed(_) => SessionSendError::Closed,
+            }))
+        })?;
+        let mut encoded = serialization::BudgetedJson::new(self)
+            .map_err(|error| SendSerializedError::Queue(self.reject(error)))?;
+        if let Err(error) = serde_json::to_writer(&mut encoded, payload) {
+            return Err(match encoded.rejection() {
+                Some(error) => SendSerializedError::Queue(self.reject(error)),
+                None => SendSerializedError::Json(error),
+            });
+        }
+        // 编码过程中网络写任务可能已退出，不能把消息继续交给失效连接。
+        if *self.disconnect.borrow() || self.tx.is_closed() {
+            return Err(SendSerializedError::Queue(
+                self.reject(SessionSendError::Closed),
+            ));
+        }
+        slot.send(encoded.into_message());
+        Ok(())
+    }
+
     pub(super) fn send(&self, message: Message) -> Result<(), SessionSendError> {
         if *self.disconnect.borrow() {
             return Err(SessionSendError::Closed);

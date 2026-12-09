@@ -68,17 +68,8 @@ fn is_paused(state: &DominoesRoundState) -> bool {
 }
 
 async fn send_dispatch(dispatch: Dispatch, senders: &SessionSenders) {
-    let mut encoded = Vec::with_capacity(dispatch.messages.len());
-    for delivery in dispatch.messages {
-        if let Ok(frame) = ws_common::to_text_message(&delivery.payload) {
-            encoded.push((delivery.recipient, frame));
-        }
-    }
-    let senders = senders.lock().await;
-    for (recipient, frame) in encoded {
-        if let Some(sender) = senders.get(&recipient) {
-            let _ = sender.send(frame);
-        }
+    if let Err(error) = ws_common::deliver_dispatch(dispatch, senders).await {
+        ws_common::tracing::warn!(?error, "game event delivery failed");
     }
 }
 

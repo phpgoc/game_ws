@@ -70,15 +70,11 @@ impl GameLoopGuard {
                 let current = room.rooms.get(&key).is_some_and(|entry| {
                     identity.ptr_eq(&Arc::downgrade(&entry.game_loop_identity))
                 });
-                if current && let Some(dispatch) = room.retire_room(&key, true, None) {
-                    let senders = senders.lock().await;
-                    for delivery in dispatch.messages {
-                        if let Some(sender) = senders.get(&delivery.recipient)
-                            && let Ok(frame) = crate::to_text_message(&delivery.payload)
-                        {
-                            let _ = sender.send(frame);
-                        }
-                    }
+                if current
+                    && let Some(dispatch) = room.retire_room(&key, true, None)
+                    && let Err(error) = crate::deliver_dispatch(dispatch, &senders).await
+                {
+                    tracing::warn!(?error, "failed to deliver game loop retirement");
                 }
                 return Err(anyhow::anyhow!(
                     "game loop panicked for room {}: {reason}",

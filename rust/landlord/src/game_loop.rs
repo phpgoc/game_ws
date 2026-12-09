@@ -765,17 +765,10 @@ fn player_name(state: &LandlordLoopState, position: usize) -> String {
 
 /// Send a dispatch to all recipients via session senders.
 async fn send_dispatch(dispatch: Vec<Delivery>, senders: &SessionSenders) {
-    let mut encoded = Vec::with_capacity(dispatch.len());
-    for delivery in dispatch {
-        if let Ok(frame) = ws_common::to_text_message(&delivery.payload) {
-            encoded.push((delivery.recipient, frame));
-        }
-    }
-    let senders = senders.lock().await;
-    for (recipient, frame) in encoded {
-        if let Some(tx) = senders.get(&recipient) {
-            let _ = tx.send(frame);
-        }
+    if let Err(error) =
+        ws_common::deliver_dispatch(ws_common::Dispatch { messages: dispatch }, senders).await
+    {
+        ws_common::tracing::warn!(?error, "game event delivery failed");
     }
 }
 

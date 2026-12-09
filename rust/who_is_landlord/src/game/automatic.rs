@@ -158,16 +158,8 @@ async fn apply_prepared(
 }
 
 async fn deliver(senders: &SessionSenders, dispatch: Dispatch) {
-    if dispatch.messages.is_empty() {
-        return;
-    }
-    let senders = senders.lock().await;
-    for delivery in dispatch.messages {
-        if let Some(sender) = senders.get(&delivery.recipient)
-            && let Ok(frame) = ws_common::to_text_message(&delivery.payload)
-        {
-            let _ = sender.send(frame);
-        }
+    if let Err(error) = ws_common::deliver_dispatch(dispatch, senders).await {
+        ws_common::tracing::warn!(?error, "game event delivery failed");
     }
 }
 

@@ -20,7 +20,6 @@ use tokio::sync::Mutex;
 use ws_common::{
     ClientRequest, CommonGameState, Delivery, Dispatch, GameHandler, GameState, OutboundPayload,
     RequestResponse, RoomIdentity, RoomService, SessionId, SessionSenders, SharedGameState,
-    to_text_message,
 };
 
 use crate::{
@@ -190,18 +189,8 @@ fn apply_action(
 }
 
 async fn deliver_dispatch(dispatch: Dispatch, senders: &SessionSenders) {
-    let mut frames = Vec::with_capacity(dispatch.messages.len());
-    for message in dispatch.messages {
-        if let Ok(frame) = to_text_message(&message.payload) {
-            frames.push((message.recipient, frame));
-        }
-    }
-
-    let senders = senders.lock().await;
-    for (recipient, frame) in frames {
-        if let Some(tx) = senders.get(&recipient) {
-            let _ = tx.send(frame);
-        }
+    if let Err(error) = ws_common::deliver_dispatch(dispatch, senders).await {
+        ws_common::tracing::warn!(?error, "game event delivery failed");
     }
 }
 

@@ -70,15 +70,8 @@ impl ActiveRoom {
             visit(service, round, status, &mut dispatch)
         })?;
         // 房间和成员锁已释放，服务锁保证状态更新和消息入队的顺序。
-        if !dispatch.messages.is_empty() {
-            let senders = self.senders.lock().await;
-            for delivery in dispatch.messages {
-                if let Some(sender) = senders.get(&delivery.recipient)
-                    && let Ok(frame) = ws_common::to_text_message(&delivery.payload)
-                {
-                    let _ = sender.send(frame);
-                }
-            }
+        if let Err(error) = ws_common::deliver_dispatch(dispatch, &self.senders).await {
+            ws_common::tracing::warn!(?error, "game event delivery failed");
         }
         drop(service);
         Some(result)

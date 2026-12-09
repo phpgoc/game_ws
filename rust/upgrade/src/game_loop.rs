@@ -7,7 +7,6 @@ use share_type_public::{
 use tokio::sync::Mutex;
 use ws_common::{
     Delivery, Dispatch, GameState, OutboundPayload, RoomService, SessionId, SessionSenders,
-    to_text_message,
 };
 
 use crate::{
@@ -238,17 +237,8 @@ fn push_private<T: serde::Serialize>(
 }
 
 async fn deliver(dispatch: Dispatch, senders: &SessionSenders) {
-    if dispatch.messages.is_empty() {
-        return;
-    }
-    let senders = senders.lock().await;
-    for delivery in dispatch.messages {
-        let Some(sender) = senders.get(&delivery.recipient) else {
-            continue;
-        };
-        if let Ok(frame) = to_text_message(&delivery.payload) {
-            let _ = sender.send(frame);
-        }
+    if let Err(error) = ws_common::deliver_dispatch(dispatch, senders).await {
+        ws_common::tracing::warn!(?error, "game event delivery failed");
     }
 }
 

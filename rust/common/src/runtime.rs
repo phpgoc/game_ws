@@ -30,7 +30,7 @@ use tracing::{debug, error, warn};
 
 use crate::{
     ClientRequest, Dispatch, OfficialStartIdentity, OutboundPayload, RequestResponse, RoomService,
-    SessionId, SettingsBuilderResult, from_message, room::RoomCleanupToken, to_text_message,
+    SessionId, SettingsBuilderResult, from_message, room::RoomCleanupToken,
 };
 
 const MAX_CONNECTIONS: usize = 4_096;
@@ -46,6 +46,7 @@ const ACCEPT_RETRY_MIN_DELAY: Duration = Duration::from_millis(100);
 const ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+mod delivery;
 mod diagnostics;
 mod heartbeat;
 mod inbound_queue;
@@ -55,6 +56,8 @@ mod message_queue;
 mod outbound;
 mod shutdown;
 mod transport;
+pub use delivery::deliver_dispatch;
+use delivery::deliver_dispatch as deliver;
 pub use listener::GameRegistryListener;
 use outbound::write_messages;
 pub use shutdown::RuntimeShutdownSignal;
@@ -228,23 +231,6 @@ pub type SessionSenders = Arc<Mutex<HashMap<SessionId, SessionSender>>>;
 #[derive(Clone)]
 pub struct StopSignal {
     rx: watch::Receiver<bool>,
-}
-
-async fn deliver(dispatch: Dispatch, senders: &SessionSenders) -> anyhow::Result<()> {
-    let mut encoded = Vec::with_capacity(dispatch.messages.len());
-    for message in dispatch.messages {
-        encoded.push((message.recipient, to_text_message(&message.payload)?));
-    }
-
-    let senders = senders.lock().await;
-    for (recipient, frame) in encoded {
-        if let Some(tx) = senders.get(&recipient)
-            && let Err(err) = tx.send(frame)
-        {
-            warn!(recipient, ?err, "outbound queue rejected frame");
-        }
-    }
-    Ok(())
 }
 
 fn cleanup_abandoned_room_after(
