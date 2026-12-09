@@ -10,7 +10,7 @@
 
 ## 运行
 
-公开服务统一运行 `cargo run -p ws_server -- --host 0.0.0.0 --port 9003`，
+公开服务统一运行 `cargo run -p ws_official_server --bin official_server -- --host 0.0.0.0 --port 9001`，
 客户端 JOIN 携带 `GameId::NIANGNIANG`（13）。官方部署使用主仓库的统一 `official`
 服务。游戏 crate 只提供规则与 handler，不再提供独立可执行服务。
 
@@ -18,7 +18,7 @@
 
 官方仅在整场结束后记录一次胜负；非官方服务器不连接账户、会员或统计服务。断线保留原座位并自动出牌，返回原房间可重连。主动离开中止整场，避免中途替换队友改变比赛身份。
 
-Tauri 单游戏包可使用 --server niangniang，全部游戏包也包含本玩法。独立 Android 服务包装使用 -Pgame=niangniang，JNI 特性 niangniang；每个包只开启一个游戏。实际系统签名和商店发布使用项目现有流程。
+Android 官方游戏服务包装使用 `-Pgame=official_server`，JNI 特性为 `official_server`，统一承载七款官方游戏。实际系统签名和商店发布使用项目现有流程。
 
 ## 验证
 

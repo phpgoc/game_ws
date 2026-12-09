@@ -55,24 +55,24 @@ deps-macos 保留为 deps server 的 macOS 兼容入口。
 
 | 命令 | 目标 | 默认输出，相对 build_script/output/ |
 | --- | --- | --- |
-| python3 build_script/build.py server | Linux x86_64 musl | ws_server、p2p |
-| python3 build_script/build.py server linux-x86_64 | 同上 | ws_server、p2p |
-| python3 build_script/build.py server linux-arm64 | Linux ARM64 musl | linux-arm64/ws_server、linux-arm64/p2p |
-| py -3 build_script/build.py server windows | Windows x86_64 MSVC，限 Windows 宿主 | windows-x86_64/ws_server.exe、windows-x86_64/p2p.exe |
+| python3 build_script/build.py server | Linux x86_64 musl | official_server、ws_server、p2p |
+| python3 build_script/build.py server linux-x86_64 | 同上 | official_server、ws_server、p2p |
+| python3 build_script/build.py server linux-arm64 | Linux ARM64 musl | linux-arm64/ 下的三个服务 |
+| py -3 build_script/build.py server windows | Windows x86_64 MSVC，限 Windows 宿主 | windows-x86_64/ 下的三个 .exe |
 | python3 build_script/build.py server all | 两种 Linux 架构；Windows 宿主另含 Windows | 对应各目标目录 |
-| python3 build_script/build.py android tractor | 单游戏双 ABI debug APK | android/tractor.apk |
-| python3 build_script/build.py android all | 七种服务各生成一个 APK | android/<游戏>.apk |
+| python3 build_script/build.py android official_server | 官方游戏服务双 ABI debug APK | android/official_server.apk |
+| python3 build_script/build.py android all | 三类服务各生成一个 APK | android/<游戏>.apk |
 
 Linux 的 x86_64、ARM64 分别是 x86_64-unknown-linux-musl、aarch64-unknown-linux-musl，
 不是 32 位 x86 或 ARMv7。Linux/macOS/Windows 都可用 Zig 构建两种 Linux 架构；
 已配置 musl linker 时优先复用 linker。Linux native musl 和 Windows MSVC 使用静态 CRT。
 Windows 目标只支持在 Windows 上编译，不提供 Windows 交叉编译入口，也不生成 macOS server。
 
-Android 目标支持 landlord、shenyang_mahjong、holdem、tractor、upgrade、dominoes、p2p，
+Android 目标支持 official_server、ws_server、p2p，
 每个 APK 只包含一个服务；默认同时打包 arm64-v8a 和 x86_64：
 
 ~~~sh
-python3 build_script/build.py android tractor --abis arm64-v8a
+python3 build_script/build.py android official_server --abis arm64-v8a
 python3 build_script/build.py android all --release
 ~~~
 
@@ -80,7 +80,7 @@ release 未配置签名时归档为 <游戏>-release-unsigned.apk，需要自行
 debug APK 使用本机 debug key，可直接测试。Gradle 输出逐个归档，避免被下一个游戏覆盖。
 
 OUTPUT_DIR 可改输出根目录，BUILD_DIR 可改 Cargo 缓存目录；两个目录必须独立，不能指向源码根或其祖先。
-缓存按平台隔离。原生 WS/P2P 两个服务全部成功后才替换该目标旧产物；Android 每完成一个游戏立即归档，
+缓存按平台隔离。原生 官方、非官方、P2P 三个服务全部成功后才替换该目标旧产物；Android 每完成一个游戏立即归档，
 后续失败不删除已成功归档的 APK。所有构建均显式关闭默认 feature，不启用私有 official 或 AI。
 
 ## Docker
@@ -94,7 +94,7 @@ python3 build_script/build.py docker android --game all
 
 Docker 使用 Linux 容器，宿主只需 Python 3.11+ 和 Docker；也可直接调用对应 Dockerfile。
 Windows server 始终使用 Windows 本机工具链，旧 Windows MinGW Docker 入口已移除。
-官方 release 继续只发布 Linux x86_64 的 ws_server 和 p2p，其余目标的构建支持不改变发布范围。
+官方 release 继续只发布 Linux x86_64 的 official_server、ws_server 和 p2p，其余目标的构建支持不改变发布范围。
 
 Windows 首次运行需要允许防火墙放行所用 TCP 端口；P2P 的 TURN 还使用 UDP 3478 和
 UDP 49160–49200。公网部署仍需配置对应路由器端口映射。

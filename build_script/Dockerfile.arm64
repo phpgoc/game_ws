@@ -17,11 +17,12 @@ RUN cargo build \
         --release \
         --target aarch64-unknown-linux-musl \
         --manifest-path Cargo.toml \
+        -p ws_official_server \
         -p ws_server \
         -p p2p \
         --no-default-features \
     && mkdir -p /artifact \
-    && for service in ws_server p2p; do \
+    && for service in official_server ws_server p2p; do \
         install -m 0755 \
             "target/aarch64-unknown-linux-musl/release/${service}" \
             "/artifact/${service}"; \

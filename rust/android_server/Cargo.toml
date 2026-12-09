@@ -9,22 +9,15 @@ name = "ws_server"
 crate-type = ["cdylib"]
 
 [features]
-default = []
-landlord = ["dep:landlord"]
-shenyang_mahjong = ["dep:shenyang_mahjong"]
-holdem = ["dep:holdem"]
-tractor = ["dep:tractor"]
-upgrade = ["dep:upgrade"]
+default = ["official_server"]
+official_server = ["dep:ws_official_server"]
+ws_server = ["dep:ws_server"]
 p2p = ["dep:p2p"]
-dominoes = ["dep:dominoes"]
 
 [dependencies]
-holdem = { path = "../holdem", optional = true, default-features = false }
-landlord = { path = "../landlord", optional = true, default-features = false }
+anyhow = "1"
+ws_official_server = { path = "../official_server", optional = true, default-features = false }
+ws_server = { path = "../server", optional = true, default-features = false }
 p2p = { path = "../p2p", optional = true, default-features = false }
-shenyang_mahjong = { path = "../shenyang_mahjong", optional = true, default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread"] }
-tractor = { path = "../tractor", optional = true, default-features = false }
-upgrade = { path = "../upgrade", optional = true, default-features = false }
-dominoes = { path = "../dominoes", optional = true, default-features = false }
 ws_common = { path = "../common" }

@@ -26,8 +26,11 @@ use ws_common::{
 use crate::{
     game_setting::build_holdem_settings,
     game_state::{HoldemGameState, HoldemStateHandle},
-    poker_variant::{STANDARD_TEXAS, accepts_poker_game_id, variant_for_game_id},
+    poker_variant::{STANDARD_TEXAS, variant_for_game_id},
 };
+
+#[cfg(test)]
+use crate::poker_variant::accepts_poker_game_id;
 
 pub struct HoldemGameHandler {
     states: StateRegistry,

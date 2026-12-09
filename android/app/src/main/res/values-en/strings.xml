@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">LAN Game WS Server</string>
+    <string name="game_official">Official games</string>
+    <string name="game_unofficial">Unofficial games</string>
+    <string name="title_official_ws_service">Official games WS service</string>
+    <string name="title_unofficial_ws_service">Unofficial games WS service</string>
     <string name="game_landlord">Landlord</string>
     <string name="game_shenyang_mahjong">Shenyang Mahjong</string>
     <string name="game_holdem">Hold\'em Collection</string>

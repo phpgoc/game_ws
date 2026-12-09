@@ -33,8 +33,8 @@ class HostTests(unittest.TestCase):
 
 class BuildTests(HostTests):
     def test_cli_requires_android_game_and_rejects_unknown_inputs(self):
-        for arguments in (['android'], ['server', 'macos'], ['android', 'tractor', '--abis', 'bad'],
-                          ['android', 'tractor', '--abis', 'x86_64,x86_64'], ['docker', 'windows']):
+        for arguments in (['android'], ['server', 'macos'], ['android', 'official_server', '--abis', 'bad'],
+                          ['android', 'official_server', '--abis', 'x86_64,x86_64'], ['docker', 'windows']):
             with self.subTest(arguments=arguments), contextlib.redirect_stderr(io.StringIO()):
                 with patch.object(build, 'run') as run, self.assertRaises(SystemExit) as error:
                     build.main(arguments)
@@ -108,7 +108,7 @@ class BuildTests(HostTests):
     def test_android_failure_preserves_archive_and_rejects_stale_apk(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            previous = root / 'build_script/output/android/tractor.apk'
+            previous = root / 'build_script/output/android/official_server.apk'
             previous.parent.mkdir(parents=True)
             previous.write_text('old')
             stale = root / 'android/app/build/outputs/apk/debug/app-debug.apk'
@@ -116,7 +116,7 @@ class BuildTests(HostTests):
             stale.write_text('other game')
             with patch.object(build, 'ROOT', root), patch.object(build, 'public_prepare'), patch.object(build.shutil, 'which', return_value='cargo'), patch.object(build, 'run'), patch.dict(os.environ, {}, clear=True):
                 with self.assertRaisesRegex(ValueError, 'Expected one'):
-                    build.android('tractor')
+                    build.android('official_server')
             self.assertEqual(previous.read_text(), 'old')
 
     def test_android_unsigned_release_has_explicit_name(self):
@@ -129,8 +129,8 @@ class BuildTests(HostTests):
                 artifact.parent.mkdir(parents=True)
                 artifact.write_text('release')
             with patch.object(build, 'ROOT', root), patch.object(build, 'public_prepare'), patch.object(build.shutil, 'which', return_value='cargo'), patch.object(build, 'run', side_effect=compile), patch.dict(os.environ, {}, clear=True):
-                build.android('tractor', ('arm64-v8a',), True)
-            self.assertEqual((root / 'build_script/output/android/tractor-release-unsigned.apk').read_text(), 'release')
+                build.android('official_server', ('arm64-v8a',), True)
+            self.assertEqual((root / 'build_script/output/android/official_server-release-unsigned.apk').read_text(), 'release')
 
     def test_docker_arm_and_android_export_expected_files(self):
         for target in ('linux-arm64', 'android'):
@@ -138,11 +138,11 @@ class BuildTests(HostTests):
                 root = Path(folder)
                 def compile(command, **kwargs):
                     directory = Path(command[command.index('--output') + 1].split('dest=', 1)[1])
-                    for name in ('tractor.apk',) if target == 'android' else build.SERVICES:
+                    for name in ('official_server.apk',) if target == 'android' else build.SERVICES:
                         (directory / name).write_text(name)
                 with patch.object(build, 'ROOT', root), patch.object(build, 'run', side_effect=compile), patch.dict(os.environ, {}, clear=True):
-                    build.docker(target, 'tractor')
-                self.assertTrue((root / 'build_script/output' / target / ('tractor.apk' if target == 'android' else 'ws_server')).is_file())
+                    build.docker(target, 'official_server')
+                self.assertTrue((root / 'build_script/output' / target / ('official_server.apk' if target == 'android' else 'ws_server')).is_file())
 
     def test_android_sdk_is_reused_from_gradle_properties(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -13,11 +13,17 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVICES = ('ws_server', 'p2p')
+SERVICES = ('official_server', 'ws_server', 'p2p')
+SERVICE_MANIFESTS = {
+    'official_server': 'rust/official_server/Cargo.toml',
+    'ws_server': 'rust/server/Cargo.toml',
+    'p2p': 'rust/p2p/Cargo.toml',
+}
+SERVICE_PACKAGES = {'official_server': 'ws_official_server', 'ws_server': 'ws_server', 'p2p': 'p2p'}
 TARGET = 'x86_64-unknown-linux-musl'
 TARGETS = {'linux-x86_64': TARGET, 'linux-arm64': 'aarch64-unknown-linux-musl',
            'windows': 'x86_64-pc-windows-msvc'}
-GAMES = ('landlord', 'shenyang_mahjong', 'holdem', 'tractor', 'upgrade', 'dominoes', 'p2p')
+GAMES = SERVICES
 ABIS = ('arm64-v8a', 'x86_64')
 
 
@@ -89,10 +95,10 @@ def server(target='linux-x86_64'):
     with tempfile.TemporaryDirectory(prefix='.ws-build-', dir=output) as temporary:
         stage = Path(temporary)
         for service in SERVICES:
-            manifest = ROOT / ('rust/server/Cargo.toml' if service == 'ws_server' else 'rust/p2p/Cargo.toml')
+            manifest = ROOT / SERVICE_MANIFESTS[service]
             # 旧版 Debian musl-gcc 不支持 static PIE；只对最终二进制固定静态重定位。
             command = ['cargo', 'rustc' if native else 'zigbuild', '--release', '--target', triple,
-                       '--manifest-path', manifest, '-p', service, '--bin', service, '--no-default-features']
+                       '--manifest-path', manifest, '-p', SERVICE_PACKAGES[service], '--bin', service, '--no-default-features']
             if native:
                 command += ['--', '-C', 'target-feature=+crt-static']
                 if target != 'windows':
@@ -105,7 +111,7 @@ def server(target='linux-x86_64'):
             shutil.copy2(source, stage / name)
             (stage / name).chmod(0o755)
         output.mkdir(exist_ok=True)
-        # 两个文件均构建成功才更新产物；不递归清空用户指定的输出目录。
+        # 三个文件均构建成功才更新产物；不递归清空用户指定的输出目录。
         for artifact in stage.iterdir():
             artifact.replace(output / artifact.name)
     print(f'Built {len(SERVICES)} {target} server artifacts in {output}')

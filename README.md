@@ -19,11 +19,12 @@
 - `rust/upgrade_common/`: 拖拉机与升级共享的牌、等级和分数进阶原语。
 - `rust/upgrade/`: 升级 Rust 服务端。
 - `rust/p2p/`: 独立的两人 WebRTC 信令服务与 STUN/TURN 临时凭证签发器，不依赖其他游戏 crate。
-- `rust/server/`: 非官方多游戏统一 WebSocket 服务，按 JOIN 中的 `GameId` 路由到对应游戏；不包含 P2P。
-- `rust/dominoes/`: 3–4 人双六西洋骨牌游戏 crate，由统一 `ws_server` 注册。
-- `rust/niangniang/`: 四人或六人娘娘升级游戏 crate，由统一 `ws_server` 注册。
-- `rust/android_server/`: Android JNI bridge，按单游戏 feature 产出 `libws_server.so`。
-- `android/`: Rust 服务共用的 Android 前台服务壳，每个 APK 只打包一个单游戏 `libws_server.so`。
+- `rust/official_server/`: 七款官方游戏的统一服务；默认无 AI，单个 `official` feature 接入主项目的私有 AI、会员与统计。
+- `rust/server/`: 非官方德州系列统一 WebSocket 服务，按 JOIN 中的 `GameId` 路由到对应玩法。
+- `rust/dominoes/`: 3–4 人双六西洋骨牌游戏 crate，由统一 `official_server` 注册。
+- `rust/niangniang/`: 四人或六人娘娘升级游戏 crate，由统一 `official_server` 注册。
+- `rust/android_server/`: Android JNI bridge，按官方、非官方或 P2P feature 产出 `libws_server.so`。
+- `android/`: Rust 服务共用的 Android 前台服务壳，每个 APK 只打包一类服务的 `libws_server.so`。
 
 ## 支持平台与发布规则
 
@@ -32,16 +33,17 @@
 `ci/public.py` 与 `build_script/build.py` 完全独立于私有主项目。
 
 
-各游戏 crate 只提供规则与 handler，可单独编译测试；可执行服务只有统一入口和独立 P2P 服务：
+各游戏 crate 只提供规则与 handler，可单独编译测试；三类可执行服务都可从本子项目构建：
 
-- `ws_server`（斗地主、沈阳麻将、德州、拖拉机、升级、西洋骨牌、谁是地主、娘娘升级）
+- `official_server`（斗地主、沈阳麻将、拖拉机、升级、西洋骨牌、谁是地主、娘娘升级；默认无 AI）
+- `ws_server`（非官方德州、明牌德州、短牌德州、奥马哈）
 - `p2p`（独立的 P2P 信令与 TURN 服务）
 
 平台规则如下：
 
 | 目标平台 | 编译方式 | 公开 release |
 | --- | --- | --- |
-| Linux x86_64 musl | `python3 build_script/build.py server` | 是，发布 `ws_server` 和 `p2p` 两个静态可执行文件 |
+| Linux x86_64 musl | `python3 build_script/build.py server` | 是，发布 `official_server`、`ws_server` 和 `p2p` 三个静态可执行文件 |
 | Windows x86_64 | 在 Windows 运行 `py -3 build_script/build.py server windows`，使用 MSVC | 否 |
 | Android APK | 运行 `python3 build_script/build.py android all` 或使用 Gradle/Docker | 否 |
 | ARM64 Linux musl | 运行 `python3 build_script/build.py server linux-arm64` 或使用 Docker | 否 |
@@ -51,7 +53,7 @@
 会通过 Docker Desktop 的 amd64 模拟运行，因此首次构建会比 Intel/AMD 主机慢。
 
 `python3 build_script/build.py server` 和 `python3 build_script/build.py docker` 只负责正式发布的
-两个 Linux x86_64 musl server；显式指定目标可另构建 ARM64、Windows 和 Android 服务端，见
+三个 Linux x86_64 musl server；显式指定目标可另构建 ARM64、Windows 和 Android 服务端，见
 [统一构建说明](build_script/README.md)。
 
 独立检出开源仓库后，手动运行 Cargo 或 Gradle 命令前先准备不包含私有实现的依赖边界：
@@ -70,24 +72,34 @@ Windows 用户可执行 `py -3 ci/public.py prepare`，不要求 Git Bash 或符
 
 | GameId | 游戏/服务 | 统一服务 |
 | ---: | --- | ---: |
-| 1 | 斗地主 | `ws_server` |
-| 2 | 沈阳麻将 | `ws_server` |
+| 1 | 斗地主 | `official_server` |
+| 2 | 沈阳麻将 | `official_server` |
 | 3、5、6、7 | 德州扑克合集 | `ws_server` |
-| 4 | 拖拉机 | `ws_server` |
+| 4 | 拖拉机 | `official_server` |
 | 9 | P2P 信令 | 独立 `p2p` |
-| 10 | 升级 | `ws_server` |
-| 11 | 西洋骨牌 | `ws_server` |
-| 12 | 谁是地主 | `ws_server` |
-| 13 | 娘娘升级 | `ws_server` |
+| 10 | 升级 | `official_server` |
+| 11 | 西洋骨牌 | `official_server` |
+| 12 | 谁是地主 | `official_server` |
+| 13 | 娘娘升级 | `official_server` |
 
 在公版仓库根目录运行：
 
 ```sh
+cargo run -p ws_official_server --bin official_server -- --host 0.0.0.0 --port 9001
 cargo run -p ws_server -- --host 0.0.0.0 --port 9003
 P2P_TURN_SECRET='replace-with-a-long-random-secret' \
 P2P_TURN_PUBLIC_IP='203.0.113.10' \
 cargo run --manifest-path rust/p2p/Cargo.toml -- --host 0.0.0.0 --port 9005
 ```
+
+完整主项目中启用 AI 的官方构建使用相同的 `ws_official_server` crate：
+
+```sh
+cargo run -p ws_official_server --features official --bin official_server -- --host 0.0.0.0 --port 9001
+```
+
+`official` 只引入可选的 `ai/server` 私有依赖；公开构建不包含该模块。主项目的
+`official/server` 是兼容已有命令和私有集成测试的薄入口，转调同一个 crate。
 
 `p2p` 会在同一 Rust 进程内监听 UDP 3478 提供 STUN/TURN，并使用 UDP
 49160-49200 作为 relay 端口；不依赖外部 coturn。局域网运行可以省略
@@ -287,8 +299,8 @@ cargo test --manifest-path rust/p2p/Cargo.toml
 公开仓库的 `Public WS CI` 在 push、pull request、手动触发和每周定时任务中免费运行：
 
 - 对公开 Rust crate 和 Android bridge crate 执行 `rustfmt`、全部 target 测试和 `clippy -D warnings`；
-- 对 `ws_server` 和 `p2p` 构建 Linux x86_64 musl 静态 release；
-- 对 Android 支持的各单游戏包装构建同时包含 arm64-v8a 与 x86_64 的 APK，覆盖 JNI、NDK、Gradle 和 Kotlin 包装；
+- 对 `official_server`、`ws_server` 和 `p2p` 构建 Linux x86_64 musl 静态 release；
+- 对 Android 支持的官方、非官方及 P2P 三类包装构建同时包含 arm64-v8a 与 x86_64 的 APK，覆盖 JNI、NDK、Gradle 和 Kotlin 包装；
 - 不启用依赖私有 `data` 的 `official` feature，不读取 secrets，不上传 artifact；Cargo 和 Gradle 依赖缓存按全部 `Cargo.toml` 的内容生成键。
 
 独立检出开源仓库时，Cargo 和 rustfmt 仍需解析可选的私有 `data`、`runtime_common` 路径及仅供官方版使用的外部 AI 模块。
@@ -324,7 +336,7 @@ bash build_script/install.sh server
 python3 build_script/build.py server linux-x86_64
 python3 build_script/build.py server linux-arm64
 
-# 安装 Android 环境；一次构建全部七个单游戏 APK
+# 安装 Android 环境；一次构建全部三类服务 APK
 bash build_script/install.sh android
 python3 build_script/build.py android all
 ~~~
@@ -341,7 +353,7 @@ Windows server 只在 Windows 上编译，不要求跨宿主构建。macOS 作�
 不产生 macOS server。Android 环境与 APK 支持 Linux、macOS、Windows 三种宿主。
 
 Linux x86_64 的既有 server/docker 无目标参数入口继续可用，公开 release 仍只发布
-ws_server、p2p 两个 Linux x86_64 musl 文件。ARM64、Windows、Android 的脚本支持
+official_server、ws_server、p2p 三个 Linux x86_64 musl 文件。ARM64、Windows、Android 的脚本支持
 不改变公开 release 范围。每个 Android APK 只包含一个服务，详细说明见
 [Android 文档](android/README.md)。
 

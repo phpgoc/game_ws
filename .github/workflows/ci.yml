@@ -105,6 +105,9 @@ jobs:
           - name: ws-server
             manifest: rust/server/Cargo.toml
             features: ""
+          - name: official-server-no-ai
+            manifest: rust/official_server/Cargo.toml
+            features: ""
           - name: landlord
             manifest: rust/landlord/Cargo.toml
             features: ""
@@ -129,24 +132,12 @@ jobs:
           - name: dominoes
             manifest: rust/dominoes/Cargo.toml
             features: ""
-          - name: android-bridge-landlord
+          - name: android-bridge-official
             manifest: rust/android_server/Cargo.toml
-            features: landlord
-          - name: android-bridge-shenyang-mahjong
+            features: official_server
+          - name: android-bridge-unofficial
             manifest: rust/android_server/Cargo.toml
-            features: shenyang_mahjong
-          - name: android-bridge-holdem
-            manifest: rust/android_server/Cargo.toml
-            features: holdem
-          - name: android-bridge-tractor
-            manifest: rust/android_server/Cargo.toml
-            features: tractor
-          - name: android-bridge-upgrade
-            manifest: rust/android_server/Cargo.toml
-            features: upgrade
-          - name: android-bridge-dominoes
-            manifest: rust/android_server/Cargo.toml
-            features: dominoes
+            features: ws_server
     steps:
       - name: 检出开源仓库
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -205,7 +196,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        game: [ws_server, p2p]
+        game: [official_server, ws_server, p2p]
     steps:
       - name: 检出开源仓库
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -239,7 +230,9 @@ jobs:
         env:
           GAME: ${{ matrix.game }}
         run: |
-          if [[ "$GAME" == "ws_server" ]]; then
+          if [[ "$GAME" == "official_server" ]]; then
+            manifest=rust/official_server/Cargo.toml
+          elif [[ "$GAME" == "ws_server" ]]; then
             manifest=rust/server/Cargo.toml
           else
             manifest=rust/p2p/Cargo.toml
@@ -260,7 +253,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        game: [landlord, shenyang_mahjong, holdem, tractor, upgrade, dominoes, p2p]
+        game: [official_server, ws_server, p2p]
     steps:
       - name: 检出开源仓库
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -302,7 +295,7 @@ jobs:
             cargo install cargo-ndk --version 4.1.2 --locked
           fi
 
-      - name: 构建单游戏双 ABI APK
+      - name: 构建所选服务双 ABI APK
         shell: bash
         working-directory: android
         env:

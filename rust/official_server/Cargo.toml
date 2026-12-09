@@ -1,0 +1,33 @@
+[package]
+name = "ws_official_server"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[[bin]]
+name = "official_server"
+path = "src/main.rs"
+
+[features]
+default = []
+official = ["dep:official_game_ai"]
+
+[dependencies]
+anyhow = "1"
+official_game_ai = { path = "../../../ai/server", optional = true }
+dominoes = { path = "../dominoes" }
+landlord = { path = "../landlord" }
+niangniang = { path = "../niangniang" }
+shenyang_mahjong = { path = "../shenyang_mahjong" }
+tractor = { path = "../tractor" }
+upgrade = { path = "../upgrade" }
+who_is_landlord = { path = "../who_is_landlord" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+ws_common = { path = "../common" }
+
+[dev-dependencies]
+futures-util = "0.3"
+serde_json = "1"
+share_type_public = { path = "../../share_type_public" }
+tokio-tungstenite = "0.29"
+ws_server = { path = "../server" }

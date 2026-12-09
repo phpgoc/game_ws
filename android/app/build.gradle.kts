@@ -12,15 +12,11 @@ data class GameBuildConfig(
 )
 
 val games = mapOf(
-    "landlord" to GameBuildConfig("com.example.langame.landlordserver", 9001),
-    "shenyang_mahjong" to GameBuildConfig("com.example.langame.shenyangmahjongserver", 9002),
-    "holdem" to GameBuildConfig("com.example.langame.holdemserver", 9003),
-    "tractor" to GameBuildConfig("com.example.langame.tractorserver", 9004),
+    "official_server" to GameBuildConfig("com.example.langame.officialserver", 9001),
+    "ws_server" to GameBuildConfig("com.example.langame.wsserver", 9003),
     "p2p" to GameBuildConfig("com.example.langame.p2pserver", 9005),
-    "upgrade" to GameBuildConfig("com.example.langame.upgradeserver", 9006),
-    "dominoes" to GameBuildConfig("com.example.langame.dominoesserver", 9007),
 )
-val game = providers.gradleProperty("game").orElse("landlord").get()
+val game = providers.gradleProperty("game").orElse("official_server").get()
 val gameConfig = games[game]
     ?: throw GradleException("Unknown -Pgame=$game. Expected one of: ${games.keys.joinToString()}")
 val skipRustBuild = providers.gradleProperty("skipRustBuild").orNull?.toBoolean() ?: false
@@ -31,10 +27,7 @@ val rustAbis = providers.gradleProperty("rustAbis")
     ?.filter { it.isNotEmpty() }
     ?: listOf("arm64-v8a", "x86_64")
 val rustWorkspaceDir = layout.projectDirectory.dir("../..")
-val rustProjectDir = layout.projectDirectory.dir("../../rust/$game")
-val rustCommonDir = layout.projectDirectory.dir("../../rust/common")
-val rustUpgradeCommonDir = layout.projectDirectory.dir("../../rust/upgrade_common")
-val rustBridgeDir = layout.projectDirectory.dir("../../rust/android_server")
+val rustProjectDir = layout.projectDirectory.dir("../../rust")
 val rustShareTypesDir = layout.projectDirectory.dir("../../share_type_public")
 val rustJniLibsDir = layout.projectDirectory.dir("src/main/jniLibs")
 val rustLibraries = rustAbis.map { rustJniLibsDir.file("$it/libws_server.so") }
@@ -116,20 +109,8 @@ val buildRustGame by tasks.registering(Exec::class) {
             include("Cargo.toml")
         },
         fileTree(rustProjectDir) {
-            include("Cargo.toml")
-            include("src/**/*.rs")
-        },
-        fileTree(rustCommonDir) {
-            include("Cargo.toml")
-            include("src/**/*.rs")
-        },
-        fileTree(rustUpgradeCommonDir) {
-            include("Cargo.toml")
-            include("src/**/*.rs")
-        },
-        fileTree(rustBridgeDir) {
-            include("Cargo.toml")
-            include("src/**/*.rs")
+            include("*/Cargo.toml")
+            include("*/src/**/*.rs")
         },
         fileTree(rustShareTypesDir) {
             include("Cargo.toml")

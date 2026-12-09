@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">局域游戏 WS 服务</string>
+    <string name="game_official">官方游戏</string>
+    <string name="game_unofficial">非官方游戏</string>
+    <string name="title_official_ws_service">官方游戏 WS 服务</string>
+    <string name="title_unofficial_ws_service">非官方游戏 WS 服务</string>
     <string name="game_landlord">斗地主</string>
     <string name="game_shenyang_mahjong">沈阳麻将</string>
     <string name="game_holdem">德州扑克合集</string>

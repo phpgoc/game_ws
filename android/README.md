@@ -1,18 +1,9 @@
 # Android WS Server Wrapper
 
-这个目录是一套供 7 个服务共用的 Android 前台服务壳：
-
-- `landlord`（斗地主，端口 9001）
-- `shenyang_mahjong`（沈阳麻将，端口 9002）
-- `holdem`（德州扑克合集，端口 9003）
-- `tractor`（拖拉机，端口 9004）
-- `p2p`（P2P 信令与内置 STUN/TURN，端口 9005）
-- `upgrade`（升级，端口 9006）
-- `dominoes`（西洋骨牌，端口 9007）
-
-Kotlin 负责 Activity、前台 Service、通知、WakeLock/WifiLock 和状态展示；
-WebSocket、房间及游戏逻辑由对应的 Rust `cdylib` 提供。每个 APK 只包含一个游戏的
-`libws_server.so`，通过相同的 JNI 接口调用，因此不需要复制 Android 工程。
+这个目录是官方、非官方、P2P 三类服务共用的 Android 前台服务壳。
+官方 APK 包含七款官方游戏且不含私有 AI，非官方 APK 包含四种扑克玩法，P2P APK
+提供信令和内置 STUN/TURN。每个 APK 打包一类服务的 `libws_server.so`，通过同一套
+JNI 接口控制启动、正常停服和连接/房间统计。
 
 ## 依赖
 
@@ -58,17 +49,13 @@ Windows 用户可执行 `py -3 ci/public.py prepare`，无须 Git Bash。完整 
 
 ## 选择 server
 
-用 `-Pgame` 选择 APK 中唯一包含的 server；省略时默认是 `landlord`：
+用 `-Pgame` 选择 APK 中的服务；省略时为 `official_server`：
 
 | `-Pgame` | 服务 | 默认端口 |
 | --- | --- | --- |
-| `landlord` | 斗地主 | 9001 |
-| `shenyang_mahjong` | 沈阳麻将 | 9002 |
-| `holdem` | 德州扑克合集 | 9003 |
-| `tractor` | 拖拉机 | 9004 |
+| `official_server` | 七款官方游戏，无 AI | 9001 |
+| `ws_server` | 非官方德州系列 | 9003 |
 | `p2p` | P2P 信令与内置 STUN/TURN | 9005 |
-| `upgrade` | 升级 | 9006 |
-| `dominoes` | 西洋骨牌 | 9007 |
 
 ## 在本机编译 APK
 
@@ -76,21 +63,21 @@ Linux / macOS：
 
 ```sh
 cd android
-./gradlew --no-daemon :app:assembleDebug -Pgame=tractor
+./gradlew --no-daemon :app:assembleDebug -Pgame=official_server
 ```
 
 Windows PowerShell：
 
 ```powershell
 cd android
-.\gradlew.bat --no-daemon :app:assembleDebug -Pgame=tractor
+.\gradlew.bat --no-daemon :app:assembleDebug -Pgame=official_server
 ```
 
 默认同时包含真机 `arm64-v8a` 和模拟器 `x86_64`。也可只构建一个 ABI：
 
 ```sh
 ./gradlew --no-daemon :app:assembleDebug \
-  -Pgame=shenyang_mahjong \
+  -Pgame=official_server \
   -PrustAbis=arm64-v8a
 ```
 
@@ -101,11 +88,11 @@ app/build/outputs/apk/debug/app-debug.apk
 ```
 
 该文件已用本机 debug key 签名，可以直接安装测试。连续编译不同 server 时，Gradle 会
-覆盖同一个 `app-debug.apk`，因此要在每次构建后改名保存。例如一次编译全部 7 个：
+覆盖同一个 `app-debug.apk`，因此要在每次构建后改名保存。例如一次编译全部 3 类：
 
 ```sh
 mkdir -p ../build_script/output/android
-for game in landlord shenyang_mahjong holdem tractor dominoes upgrade p2p; do
+for game in official_server ws_server p2p; do
   ./gradlew --no-daemon :app:assembleDebug -Pgame="$game"
   cp app/build/outputs/apk/debug/app-debug.apk \
     "../build_script/output/android/${game}.apk"
@@ -115,7 +102,7 @@ done
 需要 release APK 时运行：
 
 ```sh
-./gradlew --no-daemon :app:assembleRelease -Pgame=tractor
+./gradlew --no-daemon :app:assembleRelease -Pgame=official_server
 ```
 
 未配置签名时，产物 `app/build/outputs/apk/release/app-release-unsigned.apk` 不能直接安装。
@@ -130,24 +117,24 @@ done
 mkdir -p build_script/output/android
 docker build \
   --file build_script/Dockerfile.android \
-  --build-arg GAME=tractor \
+  --build-arg GAME=official_server \
   --output type=local,dest=build_script/output/android \
   .
 ```
 
-产物为 `build_script/output/android/tractor.apk`。`GAME` 支持上表中的 7 个值。
+产物为 `build_script/output/android/official_server.apk`。`GAME` 支持上表中的 3 个值。
 默认同时构建两个 ABI；只打包 ARM64 真机版本：
 
 ```sh
 docker build \
   --file build_script/Dockerfile.android \
-  --build-arg GAME=tractor \
+  --build-arg GAME=official_server \
   --build-arg RUST_ABIS=arm64-v8a \
   --output type=local,dest=build_script/output/android \
   .
 ```
 
-Docker 会缓存 JDK、SDK、NDK 和 Rust 工具链。编译全部 7 个 APK 时，依次替换 `GAME`
+Docker 会缓存 JDK、SDK、NDK 和 Rust 工具链。编译全部 3 类 APK 时，依次替换 `GAME`
 并重复命令即可，已有工具链层不会重复下载。
 
 ## 常见问题
@@ -164,17 +151,17 @@ Docker 会缓存 JDK、SDK、NDK 和 Rust 工具链。编译全部 7 个 APK 时
 
 ~~~sh
 bash build_script/install.sh android
-python3 build_script/build.py android tractor
+python3 build_script/build.py android official_server
 python3 build_script/build.py android all
-python3 build_script/build.py android tractor --abis arm64-v8a --release
+python3 build_script/build.py android official_server --abis arm64-v8a --release
 ~~~
 
 Windows 使用 ./build_script/install.ps1 android 安装环境，构建命令里的 python3
-换成 py -3。产物位于 build_script/output/android/，按游戏命名；未签名 release APK
+换成 py -3。产物位于 build_script/output/android/，按服务类别命名；未签名 release APK
 带 -release-unsigned 后缀。环境安装与各平台用法见[统一构建说明](../build_script/README.md)。
 
 ## 发布规则
 
 Android APK 供用户自行构建，不进入官方 release。Linux x86_64 release 仍只发布
-ws_server 与 p2p。统一入口另支持 Linux ARM64 和 Windows 原生 MSVC 服务端；
+official_server、ws_server 与 p2p。统一入口另支持 Linux ARM64 和 Windows 原生 MSVC 服务端；
 Windows 不提供跨宿主编译。

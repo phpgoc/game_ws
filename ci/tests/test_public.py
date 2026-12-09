@@ -70,33 +70,41 @@ class PublicTests(unittest.TestCase):
             workflow.write_text('cargo test --all-features')
             with self.assertRaises(ValueError):
                 public.check(root)
+            workflow.write_text('\n'.join(f'cargo {command} --no-default-features --features official_server'
+                                          for command in ('test', 'clippy', 'build')))
+            public.check(root)
+            workflow.write_text('cargo test --no-default-features --features official')
+            with self.assertRaises(ValueError):
+                public.check(root)
 
     def test_build_success_and_failure_preserve_output(self):
-        for failure in (False, True):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as folder:
+        for fail_at in (None, 1, 2, 3):
+            with self.subTest(fail_at=fail_at), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 output, cache = root / 'output', root / 'cache'
                 output.mkdir()
-                (output / 'ws_server').write_text('old')
+                for service in ('official_server', 'ws_server', 'p2p'):
+                    (output / service).write_text('old-' + service)
                 (output / 'user-notes').write_text('preserve')
                 calls = []
                 def run(command, *, environment=None):
                     calls.append(command)
-                    if failure and len(calls) == 2:
+                    if len(calls) == fail_at:
                         raise subprocess.CalledProcessError(1, command)
                     service = command[command.index('--bin') + 1]
                     artifact = cache / 'linux' / build.TARGET / 'release' / service
                     artifact.parent.mkdir(parents=True, exist_ok=True)
                     artifact.write_text(service)
                 with patch.object(build, 'public_prepare'), patch.object(build, 'run', side_effect=run), patch.object(build.shutil, 'which', return_value='musl-gcc'), patch.dict(os.environ, {'OUTPUT_DIR': str(output), 'BUILD_DIR': str(cache)}):
-                    if failure:
+                    if fail_at:
                         with self.assertRaises(subprocess.CalledProcessError):
                             build.server()
-                        self.assertEqual((output / 'ws_server').read_text(), 'old')
+                        for service in ('official_server', 'ws_server', 'p2p'):
+                            self.assertEqual((output / service).read_text(), 'old-' + service)
                     else:
                         build.server()
-                        self.assertEqual((output / 'ws_server').read_text(), 'ws_server')
-                        self.assertEqual((output / 'p2p').read_text(), 'p2p')
+                        for service in ('official_server', 'ws_server', 'p2p'):
+                            self.assertEqual((output / service).read_text(), service)
                 self.assertEqual((output / 'user-notes').read_text(), 'preserve')
                 self.assertTrue(all('--no-default-features' in command for command in calls))
                 self.assertTrue(all(command[1] == 'rustc' and command[-5:] == ['--', '-C', 'target-feature=+crt-static', '-C', 'relocation-model=static'] for command in calls))

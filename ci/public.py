@@ -15,7 +15,8 @@ AI_GAMES = ('landlord', 'shenyang_mahjong', 'tractor', 'upgrade', 'dominoes')
 def prepare(root=ROOT):
     root = Path(root).resolve()
     boundaries = [('data', ('Cargo.toml',)), ('runtime_common', ('Cargo.toml',)),
-                  ('ai', tuple(f'{game}/src/embedded/mod.rs' for game in AI_GAMES))]
+                  ('ai', (*tuple(f'{game}/src/embedded/mod.rs' for game in AI_GAMES),
+                          'server/Cargo.toml', 'server/src/lib.rs'))]
     # 先校验已有路径，避免遇到损坏 sibling 前已创建其他边界。
     for name, required in boundaries:
         destination = root.parent / name
@@ -40,7 +41,7 @@ def prepare(root=ROOT):
 
 def check(root=ROOT):
     source = (Path(root) / '.github/workflows/ci.yml').read_text(encoding='utf-8')
-    if re.search(r'--all-features|features:.*official|--features.*official', source):
+    if re.search(r'--all-features|features:.*\bofficial\b|--features.*\bofficial\b', source):
         raise ValueError('Public WS CI must never enable the private official feature.')
     flattened = source.replace('\n', ' ')
     for command in ('test', 'clippy', 'build'):

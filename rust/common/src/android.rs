@@ -1,7 +1,7 @@
 /// Generate the JNI bridge used by the shared Android server wrapper.
 ///
-/// Each game library exports the same JNI symbols. Only one game library is
-/// packaged into an APK, so the Kotlin wrapper can stay completely generic.
+/// Each service library exports the same JNI symbols. One official-game,
+/// unofficial-game, or P2P library is packaged into each APK.
 #[macro_export]
 macro_rules! android_server_jni {
     (
