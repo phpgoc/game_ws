@@ -18,6 +18,26 @@ async fn rejected_settlement_does_not_call_its_future_constructor() {
 }
 
 #[tokio::test]
+async fn settlement_without_a_tokio_runtime_is_reported_during_shutdown() {
+    let tasks = OfficialTasks::default();
+    let handle = ready(&tasks);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let constructor_calls = Arc::clone(&calls);
+    assert!(
+        !std::thread::spawn(move || {
+            handle.spawn_settlement(move |_| {
+                constructor_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::ready(())
+            })
+        })
+        .join()
+        .unwrap()
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(drain_official_tasks(tasks.close()).await, 1);
+}
+
+#[tokio::test]
 async fn future_constructor_panic_is_isolated_from_the_caller_and_other_settlements() {
     let tasks = OfficialTasks::default();
     let handle = ready(&tasks);

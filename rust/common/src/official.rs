@@ -206,12 +206,14 @@ impl OfficialMatchHandle {
         Fut: Future<Output = Output> + Send + 'static,
         Output: OfficialFinalizerOutput,
     {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::error!("official settlement requires a Tokio runtime");
-            return false;
-        };
         let Some(tasks) = self.tasks.upgrade() else {
             tracing::error!("official settlement owner has been dropped");
+            return false;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            let mut state = tasks.lock().unwrap();
+            state.rejected_tasks = state.rejected_tasks.saturating_add(1);
+            tracing::error!("official settlement requires a Tokio runtime");
             return false;
         };
         let handle = self.clone();
