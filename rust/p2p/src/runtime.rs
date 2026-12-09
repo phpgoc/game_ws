@@ -41,12 +41,16 @@ mod dispatch;
 #[cfg(test)]
 #[path = "runtime/tests/dispatch_ordering.rs"]
 mod dispatch_ordering_tests;
+mod handshake;
 mod heartbeat;
 mod message_queue;
 mod outbound;
 mod rate_limit;
 mod transport;
 use dispatch::PendingDispatch;
+use handshake::HandshakeAdmission;
+#[cfg(test)]
+use handshake::MAX_CONCURRENT_HANDSHAKES;
 use message_queue::{QueuedMessage, RuntimeBudgets, Sender, message_channel};
 use outbound::write_messages;
 use rate_limit::MessageRateLimiter;
@@ -105,6 +109,8 @@ struct Membership {
 pub struct P2pRuntimeStats {
     state: Arc<Mutex<SignalingState>>,
     client_count: Arc<AtomicUsize>,
+    #[cfg(test)]
+    handshake_slots: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Clone)]
@@ -418,6 +424,7 @@ async fn handle_connection(
     idle_timeout: Duration,
     heartbeat_interval: Duration,
     mut stop_signal: watch::Receiver<bool>,
+    handshake_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> anyhow::Result<()> {
     let mut websocket_config = WebSocketConfig::default();
     websocket_config.max_message_size = Some(MAX_SIGNALING_MESSAGE_BYTES);
@@ -430,6 +437,7 @@ async fn handle_connection(
             accept_async_with_config(stream, Some(websocket_config)),
         ) => result.context("P2P websocket handshake timed out")??,
     };
+    drop(handshake_permit);
     #[cfg(feature = "official")]
     tracing::debug!(session_id, peer = %_peer, "p2p websocket connected");
     let (sink, mut source) = socket.split();
@@ -1115,9 +1123,12 @@ async fn run_p2p_listener_inner(
     let queue_budgets = Arc::clone(&initial_state.queue_budgets);
     let state = Arc::new(Mutex::new(initial_state));
     let client_count = Arc::new(AtomicUsize::new(0));
+    let mut handshake_admission = HandshakeAdmission::new();
     let stats = P2pRuntimeStats {
         state: Arc::clone(&state),
         client_count: Arc::clone(&client_count),
+        #[cfg(test)]
+        handshake_slots: Arc::clone(&handshake_admission.slots),
     };
     let ice_config = Arc::new(ice_config);
     let options = Arc::new(options);
@@ -1178,6 +1189,11 @@ async fn run_p2p_listener_inner(
                     drop(stream);
                     continue;
                 };
+                let Some(handshake_permit) = handshake_admission.try_acquire() else {
+                    drop(stream);
+                    drop(count_guard);
+                    continue;
+                };
                 let session_id = session_sequence.fetch_add(1, Ordering::Relaxed);
                 let state = Arc::clone(&state);
                 let ice_config = Arc::clone(&ice_config);
@@ -1197,6 +1213,7 @@ async fn run_p2p_listener_inner(
                         idle_timeout,
                         heartbeat_interval,
                         connection_stop,
+                        handshake_permit,
                     )
                     .await
                     {

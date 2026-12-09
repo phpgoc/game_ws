@@ -11,6 +11,8 @@ mod backpressure;
 mod capacity;
 #[path = "configuration.rs"]
 mod configuration;
+#[path = "handshake_capacity.rs"]
+mod handshake_capacity;
 #[path = "ordering.rs"]
 mod ordering;
 #[path = "stop_signal.rs"]
@@ -247,6 +249,10 @@ async fn assert_handshake_stops(cancel: bool) {
     })
     .await
     .unwrap();
+    assert_eq!(
+        stats.handshake_slots.available_permits(),
+        MAX_CONCURRENT_HANDSHAKES - 1
+    );
     if cancel {
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
@@ -266,6 +272,10 @@ async fn assert_handshake_stops(cancel: bool) {
             .unwrap();
     }
     assert_eq!(stats.client_count(), 0);
+    assert_eq!(
+        stats.handshake_slots.available_permits(),
+        MAX_CONCURRENT_HANDSHAKES
+    );
     tokio::time::timeout(Duration::from_secs(1), client.readable())
         .await
         .unwrap()

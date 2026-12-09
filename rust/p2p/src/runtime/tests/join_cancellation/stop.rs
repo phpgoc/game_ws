@@ -218,6 +218,9 @@ async fn permission_that_requests_stop_before_returning_cannot_announce_a_phanto
             Duration::from_secs(30),
             Duration::from_secs(20),
             signal,
+            Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
         ),
     )
     .await

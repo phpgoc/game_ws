@@ -129,11 +129,19 @@ async fn failed_handshake_releases_its_capacity() {
     let (stop, stats, address, task) = start(options(1)).await;
     let mut malformed = TcpStream::connect(address).await.unwrap();
     client_count(&stats, 1).await;
+    assert_eq!(
+        stats.handshake_slots.available_permits(),
+        MAX_CONCURRENT_HANDSHAKES - 1
+    );
     malformed
         .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await
         .unwrap();
     client_count(&stats, 0).await;
+    assert_eq!(
+        stats.handshake_slots.available_permits(),
+        MAX_CONCURRENT_HANDSHAKES
+    );
     let (mut client, _) = connect_async(format!("ws://{address}")).await.unwrap();
     join(&mut client, "healthy").await;
     joined(&mut client).await;
@@ -145,6 +153,10 @@ async fn expired_handshake_releases_capacity_for_a_new_client() {
     let (stop, stats, address, task) = start(options(1)).await;
     let stalled = TcpStream::connect(address).await.unwrap();
     client_count(&stats, 1).await;
+    assert_eq!(
+        stats.handshake_slots.available_permits(),
+        MAX_CONCURRENT_HANDSHAKES - 1
+    );
     let expired = tokio::time::timeout(Duration::from_secs(12), async {
         while stats.client_count() != 0 {
             tokio::task::yield_now().await;
@@ -152,12 +164,20 @@ async fn expired_handshake_releases_capacity_for_a_new_client() {
     })
     .await;
     if expired.is_ok() {
+        assert_eq!(
+            stats.handshake_slots.available_permits(),
+            MAX_CONCURRENT_HANDSHAKES
+        );
         let (mut client, _) = connect_async(format!("ws://{address}")).await.unwrap();
         join(&mut client, "healthy").await;
         joined(&mut client).await;
     }
     finish(stop, task).await;
     expired.expect("handshake deadline returns the connection slot");
+    assert_eq!(
+        stats.handshake_slots.available_permits(),
+        MAX_CONCURRENT_HANDSHAKES
+    );
     drop(stalled);
 }
 
