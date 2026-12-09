@@ -6,7 +6,7 @@ use tokio::sync::oneshot;
 async fn rejected_settlement_does_not_call_its_future_constructor() {
     let tasks = OfficialTasks::default();
     let handle = ready(&tasks);
-    drain_official_tasks(tasks.close()).await;
+    let drain = tasks.close();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let constructor_calls = calls.clone();
     assert!(!handle.spawn_settlement(move |_| {
@@ -14,6 +14,7 @@ async fn rejected_settlement_does_not_call_its_future_constructor() {
         std::future::ready(())
     }));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(drain_official_tasks(drain).await, 1);
 }
 
 #[tokio::test]

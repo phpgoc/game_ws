@@ -14,10 +14,12 @@ struct OfficialTaskState {
     closed: bool,
     tasks: tokio::task::JoinSet<anyhow::Result<()>>,
     failed_tasks: usize,
+    rejected_tasks: usize,
 }
 
 pub(crate) struct OfficialTaskDrain {
     tasks: tokio::task::JoinSet<anyhow::Result<()>>,
+    state: Arc<std::sync::Mutex<OfficialTaskState>>,
     failed_tasks: usize,
 }
 
@@ -29,6 +31,7 @@ impl OfficialTasks {
     ) -> bool {
         let mut state = self.0.lock().unwrap();
         if state.closed {
+            state.rejected_tasks = state.rejected_tasks.saturating_add(1);
             tracing::error!("official task rejected after shutdown started");
             return false;
         }
@@ -44,6 +47,7 @@ impl OfficialTasks {
         state.closed = true;
         OfficialTaskDrain {
             tasks: std::mem::take(&mut state.tasks),
+            state: Arc::clone(&self.0),
             // 已回收的异常也要计入停服结果，不必保留每条错误。
             failed_tasks: std::mem::take(&mut state.failed_tasks),
         }
@@ -67,7 +71,11 @@ pub(crate) async fn drain_official_tasks(mut drain: OfficialTaskDrain) -> usize 
     while let Some(result) = drain.tasks.join_next().await {
         count_task_failure(result, &mut drain.failed_tasks);
     }
-    drain.failed_tasks
+    let rejected_tasks = {
+        let mut state = drain.state.lock().unwrap();
+        std::mem::take(&mut state.rejected_tasks)
+    };
+    drain.failed_tasks.saturating_add(rejected_tasks)
 }
 
 /// 官方任务回调可返回数据库错误；无需持久化的回调仍可以返回 `()`。
