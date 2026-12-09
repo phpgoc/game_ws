@@ -2,6 +2,8 @@ use super::*;
 use crate::ai_input::PublicTurn;
 use std::collections::BTreeMap;
 
+mod planning;
+
 #[test]
 fn public_ledger_is_atomic_survives_takeover_and_does_not_read_enemy_hands() {
     let mut r = room(2);
