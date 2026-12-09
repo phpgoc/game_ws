@@ -25,7 +25,7 @@ use share_type_public::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Mutex, watch},
+    sync::{Mutex, Semaphore, watch},
     task::JoinSet,
 };
 use tokio_tungstenite::{
@@ -37,6 +37,7 @@ use crate::config::IceServiceConfig;
 #[cfg(test)]
 use tokio::sync::mpsc;
 
+mod authorization;
 mod diagnostics;
 mod dispatch;
 #[cfg(test)]
@@ -74,6 +75,7 @@ const MAX_SDP_BYTES: usize = 256 * 1024;
 const MAX_SIGNALING_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_TURN_PERMISSION_CHECKS: usize = 64;
 const INBOUND_QUEUE_CAPACITY: usize = 32;
 const MAX_INBOUND_BYTES: usize = 4 * 1024 * 1024;
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
@@ -155,7 +157,8 @@ pub struct P2pRuntimeOptions {
     /// and permission checks. Must be greater than zero.
     pub max_connections: usize,
     /// When present, both JOIN session IDs must pass this check before TURN is
-    /// offered after a failed direct connection.
+    /// offered after a failed direct connection. All connections share at most
+    /// 64 checks; queuing and checking share a ten-second deadline.
     ///
     /// Without a checker, the self-hosted server still tries STUN first and
     /// automatically falls back to its own TURN relay.
@@ -192,12 +195,24 @@ impl P2pRuntimeOptions {
     }
 }
 
-#[derive(Default)]
 struct SignalingState {
     rooms: HashMap<RoomKey, Room>,
     memberships: HashMap<SessionId, Membership>,
     next_pairing_id: u64,
     queue_budgets: Arc<RuntimeBudgets>,
+    turn_permission_slots: Arc<Semaphore>,
+}
+
+impl Default for SignalingState {
+    fn default() -> Self {
+        Self {
+            rooms: HashMap::new(),
+            memberships: HashMap::new(),
+            next_pairing_id: 0,
+            queue_budgets: Arc::new(RuntimeBudgets::default()),
+            turn_permission_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TURN_PERMISSION_CHECKS)),
+        }
+    }
 }
 
 fn deliver<'a>(deliveries: impl Into<PendingDispatch<'a>>) {
@@ -729,12 +744,12 @@ async fn join_room<'a>(
         game: join.game,
         room: join.room,
     };
-    let rejection = {
+    let (rejection, permission_slots) = {
         let state = state.lock().await;
         if !sender.can_process_requests() {
             return Vec::new().into();
         }
-        if state.memberships.contains_key(&session_id) {
+        let rejection = if state.memberships.contains_key(&session_id) {
             Some(WsResponseCode::NO_PERMISSION)
         } else if state
             .rooms
@@ -744,24 +759,16 @@ async fn join_room<'a>(
             Some(WsResponseCode::ROOM_FULL)
         } else {
             None
-        }
+        };
+        (rejection, Arc::clone(&state.turn_permission_slots))
     };
     if let Some(code) = rejection {
         return vec![response_delivery(sender, P2pRoutes::JOIN as i32, code)].into();
     }
 
     // 查询期间不持有房间锁，写入席位前仍须重新检查成员身份和容量。
-    let turn_allowed = if let Some(checker) = &options.turn_permission_checker {
-        let result =
-            tokio::time::timeout(AUTHORIZATION_TIMEOUT, checker(join.session_id.clone())).await;
-        #[cfg(feature = "official")]
-        if result.is_err() {
-            tracing::warn!(session_id, "P2P TURN permission lookup timed out");
-        }
-        result.unwrap_or(false)
-    } else {
-        true
-    };
+    let turn_allowed =
+        authorization::turn_allowed(options, permission_slots, join.session_id.clone()).await;
 
     let mut state = state.lock().await;
     // 权限 Future 返回 Ready 的同一次 poll 内也可能已收到断线或停服标记。
