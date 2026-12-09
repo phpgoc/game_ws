@@ -119,7 +119,7 @@ async fn run(
                 },
             };
             // 一个顺序请求最多创建一个 nonce，先留出容量，不依赖客户端再次提交旧挑战。
-            nonces::reserve_challenge(&nonces, Instant::now()).await;
+            nonces::reserve_challenge(&nonces).await;
             let mut request = Request {
                 conn: conn.clone(),
                 src_addr: source,

@@ -11,6 +11,80 @@ use stun::{
 use tokio::time::Instant;
 
 #[tokio::test]
+async fn almost_fresh_full_cache_keeps_batch_headroom_and_recent_challenges_authenticate() {
+    let config = super::tests::embedded_config();
+    let server = start_embedded_turn(&config).await.unwrap();
+    let address = server.listen_addr();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // 等待启动时的首次清理真正执行，避免它随后移除测试刻意放入的过期项。
+    server
+        .server
+        .nonces
+        .lock()
+        .await
+        .insert("startup-sweep".into(), Instant::now() - NONCE_LIFETIME);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while server
+            .server
+            .nonces
+            .lock()
+            .await
+            .contains_key("startup-sweep")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("initial nonce maintenance runs before the full-cache scenario");
+    let recent = challenge(&socket, address, &config.realm).await;
+    let now = Instant::now();
+    {
+        let mut entries = server.server.nonces.lock().await;
+        // 只有一项过期。不能只释放一个槽，否则下一条挑战又触发一次满表扫描。
+        entries.insert("expired".into(), now - NONCE_LIFETIME);
+        for index in 0..MAX_NONCES - 2 {
+            entries.insert(format!("reserved-{index}"), now - Duration::from_secs(1));
+        }
+        assert_eq!(entries.len(), MAX_NONCES);
+    }
+    let newest = challenge(&socket, address, &config.realm).await;
+    {
+        let entries = server.server.nonces.lock().await;
+        assert!(
+            entries.len() <= MAX_NONCES * 3 / 4 + 1,
+            "one fresh challenge must leave batch headroom even with only one expired entry; got {} entries",
+            entries.len()
+        );
+        assert!(!entries.contains_key("expired"));
+        assert!(entries.contains_key(&recent.text));
+        assert!(entries.contains_key(&newest.text));
+    }
+
+    let credentials = IceServiceConfig::new(
+        vec![format!("stun:{address}")],
+        vec![format!("turn:{address}?transport=udp")],
+        config.turn_secret.clone(),
+        config.credential_ttl_seconds,
+    )
+    .unwrap()
+    .issue_event(7, 0)
+    .unwrap()
+    .ice_servers
+    .remove(1);
+    let allocated = allocate(
+        &socket,
+        address,
+        &recent,
+        &config.realm,
+        &credentials.username.unwrap(),
+        &credentials.credential.unwrap(),
+    )
+    .await;
+    assert_eq!(allocated.typ.class, CLASS_SUCCESS_RESPONSE);
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn abandoned_udp_challenges_are_bounded_and_evicted_clients_can_retry() {
     let config = super::tests::embedded_config();
     let server = start_embedded_turn(&config).await.unwrap();

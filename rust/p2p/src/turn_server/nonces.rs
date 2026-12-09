@@ -12,16 +12,13 @@ pub(super) async fn maintain(nonces: &Mutex<HashMap<String, Instant>>, now: Inst
     nonces.retain(|_, created| now.saturating_duration_since(*created) < NONCE_LIFETIME);
 }
 
-pub(super) async fn reserve_challenge(nonces: &Mutex<HashMap<String, Instant>>, now: Instant) {
+pub(super) async fn reserve_challenge(nonces: &Mutex<HashMap<String, Instant>>) {
     let mut nonces = nonces.lock().await;
     if nonces.len() < MAX_NONCES {
         return;
     }
-    nonces.retain(|_, created| now.saturating_duration_since(*created) < NONCE_LIFETIME);
-    if nonces.len() < MAX_NONCES {
-        return;
-    }
-    // 满载时批量淘汰最早的四分之一，避免每条攻击报文都扫描整张表。
+    // 该函数对每个 UDP 数据报调用；过期扫描由定时维护执行，不能在这里逐包全表扫描。
+    // 满载时批量淘汰最早的四分之一，将筛选成本摊到后续挑战上。
     // 被淘汰的客户端会按 TURN 原有的 438 Stale Nonce 流程重新获取挑战。
     let mut oldest: Vec<_> = nonces
         .iter()
