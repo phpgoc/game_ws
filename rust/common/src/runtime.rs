@@ -132,8 +132,13 @@ pub type JoinAuthorizationFuture =
 pub type StartAuthorizationFuture = Pin<Box<dyn Future<Output = bool> + Send + 'static>>;
 
 pub trait GameHandler: Send + 'static {
+    /// 注册到当前服务的全部游戏编号；同一处理器的多个玩法共享房间服务。
+    fn game_ids(&self) -> Vec<share_type_public::GameId> {
+        vec![self.game_id()]
+    }
+
     fn accepts_game_id(&self, game_id: share_type_public::GameId) -> bool {
-        game_id == self.game_id()
+        self.game_ids().contains(&game_id)
     }
 
     fn after_common_request(
@@ -226,36 +231,23 @@ impl GameRegistry {
         Self::default()
     }
 
-    /// 注册游戏处理器，并为其接受的所有 GameId 创建独立房间服务。
+    /// 注册处理器声明的游戏编号；每个处理器拥有一个独立房间服务。
     pub fn register<H>(&mut self, handler: H) -> anyhow::Result<()>
     where
         H: GameHandler,
     {
-        const GAME_IDS: [share_type_public::GameId; 13] = [
-            share_type_public::GameId::ALL,
-            share_type_public::GameId::LANDLORD,
-            share_type_public::GameId::SHENYANG_MAHJONG,
-            share_type_public::GameId::TEXAS_HOLD_EM,
-            share_type_public::GameId::TRACTOR,
-            share_type_public::GameId::OPEN_HOLD_EM,
-            share_type_public::GameId::SHORT_DECK_HOLD_EM,
-            share_type_public::GameId::OMAHA_HOLD_EM,
-            share_type_public::GameId::P2P,
-            share_type_public::GameId::UPGRADE,
-            share_type_public::GameId::DOMINOES,
-            share_type_public::GameId::WHO_IS_LANDLORD,
-            share_type_public::GameId::NIANGNIANG,
-        ];
-
-        let accepted_ids = GAME_IDS
-            .into_iter()
-            .filter(|game_id| handler.accepts_game_id(*game_id))
-            .collect::<Vec<_>>();
+        let accepted_ids = handler.game_ids();
+        anyhow::ensure!(!accepted_ids.is_empty(), "game handler declares no GameId");
         anyhow::ensure!(
-            !accepted_ids.is_empty(),
-            "game handler accepts no registered GameId"
+            accepted_ids.contains(&handler.game_id()),
+            "game handler must declare its primary GameId"
         );
+        let mut declared_ids = std::collections::HashSet::new();
         for game_id in &accepted_ids {
+            anyhow::ensure!(
+                declared_ids.insert(i32::from(*game_id)),
+                "GameId {game_id:?} is declared more than once"
+            );
             anyhow::ensure!(
                 !self.slots_by_game_id.contains_key(&i32::from(*game_id)),
                 "GameId {game_id:?} is already registered"
@@ -1590,3 +1582,7 @@ mod external_tests;
 #[cfg(test)]
 #[path = "runtime/tests/join_validation.rs"]
 mod join_validation_tests;
+
+#[cfg(test)]
+#[path = "runtime/tests/registry.rs"]
+mod registry_tests;

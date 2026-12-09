@@ -1223,8 +1223,11 @@ impl Drop for HoldemGameHandler {
 }
 
 impl GameHandler for HoldemGameHandler {
-    fn accepts_game_id(&self, game_id: GameId) -> bool {
-        accepts_poker_game_id(game_id)
+    fn game_ids(&self) -> Vec<GameId> {
+        crate::poker_variant::POKER_VARIANTS
+            .iter()
+            .map(|variant| variant.game_id)
+            .collect()
     }
 
     // Keep the lightweight table AI available for local/manual testing.  The
