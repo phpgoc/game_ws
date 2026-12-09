@@ -321,6 +321,7 @@ where
     (server, url, stop_handle)
 }
 
+#[cfg(feature = "official")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ai_seats_can_reach_and_drop_below_the_three_player_start_limit() {
     let (server, url, _stop_handle) = start_server("dominoes-ai-seat-test", test_handler()).await;
@@ -399,6 +400,7 @@ async fn ai_seats_can_reach_and_drop_below_the_three_player_start_limit() {
     server.abort();
 }
 
+#[cfg(feature = "official")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn official_room_replays_a_round_and_reaches_the_next_phase() {
     let (server, url, _stop_handle) =

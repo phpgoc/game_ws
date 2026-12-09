@@ -547,7 +547,7 @@ impl GameHandler for UpgradeGameHandler {
     }
 
     fn supports_ai_players(&self) -> bool {
-        true
+        cfg!(feature = "official")
     }
 
     fn after_common_request(

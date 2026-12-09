@@ -514,7 +514,7 @@ impl Default for DominoesGameHandler {
 
 impl GameHandler for DominoesGameHandler {
     fn supports_ai_players(&self) -> bool {
-        true
+        cfg!(feature = "official")
     }
 
     fn authorize_join(

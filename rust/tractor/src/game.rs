@@ -645,7 +645,7 @@ impl Default for TractorGameHandler {
 
 impl GameHandler for TractorGameHandler {
     fn supports_ai_players(&self) -> bool {
-        true
+        cfg!(feature = "official")
     }
 
     fn normalize_common_request(&self, request: &mut ClientRequest) {
