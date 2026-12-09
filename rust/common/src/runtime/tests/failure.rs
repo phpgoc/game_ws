@@ -249,6 +249,7 @@ async fn assert_panic_cleans_connection(during_join: bool) {
         registry,
         stop_signal: signal,
         connection_permit: permit,
+        handshake_permit: super::test_handshake_permit(),
     };
     let server = tokio::spawn(async move {
         let (stream, peer) = listener.accept().await.unwrap();

@@ -134,6 +134,7 @@ pub(super) async fn run_game_registry_runtime(
         .context("read websocket listen address")?;
     let senders: SessionSenders = Arc::new(Mutex::new(HashMap::new()));
     let connection_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let handshake_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
     let stats = RuntimeStats {
         room_services: registry
             .slots
@@ -144,6 +145,8 @@ pub(super) async fn run_game_registry_runtime(
         listen_addr,
         #[cfg(test)]
         connection_slots: Arc::clone(&connection_slots),
+        #[cfg(test)]
+        handshake_slots: Arc::clone(&handshake_slots),
     };
     let startup = async {
         registry.set_context(Arc::clone(&senders)).await?;
@@ -180,6 +183,7 @@ pub(super) async fn run_game_registry_runtime(
     let next_session = Arc::new(AtomicU64::new(1));
     let mut accept_retry_delay = ACCEPT_RETRY_MIN_DELAY;
     let mut connection_limit_diagnostics = diagnostics::ConnectionLimitDiagnostics::new();
+    let mut handshake_limit_diagnostics = diagnostics::ConnectionLimitDiagnostics::new();
     let mut connections = JoinSet::new();
 
     loop {
@@ -226,6 +230,19 @@ pub(super) async fn run_game_registry_runtime(
             drop(stream);
             continue;
         };
+        let Ok(handshake_permit) = Arc::clone(&handshake_slots).try_acquire_owned() else {
+            if let Some(rejected_connections) = handshake_limit_diagnostics.record() {
+                report_admission_limit(
+                    rejected_connections,
+                    "websocket_handshakes",
+                    MAX_CONCURRENT_HANDSHAKES,
+                    config.service_name,
+                );
+            }
+            drop(stream);
+            drop(connection_permit);
+            continue;
+        };
         let session_id = next_session.fetch_add(1, Ordering::Relaxed);
         let context = ConnectionContext {
             idle_timeout: config.idle_timeout,
@@ -234,6 +251,7 @@ pub(super) async fn run_game_registry_runtime(
             registry: Arc::clone(&registry),
             stop_signal: stop_signal.clone(),
             connection_permit,
+            handshake_permit,
         };
 
         connections.spawn(async move {
@@ -257,6 +275,15 @@ pub(super) async fn run_game_registry_runtime(
             rejected_connections,
             "connections",
             MAX_CONNECTIONS,
+            config.service_name,
+        );
+    }
+
+    if let Some(rejected_connections) = handshake_limit_diagnostics.finish() {
+        report_admission_limit(
+            rejected_connections,
+            "websocket_handshakes",
+            MAX_CONCURRENT_HANDSHAKES,
             config.service_name,
         );
     }

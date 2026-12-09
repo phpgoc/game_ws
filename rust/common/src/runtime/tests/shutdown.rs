@@ -137,6 +137,7 @@ async fn stop_during_incomplete_handshake_releases_socket_and_connection_permit(
     let mut registry = GameRegistry::new();
     registry.register(DefaultHookHandler).unwrap();
     let slots = Arc::new(Semaphore::new(1));
+    let handshake_slots = Arc::new(Semaphore::new(1));
     let (stop, signal) = runtime_stop_channel();
     let mut connection = tokio::spawn(handle_connection(
         stream,
@@ -149,6 +150,7 @@ async fn stop_during_incomplete_handshake_releases_socket_and_connection_permit(
             registry: Arc::new(registry),
             stop_signal: signal,
             connection_permit: Arc::clone(&slots).acquire_owned().await.unwrap(),
+            handshake_permit: Arc::clone(&handshake_slots).try_acquire_owned().unwrap(),
         },
     ));
     tokio::task::yield_now().await;
@@ -163,6 +165,7 @@ async fn stop_during_incomplete_handshake_releases_socket_and_connection_permit(
         .unwrap()
         .unwrap();
     assert_eq!(slots.available_permits(), 1);
+    assert_eq!(handshake_slots.available_permits(), 1);
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(1), client.read(&mut [0]))
             .await
@@ -256,6 +259,7 @@ async fn assert_peer_disconnect_cancels_authorization(pending_join: bool, abrupt
         registry: Arc::new(registry),
         stop_signal: signal,
         connection_permit: Arc::clone(&slots).acquire_owned().await.unwrap(),
+        handshake_permit: super::test_handshake_permit(),
     };
     let mut connection = tokio::spawn(async move {
         let (stream, peer) = listener.accept().await.unwrap();
@@ -374,6 +378,7 @@ async fn assert_authorization_timeout_cleans_connection(
         registry: Arc::new(registry),
         stop_signal: signal,
         connection_permit: Arc::clone(&slots).acquire_owned().await.unwrap(),
+        handshake_permit: super::test_handshake_permit(),
     };
     let mut connection = tokio::spawn(async move {
         let (stream, peer) = listener.accept().await.unwrap();

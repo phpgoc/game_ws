@@ -14,10 +14,11 @@ use crate::{
 };
 
 use super::{
-    GameHandler, JoinAuthorization, RuntimeConfig, RuntimeStats, SessionSendError, SessionSender,
-    WEBSOCKET_HANDSHAKE_TIMEOUT, accept_websocket_with_timeout, cleanup_abandoned_room_after,
-    deliver, run_room_runtime, run_room_runtime_until_stopped, runtime_stop_channel,
-    session_sender_channel, tests::TestHandler,
+    GameHandler, JoinAuthorization, MAX_CONCURRENT_HANDSHAKES, RuntimeConfig, RuntimeStats,
+    SessionSendError, SessionSender, WEBSOCKET_HANDSHAKE_TIMEOUT, accept_websocket_with_timeout,
+    cleanup_abandoned_room_after, deliver, run_room_runtime, run_room_runtime_until_stopped,
+    run_room_runtime_until_stopped_with_ready, runtime_stop_channel, session_sender_channel,
+    tests::TestHandler,
 };
 
 #[path = "tests/admission_diagnostics.rs"]
@@ -30,6 +31,8 @@ mod cleanup;
 mod configuration;
 #[path = "tests/failure.rs"]
 mod failure;
+#[path = "tests/handshake_capacity.rs"]
+mod handshake_capacity;
 #[path = "tests/lock_cancellation.rs"]
 mod lock_cancellation;
 #[path = "tests/official_shutdown.rs"]
@@ -48,6 +51,12 @@ mod shutdown_failure;
 mod stop_signal;
 
 struct DefaultHookHandler;
+
+fn test_handshake_permit() -> tokio::sync::OwnedSemaphorePermit {
+    Arc::new(tokio::sync::Semaphore::new(1))
+        .try_acquire_owned()
+        .expect("test handshake slot")
+}
 
 async fn reserve_high_port() -> (TcpListener, u16) {
     loop {
@@ -275,6 +284,7 @@ async fn runtime_stats_expose_empty_room_and_takeover_state() {
         senders: Arc::new(Mutex::new(HashMap::new())),
         listen_addr: "127.0.0.1:12345".parse().expect("parse test address"),
         connection_slots: Arc::new(tokio::sync::Semaphore::new(super::MAX_CONNECTIONS)),
+        handshake_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
     };
 
     assert_eq!(stats.listen_addr().port(), 12345);

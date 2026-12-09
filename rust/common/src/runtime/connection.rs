@@ -9,6 +9,7 @@ pub(super) struct ConnectionContext {
     pub(super) registry: Arc<GameRegistry>,
     pub(super) stop_signal: StopSignal,
     pub(super) connection_permit: OwnedSemaphorePermit,
+    pub(super) handshake_permit: OwnedSemaphorePermit,
 }
 
 struct ConnectionTasks {
@@ -65,6 +66,7 @@ pub(super) async fn handle_connection(
         registry,
         mut stop_signal,
         connection_permit: _connection_permit,
+        handshake_permit,
     } = context;
     let mut websocket_config = WebSocketConfig::default();
     websocket_config.max_message_size = Some(64 * 1024);
@@ -76,6 +78,7 @@ pub(super) async fn handle_connection(
             stream, websocket_config, WEBSOCKET_HANDSHAKE_TIMEOUT,
         ) => result?,
     };
+    drop(handshake_permit);
     let (sink, mut source) = ws.split();
     let (session_sender, rx, mut disconnect_rx) = runtime_session_sender_channel_with_budget(
         OUTBOUND_QUEUE_CAPACITY,
