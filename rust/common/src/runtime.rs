@@ -67,6 +67,9 @@ pub use shutdown::RuntimeShutdownSignal;
 
 mod connection;
 mod handler;
+#[cfg(test)]
+#[path = "runtime/tests/heartbeat_timing.rs"]
+mod heartbeat_timing_tests;
 mod registry;
 mod server;
 
@@ -93,7 +96,7 @@ pub struct RuntimeConfig {
     pub listen_addr: String,
     /// Connection idle timeout. Must be positive and fit the monotonic clock.
     pub idle_timeout: Duration,
-    /// Heartbeat interval. Must be positive and fit the monotonic clock.
+    /// Requested heartbeat interval. The runtime caps it at half of idle_timeout.
     pub heartbeat_interval: Duration,
 }
 
@@ -102,6 +105,10 @@ impl RuntimeConfig {
         anyhow::ensure!(
             !self.idle_timeout.is_zero(),
             "websocket idle_timeout must be greater than zero"
+        );
+        anyhow::ensure!(
+            !(self.idle_timeout / 2).is_zero(),
+            "websocket idle_timeout is too short for a positive heartbeat interval"
         );
         anyhow::ensure!(
             !self.heartbeat_interval.is_zero(),
@@ -118,6 +125,14 @@ impl RuntimeConfig {
         );
         Ok(())
     }
+}
+
+fn default_heartbeat_interval(idle_timeout: Duration) -> Duration {
+    Duration::from_secs(20).min(idle_timeout / 2)
+}
+
+fn effective_heartbeat_interval(requested: Duration, idle_timeout: Duration) -> Duration {
+    requested.min(idle_timeout / 2)
 }
 
 #[derive(Clone)]

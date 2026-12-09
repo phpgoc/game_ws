@@ -110,14 +110,34 @@ async fn invalid_configuration_does_not_reserve_a_port() {
         let error = bind(Some(port)).await.err().unwrap();
         assert!(error.to_string().contains("port must be > 9000"));
     }
-    let error = GameRegistryListener::bind(
-        "invalid-timing",
-        Duration::ZERO,
-        Some("127.0.0.1".into()),
-        None,
-    )
-    .await
-    .err()
-    .unwrap();
-    assert!(error.to_string().contains("idle_timeout"));
+    for idle_timeout in [Duration::ZERO, Duration::from_nanos(1), Duration::MAX] {
+        let error = GameRegistryListener::bind(
+            "invalid-timing",
+            idle_timeout,
+            Some("127.0.0.1".into()),
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("idle_timeout"));
+    }
+}
+
+#[tokio::test]
+async fn prepared_listener_defaults_leave_idle_timeout_margin() {
+    for (idle_timeout, expected) in [
+        (Duration::from_secs(1), Duration::from_millis(500)),
+        (Duration::from_secs(60), Duration::from_secs(20)),
+    ] {
+        let prepared = GameRegistryListener::bind(
+            "default-heartbeat-test",
+            idle_timeout,
+            Some("127.0.0.1".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.config.heartbeat_interval, expected);
+    }
 }

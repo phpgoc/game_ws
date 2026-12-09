@@ -246,7 +246,10 @@ pub(super) async fn run_game_registry_runtime(
         let session_id = next_session.fetch_add(1, Ordering::Relaxed);
         let context = ConnectionContext {
             idle_timeout: config.idle_timeout,
-            heartbeat_interval: config.heartbeat_interval,
+            heartbeat_interval: effective_heartbeat_interval(
+                config.heartbeat_interval,
+                config.idle_timeout,
+            ),
             senders: Arc::clone(&senders),
             registry: Arc::clone(&registry),
             stop_signal: stop_signal.clone(),

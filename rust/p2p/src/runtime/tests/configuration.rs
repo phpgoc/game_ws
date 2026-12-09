@@ -63,8 +63,46 @@ async fn overflowing_idle_timeout_is_rejected_before_readiness_and_accepting_cli
 }
 
 #[tokio::test]
+async fn idle_timeout_too_short_for_positive_heartbeat_is_rejected() {
+    invalid_timing(
+        Duration::from_nanos(1),
+        Duration::from_nanos(1),
+        "idle_timeout is too short for a positive heartbeat interval",
+    )
+    .await;
+}
+
+#[test]
+fn heartbeat_interval_is_capped_to_half_the_idle_timeout() {
+    assert_eq!(
+        super::super::effective_heartbeat_interval(
+            Duration::from_secs(20),
+            Duration::from_secs(180)
+        ),
+        Duration::from_secs(20)
+    );
+    assert_eq!(
+        super::super::effective_heartbeat_interval(
+            Duration::from_secs(60),
+            Duration::from_secs(60)
+        ),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        super::super::effective_heartbeat_interval(Duration::from_secs(5), Duration::from_secs(30)),
+        Duration::from_secs(5)
+    );
+}
+
+#[tokio::test]
 async fn positive_representable_timing_remains_valid() {
-    for duration in [Duration::from_nanos(1), Duration::from_secs(24 * 60 * 60)] {
+    for (idle_timeout, heartbeat_interval) in [
+        (Duration::from_nanos(2), Duration::from_nanos(1)),
+        (
+            Duration::from_secs(48 * 60 * 60),
+            Duration::from_secs(24 * 60 * 60),
+        ),
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (_stop, signal) = watch::channel(true);
@@ -72,8 +110,8 @@ async fn positive_representable_timing_remains_valid() {
         let stats = run_p2p_listener_until_stopped_with_options(
             listener,
             ice_config(),
-            duration,
-            duration,
+            idle_timeout,
+            heartbeat_interval,
             signal,
             Some(ready),
             P2pRuntimeOptions::default(),

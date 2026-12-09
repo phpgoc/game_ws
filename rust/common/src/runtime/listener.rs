@@ -33,7 +33,7 @@ impl GameRegistryListener {
             service_name,
             listen_addr: String::new(),
             idle_timeout,
-            heartbeat_interval: Duration::from_secs(20),
+            heartbeat_interval: super::default_heartbeat_interval(idle_timeout),
         };
         config.validate()?;
         if let Some(port) = port {

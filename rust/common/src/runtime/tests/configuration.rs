@@ -6,16 +6,56 @@ struct UninitializedHandler;
 
 #[test]
 fn representable_positive_timing_remains_valid() {
-    for duration in [Duration::from_nanos(1), Duration::from_secs(24 * 60 * 60)] {
+    for (idle_timeout, heartbeat_interval) in [
+        (Duration::from_nanos(2), Duration::from_nanos(1)),
+        (
+            Duration::from_secs(48 * 60 * 60),
+            Duration::from_secs(24 * 60 * 60),
+        ),
+    ] {
         RuntimeConfig {
             service_name: "valid-timing-test",
             listen_addr: "127.0.0.1:0".into(),
-            idle_timeout: duration,
-            heartbeat_interval: duration,
+            idle_timeout,
+            heartbeat_interval,
         }
         .validate()
         .unwrap();
     }
+}
+
+#[test]
+fn heartbeat_interval_is_capped_to_leave_idle_timeout_margin() {
+    assert_eq!(
+        super::super::default_heartbeat_interval(Duration::from_secs(120)),
+        Duration::from_secs(20)
+    );
+    assert_eq!(
+        super::super::default_heartbeat_interval(Duration::from_secs(30)),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        super::super::default_heartbeat_interval(Duration::from_nanos(1)),
+        Duration::ZERO
+    );
+    assert_eq!(
+        super::super::effective_heartbeat_interval(
+            Duration::from_secs(60),
+            Duration::from_secs(30)
+        ),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        super::super::effective_heartbeat_interval(Duration::from_secs(5), Duration::from_secs(30)),
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        super::super::effective_heartbeat_interval(
+            Duration::from_secs(60),
+            Duration::from_secs(600)
+        ),
+        Duration::from_secs(60)
+    );
 }
 
 impl GameHandler for UninitializedHandler {
@@ -110,6 +150,19 @@ async fn zero_idle_timeout_is_rejected_before_readiness() {
         false,
     )
     .await;
+}
+
+#[tokio::test]
+async fn idle_timeout_too_short_for_heartbeat_is_rejected_before_binding_and_context() {
+    for occupied in [false, true] {
+        assert_invalid_timing(
+            Duration::from_nanos(1),
+            Duration::from_nanos(1),
+            "idle_timeout is too short for a positive heartbeat interval",
+            occupied,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

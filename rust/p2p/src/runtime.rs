@@ -43,6 +43,9 @@ mod dispatch;
 mod dispatch_ordering_tests;
 mod handshake;
 mod heartbeat;
+#[cfg(test)]
+#[path = "runtime/tests/heartbeat_timing.rs"]
+mod heartbeat_timing_tests;
 mod message_queue;
 mod outbound;
 mod rate_limit;
@@ -76,6 +79,10 @@ const MAX_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_RETRY_MIN_DELAY: Duration = Duration::from_millis(100);
 const ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
+
+fn effective_heartbeat_interval(requested: Duration, idle_timeout: Duration) -> Duration {
+    requested.min(idle_timeout / 2)
+}
 
 struct ClientCountGuard {
     client_count: Arc<AtomicUsize>,
@@ -1108,6 +1115,10 @@ async fn run_p2p_listener_inner(
         "P2P idle_timeout must be greater than zero"
     );
     anyhow::ensure!(
+        !(idle_timeout / 2).is_zero(),
+        "P2P idle_timeout is too short for a positive heartbeat interval"
+    );
+    anyhow::ensure!(
         !heartbeat_interval.is_zero(),
         "P2P heartbeat_interval must be greater than zero"
     );
@@ -1120,6 +1131,7 @@ async fn run_p2p_listener_inner(
         now.checked_add(heartbeat_interval).is_some(),
         "P2P heartbeat_interval exceeds the monotonic clock range"
     );
+    let heartbeat_interval = effective_heartbeat_interval(heartbeat_interval, idle_timeout);
     let initial_state = SignalingState::default();
     let queue_budgets = Arc::clone(&initial_state.queue_budgets);
     let state = Arc::new(Mutex::new(initial_state));
