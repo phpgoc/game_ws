@@ -20,6 +20,42 @@ fn channel() -> (Sender, mpsc::Receiver<QueuedMessage>) {
 }
 
 #[test]
+fn stop_blocks_new_requests_but_preserves_already_committed_notifications() {
+    for close_stop_channel in [false, true] {
+        let (disconnect, disconnected) = watch::channel(false);
+        let (sender, mut receiver) = outbound_channel(4, 16, disconnect);
+        let total = Arc::new(Semaphore::new(16));
+        let (stop, signal) = watch::channel(false);
+        let sender = sender
+            .with_runtime_budget(total.clone())
+            .with_stop_signal(signal);
+        let clone = sender.clone();
+        stop.send_replace(false);
+        assert!(
+            sender.can_process_requests(),
+            "false updates are not stop requests"
+        );
+        sender.send(Message::Text("ready".into())).unwrap();
+        drop(receiver.try_recv().unwrap());
+        if close_stop_channel {
+            drop(stop);
+        } else {
+            stop.send_replace(true);
+        }
+        assert!(!clone.can_process_requests());
+        assert_eq!(clone.send(Message::Text("committed".into())), Ok(()));
+        assert!(!*disconnected.borrow());
+        assert_eq!(
+            receiver.try_recv().unwrap().message,
+            Message::Text("committed".into())
+        );
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(sender.budget.available_permits(), 16);
+        assert_eq!(total.available_permits(), 16);
+    }
+}
+
+#[test]
 fn outbound_queue_rejects_more_than_sixty_four_frames() {
     let (sender, _receiver) = channel();
     for _ in 0..64 {

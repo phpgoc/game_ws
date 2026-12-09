@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "join_cancellation/stop.rs"]
+mod stop;
+
 fn request() -> WsP2pJoinRequest {
     WsP2pJoinRequest {
         request_id: None,

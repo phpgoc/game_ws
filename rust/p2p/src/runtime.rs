@@ -221,6 +221,10 @@ async fn forward_signal<'a>(
         .into();
     }
     let state = state.lock().await;
+    // 等待房间锁期间可能已断线或停服，提交前按当前连接状态复查。
+    if !sender.can_process_requests() {
+        return Vec::new().into();
+    }
     let (target, from_position) = {
         let Some(membership) = state.memberships.get(&session_id) else {
             return vec![response_delivery(
@@ -282,6 +286,10 @@ async fn report_network_result<'a>(
     result: WsP2pNetworkResultRequest,
 ) -> PendingDispatch<'a> {
     let mut state = state.lock().await;
+    // 等待房间锁期间可能已断线或停服，提交前按当前连接状态复查。
+    if !sender.can_process_requests() {
+        return Vec::new().into();
+    }
     let (start_state, targets, turn_targets) = {
         let Some(membership) = state.memberships.get(&session_id).cloned() else {
             return vec![response_delivery(
@@ -431,7 +439,9 @@ async fn handle_connection(
         MAX_OUTBOUND_BYTES,
         disconnect.clone(),
     );
-    let sender = sender.with_runtime_budget(Arc::clone(&queue_budgets.outbound));
+    let sender = sender
+        .with_runtime_budget(Arc::clone(&queue_budgets.outbound))
+        .with_stop_signal(stop_signal.clone());
     let heartbeat_sender = sender.clone();
     let writer_disconnect = disconnect.clone();
     let reader_disconnect = disconnect.clone();
@@ -588,6 +598,9 @@ async fn handle_request<'a>(
     sender: Sender,
     request: WsRequest<Value>,
 ) -> PendingDispatch<'a> {
+    if !sender.can_process_requests() {
+        return Vec::new().into();
+    }
     match request.route {
         route if route == P2pRoutes::JOIN as i32 => {
             let Ok(join) = serde_json::from_value::<WsP2pJoinRequest>(request.data) else {
@@ -707,7 +720,7 @@ async fn join_room<'a>(
     };
     let rejection = {
         let state = state.lock().await;
-        if sender.is_closed() {
+        if !sender.can_process_requests() {
             return Vec::new().into();
         }
         if state.memberships.contains_key(&session_id) {
@@ -740,9 +753,9 @@ async fn join_room<'a>(
     };
 
     let mut state = state.lock().await;
-    // 权限 Future 返回 Ready 的同一次 poll 内也可能已收到断线标记。
+    // 权限 Future 返回 Ready 的同一次 poll 内也可能已收到断线或停服标记。
     // 外层 select 不会在 Future 的每个 await 后重新检查，提交席位前必须再确认。
-    if sender.is_closed() {
+    if !sender.can_process_requests() {
         return Vec::new().into();
     }
     let (position, peer, ice_targets, peer_state_targets, start_state_targets, room_is_full) = {
@@ -881,6 +894,10 @@ async fn refresh_ice_config<'a>(
     pairing_id: Option<&str>,
 ) -> PendingDispatch<'a> {
     let state = state.lock().await;
+    // 等待房间锁期间可能已断线或停服，提交前按当前连接状态复查。
+    if !sender.can_process_requests() {
+        return Vec::new().into();
+    }
     let membership_info = {
         state.memberships.get(&session_id).and_then(|membership| {
             let room = state.rooms.get(&membership.key)?;

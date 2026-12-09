@@ -31,6 +31,7 @@ pub(super) struct Sender {
     budget: Arc<Semaphore>,
     runtime_budget: Option<Arc<Semaphore>>,
     disconnect: watch::Sender<bool>,
+    stop_signal: Option<watch::Receiver<bool>>,
 }
 
 pub(super) struct QueuedMessage {
@@ -45,6 +46,11 @@ pub(super) struct BytePermit {
 }
 
 impl Sender {
+    pub(super) fn with_stop_signal(mut self, signal: watch::Receiver<bool>) -> Self {
+        self.stop_signal = Some(signal);
+        self
+    }
+
     pub(super) fn with_runtime_budget(mut self, budget: Arc<Semaphore>) -> Self {
         self.runtime_budget = Some(budget);
         self
@@ -52,6 +58,15 @@ impl Sender {
 
     pub(super) fn is_closed(&self) -> bool {
         *self.disconnect.borrow() || self.tx.is_closed()
+    }
+
+    /// 取消后不再开始或提交请求；已提交的通知仍通过原发送路径按序入队。
+    pub(super) fn can_process_requests(&self) -> bool {
+        !self.is_closed()
+            && self
+                .stop_signal
+                .as_ref()
+                .is_none_or(|signal| !*signal.borrow() && signal.has_changed().is_ok())
     }
 
     pub(super) fn send(&self, message: Message) -> Result<(), SendError> {
@@ -107,6 +122,7 @@ pub(super) fn message_channel(
             budget: Arc::new(Semaphore::new(max_bytes)),
             runtime_budget: None,
             disconnect,
+            stop_signal: None,
         },
         rx,
     )

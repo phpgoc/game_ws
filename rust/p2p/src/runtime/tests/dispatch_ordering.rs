@@ -218,13 +218,12 @@ async fn replacement_waits_and_receives_peer_state_only_after_old_peer_left() {
 #[tokio::test]
 async fn a_full_queue_does_not_prevent_the_other_peer_receiving_committed_state() {
     let (state, first, mut first_rx, mut second_rx) = paired().await;
-    while first.send(Message::Ping(Vec::new().into())).is_ok() {}
     let dispatch = report_network_result(
         &state,
         &ice(),
         &P2pRuntimeOptions::default(),
         1,
-        first,
+        first.clone(),
         WsP2pNetworkResultRequest {
             request_id: None,
             pairing_id: None,
@@ -232,6 +231,8 @@ async fn a_full_queue_does_not_prevent_the_other_peer_receiving_committed_state(
         },
     )
     .await;
+    // 先提交状态，再模拟请求者队列溢出；已提交通知仍须送给另一位玩家。
+    while first.send(Message::Ping(Vec::new().into())).is_ok() {}
     deliver(dispatch);
     let events = drain(&mut second_rx);
     assert_eq!(events.len(), 1);
