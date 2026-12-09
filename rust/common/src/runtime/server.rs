@@ -133,6 +133,7 @@ pub(super) async fn run_game_registry_runtime(
         .local_addr()
         .context("read websocket listen address")?;
     let senders: SessionSenders = Arc::new(Mutex::new(HashMap::new()));
+    let connection_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let stats = RuntimeStats {
         room_services: registry
             .slots
@@ -141,6 +142,8 @@ pub(super) async fn run_game_registry_runtime(
             .collect(),
         senders: Arc::clone(&senders),
         listen_addr,
+        #[cfg(test)]
+        connection_slots: Arc::clone(&connection_slots),
     };
     let startup = async {
         registry.set_context(Arc::clone(&senders)).await?;
@@ -175,8 +178,8 @@ pub(super) async fn run_game_registry_runtime(
     let registry = Arc::new(registry);
 
     let next_session = Arc::new(AtomicU64::new(1));
-    let connection_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut accept_retry_delay = ACCEPT_RETRY_MIN_DELAY;
+    let mut connection_limit_diagnostics = diagnostics::ConnectionLimitDiagnostics::new();
     let mut connections = JoinSet::new();
 
     loop {
@@ -212,12 +215,14 @@ pub(super) async fn run_game_registry_runtime(
             }
         };
         let Ok(connection_permit) = Arc::clone(&connection_slots).try_acquire_owned() else {
-            warn!(
-                target: "lan_game_security",
-                peer = %peer,
-                max_connections = MAX_CONNECTIONS,
-                "connection limit reached"
-            );
+            if let Some(rejected_connections) = connection_limit_diagnostics.record() {
+                report_admission_limit(
+                    rejected_connections,
+                    "connections",
+                    MAX_CONNECTIONS,
+                    config.service_name,
+                );
+            }
             drop(stream);
             continue;
         };
@@ -247,6 +252,15 @@ pub(super) async fn run_game_registry_runtime(
         });
     }
 
+    if let Some(rejected_connections) = connection_limit_diagnostics.finish() {
+        report_admission_limit(
+            rejected_connections,
+            "connections",
+            MAX_CONNECTIONS,
+            config.service_name,
+        );
+    }
+
     // 先停止接受连接，再等所有连接完成自己的异步会话清理；不能直接 abort，
     // 否则已登记的房间成员和发送器会留在 RuntimeStats 中。
     drop(listener);
@@ -260,6 +274,22 @@ pub(super) async fn run_game_registry_runtime(
     // 等待期间不持有房间锁，允许已派发任务完成创建、结算及首次结束标记。
     lifecycle::close_games(&registry).await?;
     Ok(stats)
+}
+
+fn report_admission_limit(
+    rejected_connections: u64,
+    admission_stage: &'static str,
+    admission_limit: usize,
+    service: &'static str,
+) {
+    warn!(
+        target: "lan_game_security",
+        rejected_connections,
+        admission_stage,
+        admission_limit,
+        service,
+        "connection admission limit reached; excess connections closed"
+    );
 }
 
 fn next_accept_retry_delay(current: Duration) -> Duration {

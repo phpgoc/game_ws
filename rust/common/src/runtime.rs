@@ -124,6 +124,8 @@ pub struct RuntimeStats {
     room_services: Vec<Arc<Mutex<RoomService>>>,
     senders: SessionSenders,
     listen_addr: SocketAddr,
+    #[cfg(test)]
+    connection_slots: Arc<Semaphore>,
 }
 
 pub struct RuntimeStopHandle {

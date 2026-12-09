@@ -1,9 +1,44 @@
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 use crate::{SessionId, TransportError};
 use tokio_tungstenite::tungstenite::Error as WebSocketError;
 
 const MAX_LOGGED_INVALID_FRAMES: u64 = 4;
+const CONNECTION_LIMIT_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
+pub(super) struct ConnectionLimitDiagnostics {
+    last_report: Instant,
+    pending: u64,
+}
+
+impl ConnectionLimitDiagnostics {
+    pub(super) fn new() -> Self {
+        Self {
+            last_report: Instant::now(),
+            pending: 0,
+        }
+    }
+
+    pub(super) fn record(&mut self) -> Option<u64> {
+        self.record_at(Instant::now())
+    }
+
+    fn record_at(&mut self, now: Instant) -> Option<u64> {
+        self.pending = self.pending.saturating_add(1);
+        if now.saturating_duration_since(self.last_report) < CONNECTION_LIMIT_REPORT_INTERVAL {
+            return None;
+        }
+        self.last_report = now;
+        Some(std::mem::take(&mut self.pending))
+    }
+
+    pub(super) fn finish(self) -> Option<u64> {
+        (self.pending > 0).then_some(self.pending)
+    }
+}
 
 pub(super) struct InvalidFrameDiagnostics {
     session_id: SessionId,
@@ -89,3 +124,7 @@ pub(super) fn connection_reset(session_id: SessionId, peer: SocketAddr, error: &
         "connection reset, treating as disconnect"
     );
 }
+
+#[cfg(test)]
+#[path = "diagnostics/tests.rs"]
+mod tests;

@@ -20,6 +20,8 @@ use super::{
     session_sender_channel, tests::TestHandler,
 };
 
+#[path = "tests/admission_diagnostics.rs"]
+mod admission_diagnostics;
 #[path = "tests/authorization_capacity.rs"]
 mod authorization_capacity;
 #[path = "tests/cleanup.rs"]
@@ -272,6 +274,7 @@ async fn runtime_stats_expose_empty_room_and_takeover_state() {
         room_services: vec![Arc::new(Mutex::new(RoomService::default()))],
         senders: Arc::new(Mutex::new(HashMap::new())),
         listen_addr: "127.0.0.1:12345".parse().expect("parse test address"),
+        connection_slots: Arc::new(tokio::sync::Semaphore::new(super::MAX_CONNECTIONS)),
     };
 
     assert_eq!(stats.listen_addr().port(), 12345);
