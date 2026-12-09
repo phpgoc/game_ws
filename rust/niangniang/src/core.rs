@@ -67,7 +67,7 @@ fn legal_play(cards: &[i32], hand: &[i32], level: i32, previous: &[i32]) -> bool
 }
 
 /// 当前动作后的下一位和是否清空桌面。已走完的座位不再响应，盖牌重置过牌由调用方处理。
-fn next_seat(
+pub(crate) fn next_seat(
     player_count: usize,
     position: usize,
     owner: usize,
