@@ -202,6 +202,7 @@ pub(super) fn start_loop(
     states: Registry,
     guard: ws_common::GameLoopGuard,
 ) {
+    let pending = ws_common::GameLoopRegistration::new(key.clone(), &round, &states);
     let supervisor_service = Arc::clone(&service);
     let supervisor_senders = Arc::clone(&senders);
     let active = ActiveRoom {
@@ -215,7 +216,7 @@ pub(super) fn start_loop(
     guard.spawn(
         supervisor_service,
         supervisor_senders,
-        active.run(calculation_slots(), AutomaticTurn::calculate),
+        pending.run(active.run(calculation_slots(), AutomaticTurn::calculate)),
     );
 }
 

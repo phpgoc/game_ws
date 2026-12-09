@@ -370,7 +370,8 @@ pub(crate) fn start_game_loop(
     // 时不会被上一局残留任务阻塞。
     let supervisor_service = Arc::clone(&room_service);
     let supervisor_senders = Arc::clone(&senders);
-    guard.spawn(supervisor_service, supervisor_senders, async move {
+    let pending = ws_common::GameLoopRegistration::new(room_key.clone(), &state, &loop_states);
+    let game_loop = async move {
         let common = { Arc::clone(&state.lock().unwrap().base) };
         let configs: HashMap<String, i32> = room_service
             .lock()
@@ -487,7 +488,12 @@ pub(crate) fn start_game_loop(
         if should_cleanup {
             room.clear_room_game_state_if_same(&room_key, &common);
         }
-    });
+    };
+    guard.spawn(
+        supervisor_service,
+        supervisor_senders,
+        pending.run(game_loop),
+    );
 }
 
 #[cfg(test)]

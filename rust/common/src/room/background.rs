@@ -1,3 +1,6 @@
+mod registration;
+pub use registration::GameLoopRegistration;
+
 use std::{
     future::Future,
     panic::AssertUnwindSafe,

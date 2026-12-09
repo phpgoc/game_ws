@@ -32,7 +32,7 @@ use share_type_public::{
     ws::{WsMessageEvent, WsNameEvent},
 };
 
-pub use background::GameLoopGuard;
+pub use background::{GameLoopGuard, GameLoopRegistration};
 pub(crate) use failure::GameRequestFailureToken;
 pub use model::{
     ClientRequest, Delivery, Dispatch, OutboundPayload, RequestResponse, RoomIdentity, SessionId,

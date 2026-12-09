@@ -826,7 +826,8 @@ pub(crate) fn start_game_loop(
 ) {
     let supervisor_service = Arc::clone(&room_service);
     let supervisor_senders = Arc::clone(&senders);
-    guard.spawn(supervisor_service, supervisor_senders, async move {
+    let pending = ws_common::GameLoopRegistration::new(room_key.clone(), &state, &loop_states);
+    let game_loop = async move {
         let identity = LoopIdentity::new(&room_key, &state, &loop_states);
         let sorted_positions: Vec<usize> = {
             let s = state.lock().unwrap();
@@ -1032,7 +1033,12 @@ pub(crate) fn start_game_loop(
         }
 
         identity.cleanup(&room_service).await;
-    });
+    };
+    guard.spawn(
+        supervisor_service,
+        supervisor_senders,
+        pending.run(game_loop),
+    );
 }
 
 /// Get the per-turn timeout for the current position:

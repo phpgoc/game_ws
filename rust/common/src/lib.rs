@@ -41,8 +41,8 @@ pub use official::{
     OfficialPlayerSession,
 };
 pub use room::{
-    ClientRequest, Delivery, Dispatch, GameLoopGuard, OfficialStartIdentity, OutboundPayload,
-    RequestResponse, RoomIdentity, RoomService, SessionId, SettingsBuilderResult,
+    ClientRequest, Delivery, Dispatch, GameLoopGuard, GameLoopRegistration, OfficialStartIdentity,
+    OutboundPayload, RequestResponse, RoomIdentity, RoomService, SessionId, SettingsBuilderResult,
 };
 pub use runtime::{
     GameHandler, GameRegistry, GameRegistryListener, JoinAuthorization, JoinAuthorizationFuture,

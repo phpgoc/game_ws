@@ -334,7 +334,8 @@ pub(crate) fn start_game_loop(
 ) {
     let supervisor_service = Arc::clone(&room_service);
     let supervisor_senders = Arc::clone(&senders);
-    guard.spawn(supervisor_service, supervisor_senders, async move {
+    let pending = ws_common::GameLoopRegistration::new(room_key.clone(), &state, &states);
+    let game_loop = async move {
         let common = Arc::clone(&state.lock().expect("dominoes state lock").base);
         let game = GameLoop {
             key: room_key,
@@ -366,7 +367,12 @@ pub(crate) fn start_game_loop(
             }
         }
         game.cleanup().await;
-    });
+    };
+    guard.spawn(
+        supervisor_service,
+        supervisor_senders,
+        pending.run(game_loop),
+    );
 }
 
 #[cfg(test)]

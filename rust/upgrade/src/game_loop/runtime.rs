@@ -28,7 +28,10 @@ pub(super) fn start(
     states: StateRegistry,
     guard: ws_common::GameLoopGuard,
 ) {
-    guard.spawn(Arc::clone(&service), Arc::clone(&senders), async move {
+    let pending = ws_common::GameLoopRegistration::new(key.clone(), &state, &states);
+    let supervisor_service = Arc::clone(&service);
+    let supervisor_senders = Arc::clone(&senders);
+    let game_loop = async move {
         let common = state.lock().unwrap().base.clone();
         let configs = {
             let room = service.lock().await;
@@ -50,7 +53,12 @@ pub(super) fn start(
         }
         .run()
         .await;
-    });
+    };
+    guard.spawn(
+        supervisor_service,
+        supervisor_senders,
+        pending.run(game_loop),
+    );
 }
 
 impl Loop {
