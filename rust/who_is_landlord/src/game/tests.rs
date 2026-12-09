@@ -162,8 +162,24 @@ fn room_requires_three_players_owner_start_and_reports_ai_capability() {
 fn private_snapshot_survives_reconnect_and_new_hand_uses_new_lifecycle() {
     let mut handler = WhoIsLandlordHandler::default();
     let mut service = RoomService::default();
+    let mut rejoin_token = None;
     for i in 1..=3 {
-        join(&mut handler, &mut service, i, &format!("p{i}"));
+        let joined = join(&mut handler, &mut service, i, &format!("p{i}"));
+        if i == 2 {
+            rejoin_token = joined
+                .messages
+                .iter()
+                .find_map(|delivery| match &delivery.payload {
+                    OutboundPayload::Response(RequestResponse::WithData(response))
+                        if response.route == Routes::JOIN as i32 =>
+                    {
+                        response.data["rejoin_token"]
+                            .as_str()
+                            .map(ToOwned::to_owned)
+                    }
+                    _ => None,
+                });
+        }
     }
     request(
         &mut handler,
@@ -174,14 +190,38 @@ fn private_snapshot_survives_reconnect_and_new_hand_uses_new_lifecycle() {
     );
     let old_base = service.room_common_state("test-room").unwrap();
     let old_round = handler.states.lock().unwrap()["test-room"].clone();
+    let expected = old_round.lock().unwrap().core.state_for(1);
     service.disconnect(2);
-    let rejoin = join(&mut handler, &mut service, 99, "p2");
+    // 回传 JOIN 响应中的可选凭据，兼容各构建的协议能力。
+    let rejoin = request(
+        &mut handler,
+        &mut service,
+        99,
+        Routes::JOIN as i32,
+        json!({"name":"p2", "password":"test-room", "game_id":12,
+            "rejoin_token":rejoin_token}),
+    );
     assert!(response(
         &rejoin,
         Routes::JOIN as i32,
         WsResponseCode::JOINED
     ));
-    assert!(rejoin.messages.iter().any(|m| m.recipient == 99 && matches!(&m.payload,OutboundPayload::Event(e) if e.code == 6001 && e.data["self_position"] == 1)));
+    let restored = rejoin
+        .messages
+        .iter()
+        .find_map(|delivery| match &delivery.payload {
+            OutboundPayload::Event(event)
+                if delivery.recipient == 99 && event.code == WhoIsLandlordWsCode::STATE as i32 =>
+            {
+                Some(serde_json::from_value::<WhoIsLandlordStateEvent>(event.data.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .expect("successful rejoin restores the private snapshot");
+    assert_eq!(restored.self_position, 1);
+    assert_eq!(restored.hand, expected.hand);
+    assert_eq!(restored.match_id, expected.match_id);
+    assert_eq!(restored.landlord_position, expected.landlord_position);
     old_round.lock().unwrap().core.phase = WhoIsLandlordPhase::SETTLEMENT;
     let next = request(
         &mut handler,
