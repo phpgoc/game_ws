@@ -283,7 +283,6 @@ impl RoomService {
             return dispatch;
         }
 
-
         // — 检查名字唯一性 & 空位 —
         let max_players = self
             .rooms
