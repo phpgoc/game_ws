@@ -283,16 +283,6 @@ impl RoomService {
             return dispatch;
         }
 
-        // — 离开旧房间 —
-        let old_room = self
-            .sessions
-            .get(&session_id)
-            .and_then(|item| item.room_key.clone());
-        if old_room.as_ref() != Some(&password) {
-            let mut tmp = self.sessions.remove(&session_id).unwrap_or_default();
-            self.remove_from_current_room(session_id, &mut tmp, &mut dispatch);
-            self.sessions.insert(session_id, tmp);
-        }
 
         // — 检查名字唯一性 & 空位 —
         let max_players = self
@@ -342,6 +332,16 @@ impl RoomService {
                 Routes::JOIN as i32,
                 WsResponseCode::NO_PERMISSION,
             );
+        }
+        // — 离开旧房间 —
+        let old_room = self
+            .sessions
+            .get(&session_id)
+            .and_then(|item| item.room_key.clone());
+        if old_room.as_ref() != Some(&password) {
+            let mut tmp = self.sessions.remove(&session_id).unwrap_or_default();
+            self.remove_from_current_room(session_id, &mut tmp, &mut dispatch);
+            self.sessions.insert(session_id, tmp);
         }
 
         // — 加入 —

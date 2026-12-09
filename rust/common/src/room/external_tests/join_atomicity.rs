@@ -133,6 +133,39 @@ fn full_room_rejection_leaves_the_new_session_unbound() {
 }
 
 #[test]
+fn failed_room_switch_preserves_the_existing_membership() {
+    let mut service = RoomService::default();
+    let joined = join(&mut service, 1, "owner", "current-room", None);
+    assert!(has_response(&joined, Routes::JOIN, WsResponseCode::JOINED));
+
+    for session in 2..=5 {
+        let accepted = join(
+            &mut service,
+            session,
+            &format!("target-{session}"),
+            "full-target-room",
+            None,
+        );
+        assert!(has_response(
+            &accepted,
+            Routes::JOIN,
+            WsResponseCode::JOINED
+        ));
+    }
+    let existing_members = service.room_members("current-room");
+
+    let rejected = join(&mut service, 1, "owner", "full-target-room", None);
+    assert!(has_response(
+        &rejected,
+        Routes::JOIN,
+        WsResponseCode::NO_PERMISSION
+    ));
+    assert_eq!(service.room_key_of(1).as_deref(), Some("current-room"));
+    assert_eq!(service.room_members("current-room"), existing_members);
+    assert_eq!(service.room_count(), 2);
+}
+
+#[test]
 fn successful_join_commits_the_verified_identity_to_the_session_and_seat() {
     let mut service = RoomService::default();
     join(&mut service, 1, "owner", ROOM, Some(41));
