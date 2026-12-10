@@ -58,13 +58,15 @@ fn count_task_failure(
     result: Result<anyhow::Result<()>, tokio::task::JoinError>,
     failed_tasks: &mut usize,
 ) {
-    let error = match result {
+    let failure_kind = match result {
         Ok(Ok(())) => return,
-        Ok(Err(error)) => error,
-        Err(error) => error.into(),
+        Ok(Err(_)) => "task_error",
+        Err(error) if error.is_panic() => "panic",
+        Err(error) if error.is_cancelled() => "cancelled",
+        Err(_) => "join_error",
     };
     *failed_tasks = failed_tasks.saturating_add(1);
-    tracing::error!(error = %format_args!("{error:#}"), "official background task failed");
+    tracing::error!(failure_kind, "official background task failed");
 }
 
 pub(crate) async fn drain_official_tasks(mut drain: OfficialTaskDrain) -> usize {

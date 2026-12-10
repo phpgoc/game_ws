@@ -1,6 +1,56 @@
 use super::*;
-use std::time::Duration;
+use std::{process::Command, time::Duration};
 use tokio::sync::oneshot;
+use tracing_subscriber::util::SubscriberInitExt;
+
+#[tokio::test]
+async fn task_failure_logs_classify_errors_without_logging_their_contents() {
+    const CHILD_ENV: &str = "WS_COMMON_OFFICIAL_TASK_LOG_CHILD";
+    const PRIVATE_MARKER: &str = "private-task-error-marker";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let _guard = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::ERROR)
+            .with_writer(std::io::stderr)
+            .finish()
+            .set_default();
+        let tasks = OfficialTasks::default();
+        let private_error = format!("{PRIVATE_MARKER}\n{}", "x".repeat(16 * 1024));
+        assert!(ready(&tasks).spawn_settlement(move |_| async move {
+            Err::<(), _>(anyhow::anyhow!(private_error))
+        }));
+        assert_eq!(drain_official_tasks(tasks.close()).await, 1);
+        return;
+    }
+
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "official::tests::task_failure_logs_classify_errors_without_logging_their_contents",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    let logs = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        output.status.success(),
+        "task log subprocess failed: {logs}"
+    );
+    assert!(
+        logs.contains("failure_kind=\"task_error\""),
+        "failure category is retained: {logs}"
+    );
+    assert!(
+        !logs.contains(PRIVATE_MARKER),
+        "error contents must not enter service logs"
+    );
+    assert!(
+        logs.len() < 1024,
+        "log size must not scale with task error contents"
+    );
+}
 
 #[tokio::test]
 async fn rejected_settlement_does_not_call_its_future_constructor() {
