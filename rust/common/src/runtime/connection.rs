@@ -1,5 +1,6 @@
 //! 单条连接的有界收发、请求分发与断连清理。
 
+use super::transport::ConnectionTasks;
 use super::*;
 use serde::Deserialize;
 
@@ -11,20 +12,6 @@ pub(super) struct ConnectionContext {
     pub(super) stop_signal: StopSignal,
     pub(super) connection_permit: OwnedSemaphorePermit,
     pub(super) handshake_permit: OwnedSemaphorePermit,
-}
-
-struct ConnectionTasks {
-    reader: tokio::task::JoinHandle<()>,
-    writer: tokio::task::JoinHandle<()>,
-    heartbeat: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for ConnectionTasks {
-    fn drop(&mut self) {
-        self.reader.abort();
-        self.writer.abort();
-        self.heartbeat.abort();
-    }
 }
 
 pub(super) struct MessageRateLimiter {
@@ -54,12 +41,15 @@ impl MessageRateLimiter {
     }
 }
 
-pub(super) async fn handle_connection(
-    stream: TcpStream,
+pub(super) async fn handle_connection<S>(
+    stream: S,
     peer: SocketAddr,
     session_id: SessionId,
     context: ConnectionContext,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let ConnectionContext {
         idle_timeout,
         heartbeat_interval,
@@ -600,10 +590,7 @@ pub(super) async fn handle_connection(
     invalid_frame_diagnostics.finish();
 
     // 无论循环返回错误还是 panic，先关闭传输任务，避免已失效会话继续占用 socket。
-    tasks.reader.abort();
-    tasks.writer.abort();
-    tasks.heartbeat.abort();
-    let _ = tokio::join!(&mut tasks.reader, &mut tasks.writer, &mut tasks.heartbeat);
+    tasks.shutdown().await;
     // 排队请求已取消，不再等待房间锁才释放其 payload 和全服入站预算。
     // 读取任务已结束，丢弃 receiver 后不会再有新帧入队。
     drop(incoming);
@@ -641,11 +628,14 @@ pub(super) async fn handle_connection(
     }
 }
 
-pub(super) async fn accept_websocket_with_timeout(
-    stream: TcpStream,
+pub(super) async fn accept_websocket_with_timeout<S>(
+    stream: S,
     config: WebSocketConfig,
     handshake_timeout: Duration,
-) -> anyhow::Result<tokio_tungstenite::WebSocketStream<TcpStream>> {
+) -> anyhow::Result<tokio_tungstenite::WebSocketStream<S>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     tokio::time::timeout(
         handshake_timeout,
         accept_async_with_config(stream, Some(config)),

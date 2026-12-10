@@ -14,8 +14,10 @@ use std::{
 
 use anyhow::Context;
 use futures_util::{FutureExt, StreamExt};
+#[cfg(test)]
+use tokio::net::TcpStream;
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::JoinSet,
 };

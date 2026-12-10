@@ -8,6 +8,7 @@ use crate::runtime::{
 };
 use tokio_tungstenite::tungstenite::Message;
 
+mod cleanup;
 mod writer;
 
 #[tokio::test]
