@@ -77,9 +77,24 @@ impl GameRegistry {
         Ok(())
     }
 
-    pub(super) async fn set_context(&self, senders: SessionSenders) -> anyhow::Result<()> {
+    /// 返回 false 表示在初始化完成前收到停止，不再调用后续处理器。
+    pub(super) async fn set_context(
+        &self,
+        senders: SessionSenders,
+        stop: &mut StopSignal,
+        startup_stop: &mut StopSignal,
+    ) -> anyhow::Result<bool> {
         for (index, slot) in self.slots.iter().enumerate() {
-            let mut handler = slot.handler.lock().await;
+            let mut handler = tokio::select! {
+                biased;
+                _ = stop.stopped() => return Ok(false),
+                _ = startup_stop.stopped() => return Ok(false),
+                handler = slot.handler.lock() => handler,
+            };
+            // 取得锁的同一次轮询也可能触发停止；不能再提交初始化副作用。
+            if stop.is_stopped_or_disconnected() || startup_stop.is_stopped_or_disconnected() {
+                return Ok(false);
+            }
             let initialized = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 handler.set_context(Arc::clone(&senders), Arc::clone(&slot.room_service));
             }));
@@ -90,8 +105,13 @@ impl GameRegistry {
                 discard_callback_panic(panic);
                 anyhow::bail!("game context initialization panicked in slot {index}");
             }
+            // 初始化回调可以同步请求停止；检查后再进入下一个处理器。
+            if stop.is_stopped_or_disconnected() || startup_stop.is_stopped_or_disconnected() {
+                return Ok(false);
+            }
         }
-        Ok(())
+        // 最后一个同步回调也可能发出停止，不能继续报告启动就绪。
+        Ok(!stop.is_stopped_or_disconnected() && !startup_stop.is_stopped_or_disconnected())
     }
 
     pub(super) fn slot_for_game_id(

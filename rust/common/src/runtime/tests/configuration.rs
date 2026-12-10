@@ -249,8 +249,7 @@ async fn multi_game_runtime_rejects_invalid_timing_before_context_and_readiness(
 
 #[tokio::test]
 async fn disconnected_ready_receiver_fails_startup() {
-    let (stop, signal) = runtime_stop_channel();
-    stop.stop();
+    let (_stop, signal) = runtime_stop_channel();
     let (ready, receiver) = std::sync::mpsc::sync_channel(1);
     drop(receiver);
     let result = crate::run_room_runtime_until_stopped_with_ready(
@@ -294,8 +293,7 @@ async fn full_ready_channel_fails_without_blocking_runtime_worker() {
         let _ = completion.recv_timeout(Duration::from_secs(5));
         receiver.recv().unwrap();
     });
-    let (stop, signal) = runtime_stop_channel();
-    stop.stop();
+    let (_stop, signal) = runtime_stop_channel();
     let result =
         crate::run_room_runtime_until_stopped_with_ready(config, DefaultHookHandler, signal, ready)
             .await;

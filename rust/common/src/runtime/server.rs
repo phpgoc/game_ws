@@ -107,8 +107,9 @@ pub(super) async fn run_game_registry_runtime_until_stopped_inner(
     listener: Option<TcpListener>,
 ) -> anyhow::Result<RuntimeStats> {
     let (stop, signal) = runtime_stop_channel();
+    let startup_stop = stop_signal.clone();
     lifecycle::run_owned_runtime(
-        run_game_registry_runtime(config, registry, signal, ready, listener),
+        run_game_registry_runtime(config, registry, signal, startup_stop, ready, listener),
         stop,
         stop_signal,
     )
@@ -119,6 +120,7 @@ pub(super) async fn run_game_registry_runtime(
     config: RuntimeConfig,
     registry: GameRegistry,
     mut stop_signal: StopSignal,
+    mut startup_stop: StopSignal,
     ready: Option<SyncSender<RuntimeStats>>,
     listener: Option<TcpListener>,
 ) -> anyhow::Result<RuntimeStats> {
@@ -150,7 +152,15 @@ pub(super) async fn run_game_registry_runtime(
         handshake_slots: Arc::clone(&handshake_slots),
     };
     let startup = async {
-        registry.set_context(Arc::clone(&senders)).await?;
+        if !registry
+            .set_context(Arc::clone(&senders), &mut stop_signal, &mut startup_stop)
+            .await?
+        {
+            return anyhow::Ok(false);
+        }
+        if stop_signal.is_stopped_or_disconnected() || startup_stop.is_stopped_or_disconnected() {
+            return anyhow::Ok(false);
+        }
         if let Some(ready) = ready {
             ready.try_send(stats.clone()).map_err(|error| match error {
                 std::sync::mpsc::TrySendError::Full(_) => {
@@ -161,9 +171,14 @@ pub(super) async fn run_game_registry_runtime(
                 }
             })?;
         }
-        anyhow::Ok(())
+        anyhow::Ok(true)
     }
     .await;
+    if matches!(&startup, Ok(false)) {
+        drop(listener);
+        lifecycle::close_games(&registry).await?;
+        return Ok(stats);
+    }
     if let Err(startup_error) = startup {
         // 初始化回调可能已登记房间和官方任务。先释放端口，再走正常清理，
         // 避免提前返回给宿主，导致数据库在已登记的结算完成前关闭。

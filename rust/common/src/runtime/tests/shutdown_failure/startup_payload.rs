@@ -125,10 +125,16 @@ async fn context_payload_is_disposed_outside_the_handler_lock_without_escaping()
     for recursive in [false, true] {
         let mut registry = super::super::super::GameRegistry::new();
         let probe = register_failing_handler(&mut registry, recursive);
+        let (_stop, mut signal) = runtime_stop_channel();
+        let mut startup_stop = signal.clone();
         let result = contained(
-            AssertUnwindSafe(registry.set_context(Arc::new(Mutex::new(HashMap::new()))))
-                .catch_unwind()
-                .await,
+            AssertUnwindSafe(registry.set_context(
+                Arc::new(Mutex::new(HashMap::new())),
+                &mut signal,
+                &mut startup_stop,
+            ))
+            .catch_unwind()
+            .await,
         )
         .expect("initialization must return an error rather than unwind");
         let error = result.unwrap_err();
@@ -193,6 +199,7 @@ async fn recursive_startup_payload_still_stops_rooms_releases_port_and_drains_ac
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (_stop, signal) = runtime_stop_channel();
+    let startup_stop = signal.clone();
     let (ready, listening) = std::sync::mpsc::sync_channel(1);
     // 直接运行内部 Future，旧实现的 panic 可由测试捕获而不会析构递归载荷。
     let mut server = tokio::spawn(async move {
@@ -206,6 +213,7 @@ async fn recursive_startup_payload_still_stops_rooms_releases_port_and_drains_ac
                 },
                 registry,
                 signal,
+                startup_stop,
                 Some(ready),
                 Some(listener),
             ))

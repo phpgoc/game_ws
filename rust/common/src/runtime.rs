@@ -352,6 +352,10 @@ impl StopSignal {
         *self.rx.borrow()
     }
 
+    fn is_stopped_or_disconnected(&self) -> bool {
+        self.is_stopped() || self.rx.has_changed().is_err()
+    }
+
     fn new(rx: watch::Receiver<bool>) -> Self {
         Self { rx }
     }

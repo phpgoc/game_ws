@@ -148,6 +148,7 @@ async fn check_waiting_request(end: EndConnection) {
             heartbeat_interval: Duration::from_secs(30),
         },
         registry,
+        signal.clone(),
         signal,
         Some(ready_tx),
         None,
