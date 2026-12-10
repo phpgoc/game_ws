@@ -815,7 +815,6 @@ async fn background_task_prunes_retired_table_data_without_an_active_hand() {
 }
 
 #[test]
-#[test]
 fn invalid_raise_leaves_the_live_hand_and_turn_unchanged() {
     let handler = HoldemGameHandler::default();
     let mut room = RoomService::default();
@@ -911,6 +910,7 @@ fn bet_or_raise_must_be_funded_but_explicit_short_all_in_is_legal() {
     }
 }
 
+#[test]
 fn room_handlers_reject_malformed_plays_and_a_table_below_minimum_size() {
     let handler = HoldemGameHandler::default();
     let mut room = RoomService::default();
