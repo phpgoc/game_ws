@@ -1,5 +1,5 @@
 use super::*;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn handshake_slots(stats: &P2pRuntimeStats, expected: usize) {
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -98,4 +98,59 @@ async fn handshake_limit_preserves_existing_peer_and_allows_retry_after_disconne
         stats.handshake_slots.available_permits(),
         MAX_CONCURRENT_HANDSHAKES
     );
+}
+
+#[tokio::test]
+async fn connection_churn_preserves_new_handshakes_live_peers_and_shutdown_capacity() {
+    let (stop, stats, address, server) = start(P2pRuntimeOptions::default()).await;
+    let url = format!("ws://{address}");
+    let (mut existing, _) = connect_async(&url).await.unwrap();
+    join(&mut existing, "existing").await;
+    joined(&mut existing).await;
+    for sequence in 0..4u8 {
+        let failures = futures_util::future::join_all((0..32).map(|_| async {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .ok();
+            let mut buffer = Vec::new();
+            let _ = client.read_to_end(&mut buffer).await;
+        }));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let ((), replacement) = tokio::join!(
+                async {
+                    failures.await;
+                },
+                connect_async(&url)
+            );
+            drop(replacement.unwrap());
+            existing
+                .send(Message::Ping(vec![sequence].into()))
+                .await
+                .unwrap();
+            loop {
+                if let Message::Pong(payload) = existing.next().await.unwrap().unwrap() {
+                    assert_eq!(payload.as_ref(), &[sequence]);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("connection churn must preserve handshakes and the existing P2P peer");
+    }
+    assert_eq!(stats.state.lock().await.memberships.len(), 1);
+    stop.send_replace(true);
+    let stopped = tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.client_count(), 0);
+    assert_eq!(stopped.room_count().await, 0);
+    assert_eq!(
+        stats.handshake_slots.available_permits(),
+        MAX_CONCURRENT_HANDSHAKES
+    );
+    let _rebound = tokio::net::TcpListener::bind(address).await.unwrap();
 }

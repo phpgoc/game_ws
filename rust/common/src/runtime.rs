@@ -57,6 +57,7 @@ mod heartbeat;
 mod inbound_queue;
 mod lifecycle;
 mod listener;
+mod listener_events;
 mod message_queue;
 mod outbound;
 mod shutdown;

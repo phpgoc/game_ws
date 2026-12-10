@@ -86,3 +86,35 @@ async fn stop_preempts_even_a_maximum_accept_backoff() {
     assert!(waiting.await);
     assert_eq!(start.elapsed(), Duration::ZERO);
 }
+
+#[tokio::test(start_paused = true)]
+async fn elapsed_retry_and_ready_cleanup_alternate_without_postponing_the_deadline() {
+    use crate::runtime::listener_events::{ListenerEvent, ListenerEvents};
+    use std::future::{pending, ready};
+
+    let mut events = ListenerEvents::new();
+    let mut connections = JoinSet::new();
+    let completed: Vec<_> = (0..8).map(|_| connections.spawn(async {})).collect();
+    while completed.iter().any(|task| !task.is_finished()) {
+        tokio::task::yield_now().await;
+    }
+    // 先使下一次轮到回收，验证退避期满时仍至多让出一次处理机会。
+    assert!(matches!(
+        events.next(ready(()), &mut connections, pending()).await,
+        ListenerEvent::Accepted(())
+    ));
+    let mut retry = AcceptRetry::new();
+    retry.failed();
+    tokio::time::advance(ACCEPT_RETRY_MIN_DELAY).await;
+    let elapsed = Instant::now();
+    assert!(matches!(
+        events.next(retry.wait(), &mut connections, pending()).await,
+        ListenerEvent::Reaped(Ok(()))
+    ));
+    assert!(matches!(
+        events.next(retry.wait(), &mut connections, pending()).await,
+        ListenerEvent::Accepted(())
+    ));
+    assert_eq!(elapsed.elapsed(), Duration::ZERO);
+    assert_eq!(connections.len(), 7);
+}

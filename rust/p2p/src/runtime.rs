@@ -50,6 +50,7 @@ mod heartbeat;
 #[cfg(test)]
 #[path = "runtime/tests/heartbeat_timing.rs"]
 mod heartbeat_timing_tests;
+mod listener_events;
 mod message_queue;
 mod outbound;
 mod rate_limit;
@@ -64,6 +65,7 @@ use dispatch::PendingDispatch;
 use handshake::HandshakeAdmission;
 #[cfg(test)]
 use handshake::MAX_CONCURRENT_HANDSHAKES;
+use listener_events::{ListenerEvent, ListenerEvents};
 use message_queue::{QueuedMessage, RuntimeBudgets, Sender, message_channel};
 use outbound::write_messages;
 use rate_limit::MessageRateLimiter;
@@ -1138,6 +1140,7 @@ async fn run_p2p_listener_inner(
     let options = Arc::new(options);
     let session_sequence = Arc::new(AtomicU64::new(1));
     let mut connections = JoinSet::new();
+    let mut events = ListenerEvents::new();
     let mut accept_retry = AcceptRetry::new();
     let mut connection_limit_diagnostics = ConnectionLimitDiagnostics::new();
     if *stop_signal.borrow() || stop_signal.has_changed().is_err() {
@@ -1153,14 +1156,35 @@ async fn run_p2p_listener_inner(
         })?;
     }
 
+    enum AcceptEvent {
+        Accepted(std::io::Result<(TcpStream, SocketAddr)>),
+        RetryElapsed,
+    }
     loop {
-        tokio::select! {
-            biased;
-            _ = wait_for_stop(&mut stop_signal) => break,
-            Some(result) = connections.join_next(), if !connections.is_empty() => {
+        let event = match events
+            .next(
+                async {
+                    if accept_retry.is_waiting() {
+                        accept_retry.wait().await;
+                        AcceptEvent::RetryElapsed
+                    } else {
+                        AcceptEvent::Accepted(listener.accept().await)
+                    }
+                },
+                &mut connections,
+                wait_for_stop(&mut stop_signal),
+            )
+            .await
+        {
+            ListenerEvent::Stopped => break,
+            ListenerEvent::Reaped(result) => {
                 connection_tasks::finish(result, "connection");
+                continue;
             }
-            accepted = listener.accept(), if !accept_retry.is_waiting() => {
+            ListenerEvent::Accepted(event) => event,
+        };
+        match event {
+            AcceptEvent::Accepted(accepted) => {
                 let (stream, peer) = match accepted {
                     Ok(connection) => {
                         accept_retry.reset();
@@ -1182,9 +1206,9 @@ async fn run_p2p_listener_inner(
                         continue;
                     }
                 };
-                let Some(count_guard) = ClientCountGuard::try_new(
-                    Arc::clone(&client_count), options.max_connections,
-                ) else {
+                let Some(count_guard) =
+                    ClientCountGuard::try_new(Arc::clone(&client_count), options.max_connections)
+                else {
                     if let Some(rejected_connections) = connection_limit_diagnostics.record() {
                         report_connection_limit(rejected_connections, options.max_connections);
                     }
@@ -1225,7 +1249,7 @@ async fn run_p2p_listener_inner(
                     .await;
                 });
             }
-            _ = accept_retry.wait(), if accept_retry.is_waiting() => {
+            AcceptEvent::RetryElapsed => {
                 accept_retry.retry();
             }
         }

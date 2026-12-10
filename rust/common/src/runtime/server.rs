@@ -1,5 +1,6 @@
 //! 统一监听入口、连接监督与停服排空。
 
+use super::listener_events::{ListenerEvent, ListenerEvents};
 use super::*;
 use crate::callback::{catch_callback, discard_callback_panic};
 
@@ -201,16 +202,19 @@ pub(super) async fn run_game_registry_runtime(
     let mut connection_limit_diagnostics = diagnostics::ConnectionLimitDiagnostics::new();
     let mut handshake_limit_diagnostics = diagnostics::ConnectionLimitDiagnostics::new();
     let mut connections = JoinSet::new();
+    let mut events = ListenerEvents::new();
 
     loop {
-        let accepted = tokio::select! {
-            biased;
-            _ = stop_signal.stopped() => break,
-            Some(result) = connections.join_next(), if !connections.is_empty() => {
+        let accepted = match events
+            .next(listener.accept(), &mut connections, stop_signal.stopped())
+            .await
+        {
+            ListenerEvent::Stopped => break,
+            ListenerEvent::Reaped(result) => {
                 finish_connection_task(result);
                 continue;
             }
-            result = listener.accept() => result,
+            ListenerEvent::Accepted(accepted) => accepted,
         };
         let (stream, peer) = match accepted {
             Ok(connection) => {
