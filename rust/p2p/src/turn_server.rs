@@ -16,6 +16,7 @@ use crate::config::{EmbeddedTurnConfig, turn_password, unix_time};
 
 #[cfg(test)]
 pub(crate) mod failure_fixture;
+mod diagnostics;
 mod nonces;
 mod relay;
 mod runtime;

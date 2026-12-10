@@ -16,7 +16,7 @@ use turn::{
 };
 use util::Conn;
 
-use super::nonces;
+use super::{diagnostics::RequestDiagnostics, nonces};
 
 // 与 turn::Server 的 UDP 接收边界相同；请求解码和响应均复用其 Request 实现。
 const INBOUND_MTU: usize = 1500;
@@ -100,6 +100,7 @@ async fn run(
     mut stop: watch::Receiver<bool>,
     running: watch::Sender<()>,
 ) -> anyhow::Result<()> {
+    let mut diagnostics = RequestDiagnostics::new();
     // 请求或传输实现 panic 时仍先关闭 allocation，避免其后台任务保留 relay。
     let result = std::panic::AssertUnwindSafe(async {
         let mut sweep = tokio::time::interval(nonces::SWEEP_INTERVAL);
@@ -111,6 +112,7 @@ async fn run(
                 _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => break Ok(()),
                 _ = sweep.tick() => {
                     nonces::maintain(&nonces, Instant::now()).await;
+                    diagnostics.report_if_due();
                     continue;
                 }
                 received = receive(conn.as_ref(), &mut buffer) => match received {
@@ -131,7 +133,9 @@ async fn run(
                 channel_bind_timeout: DEFAULT_LIFETIME,
             };
             // 无效报文不能结束监听；不输出请求内容、凭证或攻击者提供的错误文本。
-            let _ = request.handle_request().await;
+            if let Err(error) = request.handle_request().await {
+                diagnostics.record(&error);
+            }
         }
     })
     .catch_unwind()
@@ -139,6 +143,7 @@ async fn run(
     // 接收结束后立即通知信令停服，不等待下方可能受阻的传输清理。
     // 通知不消费 JoinHandle；close 仍等待清理并返回同一个原始故障。
     drop(running);
+    diagnostics.finish();
     let close_allocations = allocations.close().await.context("close TURN allocations");
     let close_control = conn.close().await.context("close TURN control socket");
     match result {

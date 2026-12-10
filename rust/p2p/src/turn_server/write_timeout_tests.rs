@@ -99,6 +99,10 @@ fn binding() -> Message {
 
 #[tokio::test(start_paused = true)]
 async fn timed_out_control_response_allows_the_next_request() {
+    #[cfg(feature = "official")]
+    let logs = diagnostics::Logs::new();
+    #[cfg(feature = "official")]
+    let _guard = tracing::subscriber::set_default(logs.subscriber());
     let (requests, input) = mpsc::channel(4);
     let (output, mut responses) = mpsc::channel(4);
     let started = Arc::new(Notify::new());
@@ -139,7 +143,69 @@ async fn timed_out_control_response_allows_the_next_request() {
     assert_eq!(response.typ, BINDING_SUCCESS);
     assert_eq!(response.transaction_id, next.transaction_id);
     assert!(cancelled.load(Ordering::SeqCst));
+    #[cfg(feature = "official")]
+    assert!(
+        logs.output().is_empty(),
+        "do not emit a warning per failed request"
+    );
     server.close().await.unwrap();
+    assert!(UdpSocket::bind(address).await.is_ok());
+    #[cfg(feature = "official")]
+    {
+        let output = logs.output();
+        assert_eq!(output.matches("embedded TURN request failures").count(), 1);
+        assert!(output.contains("timeouts=1"));
+        assert!(output.contains("io_failures=0"));
+    }
+}
+
+#[cfg(feature = "official")]
+#[tokio::test(start_paused = true)]
+async fn idle_listener_reports_a_request_timeout_once_without_a_later_request() {
+    let logs = diagnostics::Logs::new();
+    let _guard = tracing::subscriber::set_default(logs.subscriber());
+    let (requests, input) = mpsc::channel(4);
+    let (output, _responses) = mpsc::channel(4);
+    let started = Arc::new(Notify::new());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let config = super::tests::embedded_config();
+    let server = start_embedded_turn_on_conn(
+        &config,
+        Arc::new(BlockedResponse {
+            socket,
+            requests: Mutex::new(input),
+            responses: output,
+            writes: AtomicUsize::new(0),
+            block_on: 0,
+            started: started.clone(),
+            cancelled: cancelled.clone(),
+        }),
+        address,
+        relay_generator(&config),
+    )
+    .await
+    .unwrap();
+    requests.send(binding().raw).await.unwrap();
+    started.notified().await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::task::yield_now().await;
+    assert!(cancelled.load(Ordering::SeqCst));
+    assert!(logs.output().is_empty());
+    tokio::time::advance(Duration::from_secs(50)).await;
+    tokio::task::yield_now().await;
+    let output = logs.output();
+    assert_eq!(output.matches("embedded TURN request failures").count(), 1);
+    assert!(output.contains("timeouts=1"));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    server.close().await.unwrap();
+    assert_eq!(
+        logs.output(),
+        output,
+        "idle sweeps and shutdown must not repeat the same failure"
+    );
     assert!(UdpSocket::bind(address).await.is_ok());
 }
 
