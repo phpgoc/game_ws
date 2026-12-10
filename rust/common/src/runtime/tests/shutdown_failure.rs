@@ -6,6 +6,9 @@ use std::sync::{
 };
 use tokio::sync::{Notify, oneshot};
 
+#[path = "shutdown_failure/startup_payload.rs"]
+mod startup_payload;
+
 struct StopFailure {
     common: Arc<StdMutex<CommonGameState>>,
 }

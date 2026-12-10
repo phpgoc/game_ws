@@ -1,6 +1,7 @@
 //! 由 handler 声明 GameId 的服务内路由表。
 
 use super::*;
+use crate::callback::discard_callback_panic;
 
 pub(super) struct GameSlot {
     pub(super) handler: Arc<Mutex<Box<dyn GameHandler>>>,
@@ -79,10 +80,16 @@ impl GameRegistry {
     pub(super) async fn set_context(&self, senders: SessionSenders) -> anyhow::Result<()> {
         for (index, slot) in self.slots.iter().enumerate() {
             let mut handler = slot.handler.lock().await;
-            std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let initialized = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 handler.set_context(Arc::clone(&senders), Arc::clone(&slot.room_service));
-            }))
-            .map_err(|_| anyhow::anyhow!("game context initialization panicked in slot {index}"))?;
+            }));
+            // 初始化失败后不再调用此处理器；载荷析构可能重新访问处理器，
+            // 必须先释放锁，再隔离析构异常，交回启动失败的统一清理路径。
+            drop(handler);
+            if let Err(panic) = initialized {
+                discard_callback_panic(panic);
+                anyhow::bail!("game context initialization panicked in slot {index}");
+            }
         }
         Ok(())
     }
