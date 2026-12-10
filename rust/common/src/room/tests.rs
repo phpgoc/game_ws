@@ -10,8 +10,8 @@ use share_type_public::{
 
 use super::{
     Dispatch, MAX_AVATAR_URL_BYTES, MAX_CHAT_MESSAGE_BYTES, MAX_OFFICIAL_SESSION_ID_BYTES,
-    MAX_PLAYER_NAME_BYTES, MAX_ROOM_KEY_BYTES, MAX_ROOMS, OutboundPayload, RequestResponse,
-    RoomService,
+    MAX_PLAYER_NAME_BYTES, MAX_ROOM_KEY_BYTES, MAX_ROOM_PLAYERS, MAX_ROOMS, OutboundPayload,
+    RequestResponse, RoomService,
 };
 use crate::game_setting::GameSettings;
 use crate::game_state::{CommonGameState, GameState};
@@ -218,6 +218,152 @@ fn room_count_is_bounded() {
         WsResponseCode::NO_PERMISSION
     ));
     assert_eq!(service.room_count(), MAX_ROOMS);
+}
+
+#[test]
+fn join_rejects_invalid_server_player_capacity_without_creating_room() {
+    for (min_players, max_players) in [
+        (0, 0),
+        (0, 4),
+        (5, 4),
+        (1, MAX_ROOM_PLAYERS + 1),
+        (1, usize::MAX),
+    ] {
+        let mut service = RoomService::default();
+        let request = WsRequest {
+            route: Routes::JOIN as i32,
+            data: serde_json::json!({
+                "name": "owner",
+                "password": "invalid-capacity",
+                "game_id": GameId::LANDLORD as i32,
+            }),
+        };
+        let dispatch = service
+            .handle_common_request_with_game_identity(
+                1,
+                &request,
+                |game_id| game_id == GameId::LANDLORD,
+                None,
+                || (GameSettings::new(min_players, max_players), HashMap::new()),
+            )
+            .expect("JOIN is a common route");
+
+        assert!(has_response(
+            &dispatch,
+            Routes::JOIN,
+            WsResponseCode::NO_PERMISSION
+        ));
+        assert_eq!(service.room_count(), 0, "{min_players}..={max_players}");
+        assert!(!service.room_exists("invalid-capacity"));
+        assert_eq!(service.room_key_of(1), None);
+        assert_eq!(service.session_position(1), None);
+
+        let retry = service
+            .handle_common_request_with_game_identity(
+                1,
+                &request,
+                |game_id| game_id == GameId::LANDLORD,
+                None,
+                || (GameSettings::new(1, 4), HashMap::new()),
+            )
+            .expect("JOIN is a common route");
+        assert!(has_response(&retry, Routes::JOIN, WsResponseCode::JOINED));
+        assert_eq!(service.room_count(), 1);
+        assert_eq!(service.session_position(1), Some(0));
+    }
+}
+
+#[test]
+fn join_accepts_the_maximum_supported_room_capacity() {
+    let mut service = RoomService::default();
+    let request = WsRequest {
+        route: Routes::JOIN as i32,
+        data: serde_json::json!({
+            "name": "owner",
+            "password": "maximum-capacity",
+            "game_id": GameId::LANDLORD as i32,
+        }),
+    };
+    let dispatch = service
+        .handle_common_request_with_game_identity(
+            1,
+            &request,
+            |game_id| game_id == GameId::LANDLORD,
+            None,
+            || (GameSettings::new(1, MAX_ROOM_PLAYERS), HashMap::new()),
+        )
+        .expect("JOIN is a common route");
+
+    assert!(has_response(
+        &dispatch,
+        Routes::JOIN,
+        WsResponseCode::JOINED
+    ));
+    assert_eq!(service.room_count(), 1);
+    for index in 1..MAX_ROOM_PLAYERS {
+        let joined = join_room(
+            &mut service,
+            index as u64 + 1,
+            &format!("player-{index}"),
+            "maximum-capacity",
+            GameId::LANDLORD,
+        );
+        assert!(has_response(&joined, Routes::JOIN, WsResponseCode::JOINED));
+        assert_eq!(service.session_position(index as u64 + 1), Some(index));
+    }
+    let overflow_session = MAX_ROOM_PLAYERS as u64 + 1;
+    let rejected = join_room(
+        &mut service,
+        overflow_session,
+        "overflow",
+        "maximum-capacity",
+        GameId::LANDLORD,
+    );
+    assert!(has_response(
+        &rejected,
+        Routes::JOIN,
+        WsResponseCode::NO_PERMISSION
+    ));
+    assert_eq!(service.session_position(overflow_session), None);
+    assert_eq!(
+        service.room_members("maximum-capacity").len(),
+        MAX_ROOM_PLAYERS
+    );
+}
+
+#[test]
+fn invalid_destination_capacity_preserves_the_current_room() {
+    let mut service = RoomService::default();
+    let joined = join_room(&mut service, 1, "owner", "current-room", GameId::LANDLORD);
+    assert!(has_response(&joined, Routes::JOIN, WsResponseCode::JOINED));
+
+    let rejected = service
+        .handle_common_request_with_game_identity(
+            1,
+            &WsRequest {
+                route: Routes::JOIN as i32,
+                data: serde_json::json!({
+                    "name": "owner",
+                    "password": "invalid-destination",
+                    "game_id": GameId::LANDLORD as i32,
+                }),
+            },
+            |game_id| game_id == GameId::LANDLORD,
+            None,
+            || (GameSettings::new(1, MAX_ROOM_PLAYERS + 1), HashMap::new()),
+        )
+        .expect("JOIN is a common route");
+
+    assert!(has_response(
+        &rejected,
+        Routes::JOIN,
+        WsResponseCode::NO_PERMISSION
+    ));
+    assert_eq!(service.room_count(), 1);
+    assert!(!service.room_exists("invalid-destination"));
+    assert_eq!(service.room_key_of(1).as_deref(), Some("current-room"));
+    assert_eq!(service.session_position(1), Some(0));
+    assert_eq!(service.room_members("current-room").len(), 1);
 }
 
 #[test]

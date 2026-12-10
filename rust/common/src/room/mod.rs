@@ -48,6 +48,8 @@ pub struct OfficialStartIdentity {
 
 const AI_SESSION_ID_BASE: SessionId = 9_000_000_000_000_000_000;
 const MAX_ROOMS: usize = 1_000;
+// Bound seat-range scans in JOIN and AI allocation; current official games use at most eight seats.
+const MAX_ROOM_PLAYERS: usize = 64;
 const MAX_ROOM_KEY_BYTES: usize = 128;
 const MAX_PLAYER_NAME_BYTES: usize = 64;
 const MAX_AVATAR_URL_BYTES: usize = 1_024;

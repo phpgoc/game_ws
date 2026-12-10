@@ -117,6 +117,16 @@ impl RoomService {
                 );
             }
             let (settings, param_descriptions) = room_settings_builder();
+            if settings.min_players == 0
+                || settings.min_players > settings.max_players
+                || settings.max_players > MAX_ROOM_PLAYERS
+            {
+                return self.error_response(
+                    session_id,
+                    Routes::JOIN as i32,
+                    WsResponseCode::NO_PERMISSION,
+                );
+            }
             self.rooms.insert(
                 password.clone(),
                 RoomEntry {
