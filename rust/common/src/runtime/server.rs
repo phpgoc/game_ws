@@ -1,7 +1,10 @@
 //! 统一监听入口、连接监督与停服排空。
 
-use super::listener_events::{ListenerEvent, ListenerEvents};
 use super::*;
+use super::{
+    accept_retry::AcceptRetry,
+    listener_events::{ListenerEvent, ListenerEvents},
+};
 use crate::callback::{catch_callback, discard_callback_panic};
 
 /// 解析通用命令行地址参数，并启动注册了多个游戏的 WebSocket 服务。
@@ -198,15 +201,30 @@ pub(super) async fn run_game_registry_runtime(
     let registry = Arc::new(registry);
 
     let next_session = Arc::new(AtomicU64::new(1));
-    let mut accept_retry_delay = ACCEPT_RETRY_MIN_DELAY;
+    let mut accept_retry = AcceptRetry::new();
     let mut connection_limit_diagnostics = diagnostics::ConnectionLimitDiagnostics::new();
     let mut handshake_limit_diagnostics = diagnostics::ConnectionLimitDiagnostics::new();
     let mut connections = JoinSet::new();
     let mut events = ListenerEvents::new();
 
+    enum AcceptEvent {
+        Accepted(std::io::Result<(tokio::net::TcpStream, SocketAddr)>),
+        RetryElapsed,
+    }
     loop {
-        let accepted = match events
-            .next(listener.accept(), &mut connections, stop_signal.stopped())
+        let event = match events
+            .next(
+                async {
+                    if accept_retry.is_waiting() {
+                        accept_retry.wait().await;
+                        AcceptEvent::RetryElapsed
+                    } else {
+                        AcceptEvent::Accepted(listener.accept().await)
+                    }
+                },
+                &mut connections,
+                stop_signal.stopped(),
+            )
             .await
         {
             ListenerEvent::Stopped => break,
@@ -214,28 +232,29 @@ pub(super) async fn run_game_registry_runtime(
                 finish_connection_task(result);
                 continue;
             }
-            ListenerEvent::Accepted(accepted) => accepted,
+            ListenerEvent::Accepted(event) => event,
         };
-        let (stream, peer) = match accepted {
-            Ok(connection) => {
-                accept_retry_delay = ACCEPT_RETRY_MIN_DELAY;
+        let accepted = match event {
+            AcceptEvent::RetryElapsed => {
+                accept_retry.retry();
+                continue;
+            }
+            AcceptEvent::Accepted(Ok(connection)) => {
+                accept_retry.reset();
                 connection
             }
-            Err(error) => {
+            AcceptEvent::Accepted(Err(error)) => {
+                let retry_delay = accept_retry.failed();
                 warn!(
                     service = config.service_name,
                     %error,
-                    retry_in_ms = accept_retry_delay.as_millis() as u64,
+                    retry_in_ms = retry_delay.as_millis() as u64,
                     "listener accept failed; retrying"
                 );
-                tokio::select! {
-                    _ = stop_signal.stopped() => break,
-                    _ = tokio::time::sleep(accept_retry_delay) => {}
-                }
-                accept_retry_delay = next_accept_retry_delay(accept_retry_delay);
                 continue;
             }
         };
+        let (stream, peer) = accepted;
         let Ok(connection_permit) = Arc::clone(&connection_slots).try_acquire_owned() else {
             if let Some(rejected_connections) = connection_limit_diagnostics.record() {
                 report_admission_limit(
@@ -361,10 +380,6 @@ fn report_admission_limit(
         service,
         "connection admission limit reached; excess connections closed"
     );
-}
-
-fn next_accept_retry_delay(current: Duration) -> Duration {
-    current.saturating_mul(2).min(ACCEPT_RETRY_MAX_DELAY)
 }
 
 #[cfg(test)]

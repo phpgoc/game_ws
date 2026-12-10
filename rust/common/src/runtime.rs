@@ -50,6 +50,7 @@ const ACCEPT_RETRY_MIN_DELAY: Duration = Duration::from_millis(100);
 const ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+mod accept_retry;
 mod authorization;
 mod delivery;
 mod diagnostics;
