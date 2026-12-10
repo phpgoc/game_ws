@@ -50,27 +50,49 @@ pub async fn connect_ws_client(
     let task = tokio::spawn(async move {
         loop {
             tokio::select! {
+                biased;
+                _ = events_tx.closed() => break,
                 command = commands_rx.recv() => {
                     match command {
                         Some(WsClientCommand::SendText(message)) => {
-                            if let Err(err) = sink.send(Message::Text(message.into())).await {
-                                let _ = events_tx.send(WsClientEvent::Error(err.to_string()));
-                                let _ = events_tx.send(WsClientEvent::Closed {
-                                    code: None,
-                                    reason: "send failed".to_string(),
-                                });
+                            let result = tokio::select! {
+                                biased;
+                                _ = events_tx.closed() => break,
+                                result = sink.send(Message::Text(message.into())) => result,
+                            };
+                            if let Err(err) = result {
+                                if events_tx.send(WsClientEvent::Error(err.to_string())).is_ok() {
+                                    let _ = events_tx.send(WsClientEvent::Closed {
+                                        code: None,
+                                        reason: "send failed".to_string(),
+                                    });
+                                }
                                 break;
                             }
                         }
                         Some(WsClientCommand::Close { code, reason }) => {
-                            if let Err(err) = sink.send(close_message(code, &reason)).await {
+                            let result = tokio::select! {
+                                biased;
+                                _ = events_tx.closed() => break,
+                                result = sink.send(close_message(code, &reason)) => result,
+                            };
+                            if let Err(err) = result {
                                 let _ = events_tx.send(WsClientEvent::Error(err.to_string()));
                             }
                             let _ = events_tx.send(WsClientEvent::Closed { code, reason });
                             break;
                         }
                         None => {
-                            let _ = sink.close().await;
+                            let result = tokio::select! {
+                                biased;
+                                _ = events_tx.closed() => break,
+                                result = sink.close() => result,
+                            };
+                            if let Err(err) = result
+                                && events_tx.send(WsClientEvent::Error(err.to_string())).is_err()
+                            {
+                                break;
+                            }
                             let _ = events_tx.send(WsClientEvent::Closed {
                                 code: None,
                                 reason: "client dropped".to_string(),
@@ -82,10 +104,14 @@ pub async fn connect_ws_client(
                 frame = source.next() => {
                     match frame {
                         Some(Ok(Message::Text(text))) => {
-                            let _ = events_tx.send(WsClientEvent::Message(text.to_string()));
+                            if events_tx.send(WsClientEvent::Message(text.to_string())).is_err() {
+                                break;
+                            }
                         }
                         Some(Ok(Message::Binary(_))) => {
-                            let _ = events_tx.send(WsClientEvent::Error("unexpected binary frame".to_string()));
+                            if events_tx.send(WsClientEvent::Error("unexpected binary frame".to_string())).is_err() {
+                                break;
+                            }
                         }
                         Some(Ok(Message::Close(frame))) => {
                             let (code, reason) = frame
@@ -96,11 +122,12 @@ pub async fn connect_ws_client(
                         }
                         Some(Ok(Message::Ping(_)| Message::Pong(_) | Message::Frame(_))) => {}
                         Some(Err(err)) => {
-                            let _ = events_tx.send(WsClientEvent::Error(err.to_string()));
-                            let _ = events_tx.send(WsClientEvent::Closed {
-                                code: None,
-                                reason: "connection error".to_string(),
-                            });
+                            if events_tx.send(WsClientEvent::Error(err.to_string())).is_ok() {
+                                let _ = events_tx.send(WsClientEvent::Closed {
+                                    code: None,
+                                    reason: "connection error".to_string(),
+                                });
+                            }
                             break;
                         }
                         None => {

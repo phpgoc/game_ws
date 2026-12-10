@@ -119,6 +119,36 @@ async fn client_reports_remote_close_details_and_handle_drop() {
 }
 
 #[tokio::test]
+async fn dropping_event_receiver_closes_the_socket_and_command_worker() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind receiver-drop server");
+    let address = listener.local_addr().expect("read receiver-drop address");
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept client");
+        let mut websocket = accept_async(stream).await.expect("accept websocket");
+        timeout(Duration::from_secs(1), websocket.next())
+            .await
+            .expect("event receiver drop closes the websocket")
+    });
+
+    let (client, events) = connect_ws_client(&format!("ws://{address}"))
+        .await
+        .expect("connect common client");
+    drop(events);
+
+    let frame = server.await.expect("server task joins");
+    assert!(
+        frame.is_none() || matches!(frame, Some(Err(_))),
+        "the peer observes the client socket close, got {frame:?}"
+    );
+    assert!(
+        client.send_text("after receiver drop".to_owned()).is_err(),
+        "the worker drops its command receiver after event delivery is abandoned"
+    );
+}
+
+#[tokio::test]
 async fn client_ignores_control_frames_and_reports_an_abrupt_peer_disconnect() {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
