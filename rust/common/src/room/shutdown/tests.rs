@@ -7,6 +7,8 @@ use std::{
     time::Duration,
 };
 
+mod payload;
+
 struct BrokenStop {
     common: Arc<Mutex<CommonGameState>>,
     broken_common: bool,
