@@ -1140,6 +1140,10 @@ async fn run_p2p_listener_inner(
     let mut connections = JoinSet::new();
     let mut accept_retry = AcceptRetry::new();
     let mut connection_limit_diagnostics = ConnectionLimitDiagnostics::new();
+    if *stop_signal.borrow() || stop_signal.has_changed().is_err() {
+        drop(listener);
+        return Ok(stats);
+    }
     if let Some(ready) = ready {
         ready.try_send(stats.clone()).map_err(|error| match error {
             std::sync::mpsc::TrySendError::Full(_) => anyhow::anyhow!("P2P ready channel is full"),

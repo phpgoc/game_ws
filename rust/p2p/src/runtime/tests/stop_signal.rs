@@ -29,6 +29,47 @@ async fn dropped_controller_after_false_update_stops_waiters() {
     assert!(wait_for_stop(&mut signal).now_or_never().is_some());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_stopped_or_closed_controller_skips_readiness_and_releases_listener() {
+    for _ in 0..8 {
+        for close_controller in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (controller, signal) = watch::channel(!close_controller);
+            if close_controller {
+                drop(controller);
+            }
+            let (ready, listening) = std::sync::mpsc::sync_channel(1);
+
+            let stats = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_p2p_listener_until_stopped_with_options(
+                    listener,
+                    ice_config(),
+                    Duration::from_secs(60),
+                    Duration::from_secs(60),
+                    signal,
+                    Some(ready),
+                    P2pRuntimeOptions::default(),
+                ),
+            )
+            .await
+            .expect("a pre-stopped listener returns promptly")
+            .unwrap();
+
+            assert_eq!(stats.client_count(), 0);
+            assert_eq!(stats.room_count().await, 0);
+            assert!(matches!(
+                listening.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ));
+            let _rebound = TcpListener::bind(address)
+                .await
+                .expect("a pre-stopped listener releases its socket");
+        }
+    }
+}
+
 #[tokio::test]
 async fn false_stop_update_keeps_listener_and_room_usable() {
     let (stop, stats, address, task) = start(P2pRuntimeOptions::default()).await;

@@ -49,6 +49,39 @@ async fn graceful_p2p_stop_releases_tcp_and_turn_before_returning() {
 }
 
 #[tokio::test]
+async fn pre_stopped_or_closed_p2p_service_skips_readiness_and_releases_both_sockets() {
+    for closed in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = listener.local_addr().unwrap();
+        let reserved = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp = reserved.local_addr().unwrap();
+        drop(reserved);
+        let (controller, signal) = watch::channel(!closed);
+        if closed {
+            drop(controller);
+        }
+        let (ready, receiver) = std::sync::mpsc::sync_channel(1);
+
+        let stats = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_p2p_server_on_listener_until_stopped(listener, config(udp), signal, ready),
+        )
+        .await
+        .expect("a pre-stopped P2P service returns promptly")
+        .unwrap();
+
+        assert_eq!(stats.client_count(), 0);
+        assert_eq!(stats.room_count().await, 0);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(TcpListener::bind(tcp).await.is_ok());
+        assert!(UdpSocket::bind(udp).await.is_ok());
+    }
+}
+
+#[tokio::test]
 async fn embedded_turn_close_releases_live_relay_before_returning() {
     use std::sync::Arc;
     use turn::client::{Client, ClientConfig};
@@ -152,7 +185,7 @@ async fn disconnected_ready_receiver_fails_startup_and_releases_sockets() {
     let reserved = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp = reserved.local_addr().unwrap();
     drop(reserved);
-    let (_stop, signal) = watch::channel(true);
+    let (_stop, signal) = watch::channel(false);
     let (ready, receiver) = std::sync::mpsc::sync_channel(1);
     drop(receiver);
     let result =
@@ -169,18 +202,27 @@ async fn disconnected_ready_receiver_fails_startup_and_releases_sockets() {
 #[tokio::test]
 async fn full_ready_channel_does_not_block_runtime_worker() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (_stop, signal) = watch::channel(true);
+    let (sample_stop, signal) = watch::channel(false);
     let (sample_tx, sample_rx) = std::sync::mpsc::sync_channel(1);
-    run_p2p_server_on_listener_until_stopped(
+    let sample_task = tokio::spawn(run_p2p_server_on_listener_until_stopped(
         listener,
         config("127.0.0.1:0".parse().unwrap()),
         signal,
         sample_tx,
-    )
+    ));
+    let sample_stats = tokio::task::spawn_blocking(move || {
+        sample_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+    })
     .await
     .unwrap();
+    sample_stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), sample_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let (ready, receiver) = std::sync::mpsc::sync_channel(1);
-    assert!(ready.try_send(sample_rx.try_recv().unwrap()).is_ok());
+    assert!(ready.try_send(sample_stats).is_ok());
     // 看服务是否在接收端腾出空间前返回；不以机器负载相关的启动耗时作为判断。
     // 独立线程仅在回归阻塞时兜底释放通道，避免挂住整个测试进程。
     let (finished, completion) = std::sync::mpsc::channel();
@@ -191,7 +233,7 @@ async fn full_ready_channel_does_not_block_runtime_worker() {
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp = listener.local_addr().unwrap();
-    let (_stop, signal) = watch::channel(true);
+    let (_stop, signal) = watch::channel(false);
     let result = run_p2p_server_on_listener_until_stopped(
         listener,
         config("127.0.0.1:0".parse().unwrap()),

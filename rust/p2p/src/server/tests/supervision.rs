@@ -180,7 +180,7 @@ async fn assert_turn_failure(failure: Failure, expected: &str, pause_cleanup: bo
 }
 
 #[tokio::test]
-async fn signaling_startup_failure_is_preserved_when_turn_has_already_failed() {
+async fn turn_failure_before_signaling_startup_skips_readiness_and_releases_sockets() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp = listener.local_addr().unwrap();
     let config = config("127.0.0.1:0".parse().unwrap());
@@ -197,7 +197,6 @@ async fn signaling_startup_failure_is_preserved_when_turn_has_already_failed() {
         .unwrap();
     let (_stop, signal) = watch::channel(false);
     let (ready, receiver) = std::sync::mpsc::sync_channel(1);
-    drop(receiver);
     let error = match super::super::supervision::run(
         listener,
         ice,
@@ -212,9 +211,13 @@ async fn signaling_startup_failure_is_preserved_when_turn_has_already_failed() {
         Err(error) => error,
     };
     assert!(
-        format!("{error:#}").contains("ready"),
-        "signaling startup error must not be masked: {error:#}"
+        format!("{error:#}").contains("injected TURN receive failure"),
+        "the failed TURN service remains the startup failure: {error:#}"
     );
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
     assert!(TcpListener::bind(tcp).await.is_ok());
     assert!(UdpSocket::bind(udp).await.is_ok());
 }

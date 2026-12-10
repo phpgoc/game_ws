@@ -24,7 +24,10 @@ where
     T: Send + 'static,
     F: Future<Output = anyhow::Result<T>> + Send + 'static,
 {
-    let (stop, signal) = watch::channel(false);
+    // The service task may run on another worker before this task forwards an
+    // already-buffered external stop through the select below.
+    let stopped_before_spawn = *external_stop.borrow() || external_stop.has_changed().is_err();
+    let (stop, signal) = watch::channel(stopped_before_spawn);
     let mut owned = OwnedService {
         stop,
         task: tokio::spawn(service(signal)),

@@ -105,9 +105,9 @@ async fn positive_representable_timing_remains_valid() {
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (_stop, signal) = watch::channel(true);
+        let (stop, signal) = watch::channel(false);
         let (ready, receiver) = std::sync::mpsc::sync_channel(1);
-        let stats = run_p2p_listener_until_stopped_with_options(
+        let task = tokio::spawn(run_p2p_listener_until_stopped_with_options(
             listener,
             ice_config(),
             idle_timeout,
@@ -115,12 +115,21 @@ async fn positive_representable_timing_remains_valid() {
             signal,
             Some(ready),
             P2pRuntimeOptions::default(),
-        )
+        ));
+        let stats = tokio::task::spawn_blocking(move || {
+            receiver.recv_timeout(Duration::from_secs(2)).unwrap()
+        })
         .await
         .unwrap();
         assert_eq!(stats.client_count(), 0);
         assert_eq!(stats.room_count().await, 0);
-        assert!(receiver.try_recv().is_ok());
+        stop.send(true).unwrap();
+        let stopped = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped.client_count(), 0);
         assert!(TcpStream::connect(address).await.is_err());
     }
 }
