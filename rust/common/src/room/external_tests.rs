@@ -32,6 +32,9 @@ mod disconnect_failure;
 #[path = "external_tests/departure_failure.rs"]
 mod departure_failure;
 
+#[path = "external_tests/lifecycle_payload.rs"]
+mod lifecycle_payload;
+
 #[path = "external_tests/ai_allocation.rs"]
 mod ai_allocation;
 

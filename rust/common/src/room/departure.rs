@@ -1,8 +1,6 @@
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
 use super::{
     CommonEvent, Delivery, Dispatch, OutboundPayload, RoomService, SessionId, SessionState, Value,
-    WsCode, WsNameEvent,
+    WsCode, WsNameEvent, callback::catch_callback,
 };
 
 impl RoomService {
@@ -39,7 +37,7 @@ impl RoomService {
         let mut leave_name = session.name.clone().unwrap_or_default();
         let has_other_connected_human = !self.connected_session_ids(&room_key).is_empty();
         // 不在回调完成前发送部分退房事件；损坏状态必须整房终止，不能继续重连。
-        let departure = catch_unwind(AssertUnwindSafe(|| {
+        let departure = catch_callback(|| {
             let mut recipients = Vec::new();
             if let Some(entry) = self.rooms.get_mut(&room_key) {
                 let players = entry.state.players();
@@ -68,10 +66,10 @@ impl RoomService {
                 }
             }
             recipients
-        }));
+        });
         let recipients = match departure {
-            Ok(recipients) => recipients,
-            Err(_) => {
+            Some(recipients) => recipients,
+            None => {
                 tracing::error!(
                     session_id,
                     room_key,

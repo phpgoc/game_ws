@@ -6,6 +6,7 @@
 mod ai_allocation;
 mod ai_control;
 mod background;
+mod callback;
 mod cleanup;
 mod departure;
 mod failure;

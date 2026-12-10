@@ -14,6 +14,9 @@ mod disconnect;
 #[path = "failure/departure.rs"]
 mod departure;
 
+#[path = "failure/lifecycle_payload.rs"]
+mod lifecycle_payload;
+
 #[path = "failure/committed_dispatch.rs"]
 mod committed_dispatch;
 

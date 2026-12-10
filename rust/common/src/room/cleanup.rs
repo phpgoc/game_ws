@@ -1,8 +1,6 @@
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
 use super::{
     CommonEvent, Delivery, Dispatch, OutboundPayload, RoomCleanupToken, RoomService, SessionId,
-    Value, WsCode, WsNameEvent, shutdown::stop_game_state,
+    Value, WsCode, WsNameEvent, callback::catch_callback, shutdown::stop_game_state,
 };
 
 impl RoomService {
@@ -17,15 +15,15 @@ impl RoomService {
         };
         let disconnected_at = tokio::time::Instant::now();
         let room_key = session.room_key.clone();
-        let cleanup = catch_unwind(AssertUnwindSafe(|| {
+        let cleanup = catch_callback(|| {
             self.mark_disconnected(session_id, &mut session, &mut dispatch);
             room_key
                 .as_deref()
                 .and_then(|key| self.begin_abandoned_room_cleanup(key, disconnected_at))
-        }));
+        });
         match cleanup {
-            Ok(cleanup) => (dispatch, cleanup),
-            Err(_) => {
+            Some(cleanup) => (dispatch, cleanup),
+            None => {
                 tracing::error!(
                     session_id,
                     ?room_key,
@@ -82,15 +80,15 @@ impl RoomService {
             .as_ref()
             .map(|(_, name)| name.clone())
             .unwrap_or_else(|| {
-                catch_unwind(AssertUnwindSafe(|| {
+                catch_callback(|| {
                     entry
                         .state
                         .players()
                         .get(&0)
                         .map(|(_, name)| name.clone())
                         .unwrap_or_default()
-                }))
-                .unwrap_or_else(|_| {
+                })
+                .unwrap_or_else(|| {
                     tracing::error!(room_key, "failed to read owner name during room cleanup");
                     String::new()
                 })

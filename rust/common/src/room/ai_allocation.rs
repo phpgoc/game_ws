@@ -3,7 +3,9 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
-use super::{AI_SESSION_ID_BASE, Dispatch, RoomService, SessionId};
+use super::{
+    AI_SESSION_ID_BASE, Dispatch, RoomService, SessionId, callback::discard_callback_panic,
+};
 
 pub(super) struct AiSessionAllocation {
     used: HashSet<SessionId>,
@@ -21,7 +23,10 @@ impl RoomService {
             match catch_unwind(AssertUnwindSafe(|| entry.state.players())) {
                 Ok(players) => allocation.used.extend(players.values().map(|(id, _)| *id)),
                 Err(panic) if key == target => std::panic::resume_unwind(panic),
-                Err(_) => allocation.failed_rooms.push(key.clone()),
+                Err(panic) => {
+                    discard_callback_panic(panic);
+                    allocation.failed_rooms.push(key.clone());
+                }
             }
         }
         allocation.failed_rooms.sort();
