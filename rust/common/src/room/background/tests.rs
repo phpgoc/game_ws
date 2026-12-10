@@ -4,6 +4,7 @@ use share_type_public::{GameId, Routes, WsCode};
 use std::{collections::HashMap, time::Duration};
 
 mod delivery;
+mod diagnostics;
 
 fn room() -> RoomService {
     let mut room = RoomService::default();

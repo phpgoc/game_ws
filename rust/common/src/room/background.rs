@@ -42,11 +42,11 @@ impl GameLoopGuard {
         // 只有房间当前实例持有身份的强引用；旧守卫不能为新局登记任务。
         // 开始执行后的循环仍由自身的状态校验退出，以保留其清理和异常报告。
         if self.identity.strong_count() == 0 {
-            tracing::debug!(room_key = %self.key, "stale game loop rejected");
+            tracing::debug!("stale game loop rejected");
             return false;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::error!(room_key = %self.key, "game loop requires a Tokio runtime");
+            tracing::error!("game loop requires a Tokio runtime");
             return false;
         };
         let Self {
@@ -58,17 +58,10 @@ impl GameLoopGuard {
             // 登记与首次调度之间也可能已经换局。尚未执行的旧循环直接释放
             // 捕获资源，不能先读取旧锁再把旧状态异常计入当前运行时停服结果。
             if identity.strong_count() == 0 {
-                tracing::debug!(room_key = %key, "unpolled stale game loop skipped");
+                tracing::debug!("unpolled stale game loop skipped");
                 return Ok(());
             }
             if let Err(panic) = AssertUnwindSafe(game_loop).catch_unwind().await {
-                let reason = panic
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| panic.downcast_ref::<&str>().copied())
-                    .unwrap_or("non-string panic")
-                    .to_owned();
-                drop(panic);
                 let mut room = service.lock().await;
                 let current = room.rooms.get(&key).is_some_and(|entry| {
                     identity.ptr_eq(&Arc::downgrade(&entry.game_loop_identity))
@@ -79,10 +72,12 @@ impl GameLoopGuard {
                 {
                     tracing::warn!(?error, "failed to deliver game loop retirement");
                 }
-                return Err(anyhow::anyhow!(
-                    "game loop panicked for room {}: {reason}",
-                    key
-                ));
+                // 自定义 panic 载荷的析构也可能 panic。先完成房间和成员清理，
+                // 再释放房间锁及载荷；错误只保留类别，不复制异常正文或房间号。
+                drop(room);
+                tracing::error!(room_retired = current, "game loop panicked");
+                drop(panic);
+                return Err(anyhow::anyhow!("game loop panicked"));
             }
             Ok(())
         })
