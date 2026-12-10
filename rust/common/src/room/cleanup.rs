@@ -95,7 +95,7 @@ impl RoomService {
                     String::new()
                 })
             });
-        stop_game_state(entry.state.as_mut(), room_key, true);
+        stop_game_state(entry.state.as_mut(), true);
         let event = CommonEvent {
             code: WsCode::DISBAND as i32,
             data: serde_json::to_value(WsNameEvent { name: owner_name }).unwrap_or(Value::Null),

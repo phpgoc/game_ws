@@ -41,7 +41,7 @@ fn add_room(service: &mut RoomService, session: u64, key: &str) -> Arc<Mutex<Com
 }
 
 #[tokio::test]
-async fn failed_room_callbacks_do_not_skip_other_rooms_and_failures_are_sorted() {
+async fn failed_room_callbacks_do_not_skip_other_rooms_and_report_failure_count() {
     let mut service = RoomService::default();
     let first = add_room(&mut service, 1, "z-failed");
     let second = add_room(&mut service, 2, "a-failed");
@@ -57,7 +57,7 @@ async fn failed_room_callbacks_do_not_skip_other_rooms_and_failures_are_sorted()
     }
     let (tasks, failures) = service.close_runtime_tasks();
     crate::official::drain_official_tasks(tasks).await;
-    assert_eq!(failures, ["a-failed", "z-failed"]);
+    assert_eq!(failures, 2);
     for common in [first, second, healthy] {
         assert!(common.lock().unwrap().stop_requested);
     }
@@ -79,7 +79,7 @@ async fn poisoned_common_state_receives_stop_flag_without_clearing_poison() {
     }));
     let (tasks, failures) = service.close_runtime_tasks();
     crate::official::drain_official_tasks(tasks).await;
-    assert_eq!(failures, ["poisoned"]);
+    assert_eq!(failures, 1);
     assert!(
         common.is_poisoned(),
         "shutdown must not mark corrupted game state reusable"
@@ -108,7 +108,7 @@ async fn broken_common_state_callback_still_closes_task_admission_and_drains_off
         complete.send(()).unwrap();
     }));
     let (tasks, failures) = service.close_runtime_tasks();
-    assert_eq!(failures, ["broken-common"]);
+    assert_eq!(failures, 1);
     assert!(!handle.spawn_settlement::<_, ()>(|_| async {
         panic!("closed scope accepted work");
     }));
@@ -149,7 +149,7 @@ async fn stop_failure_cancels_cleanup_timer_and_finishes_pending_official_match(
         }),
     );
     let (tasks, failures) = service.close_runtime_tasks();
-    assert_eq!(failures, ["timed"]);
+    assert_eq!(failures, 1);
     assert!(
         tokio::time::timeout(Duration::from_secs(2), timer)
             .await

@@ -130,11 +130,11 @@ pub(super) async fn retire_failed_join(
 
 pub(super) async fn close_games(registry: &GameRegistry) -> anyhow::Result<()> {
     let mut official_tasks = Vec::with_capacity(registry.slots.len());
-    let mut failed_rooms = Vec::new();
+    let mut failed_room_count = 0_usize;
     for slot in &registry.slots {
-        let (tasks, rooms) = slot.room_service.lock().await.close_runtime_tasks();
+        let (tasks, room_failures) = slot.room_service.lock().await.close_runtime_tasks();
         official_tasks.push(tasks);
-        failed_rooms.extend(rooms);
+        failed_room_count = failed_room_count.saturating_add(room_failures);
     }
     let failed_tasks = futures_util::future::join_all(
         official_tasks
@@ -146,10 +146,9 @@ pub(super) async fn close_games(registry: &GameRegistry) -> anyhow::Result<()> {
     .fold(0_usize, usize::saturating_add);
 
     let mut failures = Vec::new();
-    if !failed_rooms.is_empty() {
+    if failed_room_count != 0 {
         failures.push(format!(
-            "game stop callback panicked in rooms: {}",
-            failed_rooms.join(", ")
+            "game stop callback panicked in {failed_room_count} room(s)"
         ));
     }
     if failed_tasks != 0 {

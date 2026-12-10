@@ -101,6 +101,6 @@ async fn assert_scheduled_failure(broken_common: bool) {
         101
     );
     let (tasks, failures) = service.lock().await.close_runtime_tasks();
-    assert!(failures.is_empty());
+    assert_eq!(failures, 0);
     crate::official::drain_official_tasks(tasks).await;
 }

@@ -88,7 +88,7 @@ async fn stale_guards_never_poll_a_loop_after_its_game_has_been_replaced() {
             ));
             room.close_runtime_tasks()
         };
-        assert!(failures.is_empty());
+        assert_eq!(failures, 0);
         assert_eq!(crate::official::drain_official_tasks(tasks).await, 0);
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -194,7 +194,7 @@ async fn accepted_but_unpolled_loops_skip_replaced_games_without_reporting_a_fai
             assert!(!current.lock().unwrap().stop_requested);
         }
         let (tasks, failures) = service.lock().await.close_runtime_tasks();
-        assert!(failures.is_empty());
+        assert_eq!(failures, 0);
         assert_eq!(crate::official::drain_official_tasks(tasks).await, 0);
     }
 }
@@ -217,7 +217,7 @@ async fn accepted_but_unpolled_loop_is_dropped_after_room_removal_during_shutdow
         room.retire_room("broken", true, None).unwrap();
         room.close_runtime_tasks()
     };
-    assert!(failures.is_empty());
+    assert_eq!(failures, 0);
     assert_eq!(crate::official::drain_official_tasks(tasks).await, 0);
     assert!(captured.upgrade().is_none());
     let room = service.lock().await;
@@ -283,7 +283,7 @@ async fn poisoned_game_loop_retires_only_its_room_and_preserves_other_accepted_t
         assert_eq!(room.room_key_of(3).as_deref(), Some("healthy"));
         room.close_runtime_tasks()
     };
-    assert!(failures.is_empty());
+    assert_eq!(failures, 0);
     assert_eq!(crate::official::drain_official_tasks(tasks).await, 1);
     assert_eq!(finalizer.await.unwrap(), 101);
     healthy.await.unwrap();
@@ -346,7 +346,7 @@ async fn old_game_loop_panic_cannot_retire_replaced_cleared_or_recreated_game() 
             }
             room.close_runtime_tasks()
         };
-        assert!(failures.is_empty());
+        assert_eq!(failures, 0);
         release.send(()).unwrap();
         assert_eq!(crate::official::drain_official_tasks(tasks).await, 1);
         let room = service.lock().await;
@@ -369,7 +369,7 @@ async fn successful_loop_does_not_retire_room_and_closed_scope_never_polls_loop(
         ));
         room.close_runtime_tasks()
     };
-    assert!(failures.is_empty());
+    assert_eq!(failures, 0);
     assert_eq!(crate::official::drain_official_tasks(tasks).await, 0);
     completion
         .await
@@ -402,7 +402,7 @@ async fn draining_waits_for_accepted_loop_and_releases_service_ownership() {
         ));
         room.close_runtime_tasks()
     };
-    assert!(failures.is_empty());
+    assert_eq!(failures, 0);
     drop(service);
     let drain = crate::official::drain_official_tasks(tasks);
     tokio::pin!(drain);

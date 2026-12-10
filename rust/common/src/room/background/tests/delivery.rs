@@ -84,7 +84,7 @@ async fn failed_loop_rejects_full_or_closed_queues_without_skipping_healthy_reci
         );
         assert!(!healthy_common.lock().unwrap().stop_requested);
         let (tasks, failures) = service.lock().await.close_runtime_tasks();
-        assert!(failures.is_empty());
+        assert_eq!(failures, 0);
         assert_eq!(
             tokio::time::timeout(
                 Duration::from_secs(2),
@@ -196,7 +196,7 @@ async fn failed_loop_holds_room_until_disband_is_queued_before_recreated_join() 
         assert!(room.room_exists("healthy"));
         room.close_runtime_tasks()
     };
-    assert!(failures.is_empty());
+    assert_eq!(failures, 0);
     assert_eq!(crate::official::drain_official_tasks(tasks).await, 1);
     for (index, code) in [
         WsCode::DISBAND as i32,

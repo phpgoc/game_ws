@@ -1552,7 +1552,7 @@ async fn official_creation_captures_disconnected_player_and_excludes_ai() {
     );
     let handle = service.room_official_match(key).unwrap();
     let (tasks, failures) = service.close_runtime_tasks();
-    assert!(failures.is_empty());
+    assert_eq!(failures, 0);
     crate::official::drain_official_tasks(tasks).await;
     let info = handle.wait().await.unwrap();
     assert_eq!(

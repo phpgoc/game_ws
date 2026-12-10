@@ -116,7 +116,11 @@ async fn stop_callback_panic_does_not_skip_other_games_or_official_drain() {
         .unwrap()
         .err()
         .expect("the failed room stop must remain visible");
-    assert!(error.to_string().contains("faulty"), "{error:#}");
+    assert!(error.to_string().contains("in 1 room(s)"), "{error:#}");
+    assert!(
+        !error.to_string().contains("faulty"),
+        "shutdown errors must not expose room keys"
+    );
     assert!(
         !returned_early,
         "shutdown must wait for the accepted settlement before reporting failure"

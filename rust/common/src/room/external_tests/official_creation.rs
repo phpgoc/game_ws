@@ -83,7 +83,7 @@ async fn authorized_roster_preserves_disconnected_humans_and_excludes_ai_for_eve
         );
         let handle = service.room_official_match(&key).unwrap();
         let (tasks, failures) = service.close_runtime_tasks();
-        assert!(failures.is_empty());
+        assert_eq!(failures, 0);
         assert_eq!(crate::official::drain_official_tasks(tasks).await, 0);
         let info = handle.wait().await.unwrap();
         assert_eq!(info.user_ids_by_position, expected_ids, "{game:?}/{seats}");
@@ -132,7 +132,7 @@ async fn creation_future_constructor_runs_on_the_worker_instead_of_inline() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let (tasks, failures) = service.lock().await.close_runtime_tasks();
-    assert!(failures.is_empty());
+    assert_eq!(failures, 0);
     crate::official::drain_official_tasks(tasks).await;
 }
 
@@ -178,7 +178,7 @@ async fn creation_constructor_panic_is_isolated_and_wakes_waiters_without_breaki
     let handle = service.room_official_match("healthy").unwrap();
     assert_eq!(handle.wait().await.unwrap().id, 202);
     let (tasks, failures) = service.close_runtime_tasks();
-    assert!(failures.is_empty());
+    assert_eq!(failures, 0);
     crate::official::drain_official_tasks(tasks).await;
     settlement
         .await
@@ -239,7 +239,7 @@ async fn accepted_creation_and_finalizer_survive_stop_before_constructor_is_poll
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let handle = service.room_official_match("accepted").unwrap();
     let (tasks, failures) = service.close_runtime_tasks();
-    assert!(failures.is_empty());
+    assert_eq!(failures, 0);
     tokio::time::timeout(
         Duration::from_secs(2),
         crate::official::drain_official_tasks(tasks),
@@ -255,7 +255,7 @@ async fn accepted_creation_and_finalizer_survive_stop_before_constructor_is_poll
 async fn closed_task_scope_neither_calls_creation_constructor_nor_installs_a_match_handle() {
     let mut service = room("closed");
     let (tasks, failures) = service.close_runtime_tasks();
-    assert!(failures.is_empty());
+    assert_eq!(failures, 0);
     crate::official::drain_official_tasks(tasks).await;
     let calls = Arc::new(AtomicUsize::new(0));
     service.spawn_room_official_match(
@@ -331,7 +331,7 @@ async fn fallible_creation_distinguishes_skips_and_errors_and_does_not_retry_in_
             |_| std::future::ready(()),
         );
         let (tasks, failures) = service.close_runtime_tasks();
-        assert!(failures.is_empty());
+        assert_eq!(failures, 0);
         assert_eq!(
             crate::official::drain_official_tasks(tasks).await,
             usize::from(fails)
@@ -378,7 +378,7 @@ async fn authorized_player_creation_propagates_errors_and_preserves_skipped_and_
         );
         let handle = service.room_official_match("bound-creation").unwrap();
         let (tasks, failures) = service.close_runtime_tasks();
-        assert!(failures.is_empty());
+        assert_eq!(failures, 0);
         assert_eq!(
             crate::official::drain_official_tasks(tasks).await,
             usize::from(outcome == 1)
