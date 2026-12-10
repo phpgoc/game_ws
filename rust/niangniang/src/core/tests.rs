@@ -2,6 +2,7 @@ use super::*;
 use rand::{SeedableRng, rngs::StdRng};
 #[cfg(feature = "official")]
 mod ai;
+mod rank_groups;
 fn room(decks: i32) -> Room {
     Room::new(
         "test".into(),
