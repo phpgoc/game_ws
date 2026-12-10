@@ -39,6 +39,7 @@ use tokio::sync::mpsc;
 
 mod accept_retry;
 mod authorization;
+mod connection_tasks;
 mod diagnostics;
 mod dispatch;
 #[cfg(test)]
@@ -55,6 +56,7 @@ mod rate_limit;
 mod transport;
 mod transport_diagnostics;
 use accept_retry::AcceptRetry;
+use connection_tasks::ConnectionTasks;
 use diagnostics::{
     ConnectionFrameDiagnostics, ConnectionLimitDiagnostics, report_connection_limit,
 };
@@ -94,20 +96,6 @@ fn effective_heartbeat_interval(requested: Duration, idle_timeout: Duration) -> 
 
 struct ClientCountGuard {
     client_count: Arc<AtomicUsize>,
-}
-
-struct ConnectionTasks {
-    reader: tokio::task::JoinHandle<()>,
-    writer: tokio::task::JoinHandle<()>,
-    heartbeat: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for ConnectionTasks {
-    fn drop(&mut self) {
-        self.reader.abort();
-        self.writer.abort();
-        self.heartbeat.abort();
-    }
 }
 
 struct Delivery {
@@ -601,10 +589,7 @@ async fn handle_connection(
     })
     .catch_unwind()
     .await;
-    tasks.reader.abort();
-    tasks.heartbeat.abort();
-    tasks.writer.abort();
-    let _ = tokio::join!(&mut tasks.reader, &mut tasks.writer, &mut tasks.heartbeat);
+    tasks.shutdown().await;
     // 读取任务已结束，先释放已取消的排队请求及共享预算，再等待退房锁。
     drop(incoming);
     deliver(leave_room(&state, session_id).await);
@@ -1169,12 +1154,7 @@ async fn run_p2p_listener_inner(
             biased;
             _ = wait_for_stop(&mut stop_signal) => break,
             Some(result) = connections.join_next(), if !connections.is_empty() => {
-                if let Err(error) = result {
-                    #[cfg(feature = "official")]
-                    tracing::error!(error = %error, "p2p connection task failed");
-                    #[cfg(not(feature = "official"))]
-                    eprintln!("p2p connection task failed: {error}");
-                }
+                connection_tasks::finish(result, "connection");
             }
             accepted = listener.accept(), if !accept_retry.is_waiting() => {
                 let (stream, peer) = match accepted {
@@ -1221,23 +1201,24 @@ async fn run_p2p_listener_inner(
                 let connection_stop = stop_signal.clone();
                 connections.spawn(async move {
                     let _count_guard = count_guard;
-                    if let Err(error) = handle_connection(
-                        stream,
-                        peer,
+                    connection_tasks::supervise(
+                        handle_connection(
+                            stream,
+                            peer,
+                            session_id,
+                            state,
+                            ice_config,
+                            options,
+                            queue_budgets,
+                            idle_timeout,
+                            heartbeat_interval,
+                            connection_stop,
+                            handshake_permit,
+                        ),
                         session_id,
-                        state,
-                        ice_config,
-                        options,
-                        queue_budgets,
-                        idle_timeout,
-                        heartbeat_interval,
-                        connection_stop,
-                        handshake_permit,
+                        peer,
                     )
-                    .await
-                    {
-                        transport_diagnostics::connection_failed(session_id, peer, &error);
-                    }
+                    .await;
                 });
             }
             _ = accept_retry.wait(), if accept_retry.is_waiting() => {
@@ -1251,7 +1232,9 @@ async fn run_p2p_listener_inner(
     }
     drop(listener);
     // 连接接收同一停止信号，自行退房并结束 writer / heartbeat 后才返回。
-    while connections.join_next().await.is_some() {}
+    while let Some(result) = connections.join_next().await {
+        connection_tasks::finish(result, "connection");
+    }
     Ok(stats)
 }
 
