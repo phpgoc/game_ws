@@ -53,7 +53,9 @@ mod outbound;
 mod rate_limit;
 mod transport;
 mod transport_diagnostics;
-use diagnostics::ConnectionFrameDiagnostics;
+use diagnostics::{
+    ConnectionFrameDiagnostics, ConnectionLimitDiagnostics, report_connection_limit,
+};
 use dispatch::PendingDispatch;
 use handshake::HandshakeAdmission;
 #[cfg(test)]
@@ -1151,6 +1153,7 @@ async fn run_p2p_listener_inner(
     let mut connections = JoinSet::new();
     let mut next_accept_retry_delay = ACCEPT_RETRY_MIN_DELAY;
     let mut accept_retry_remaining = Duration::ZERO;
+    let mut connection_limit_diagnostics = ConnectionLimitDiagnostics::new();
     if let Some(ready) = ready {
         ready.try_send(stats.clone()).map_err(|error| match error {
             std::sync::mpsc::TrySendError::Full(_) => anyhow::anyhow!("P2P ready channel is full"),
@@ -1200,6 +1203,9 @@ async fn run_p2p_listener_inner(
                 let Some(count_guard) = ClientCountGuard::try_new(
                     Arc::clone(&client_count), options.max_connections,
                 ) else {
+                    if let Some(rejected_connections) = connection_limit_diagnostics.record() {
+                        report_connection_limit(rejected_connections, options.max_connections);
+                    }
                     // 在握手或创建任务前拒绝，不为容量外连接分配等待任务。
                     drop(stream);
                     continue;
@@ -1242,6 +1248,9 @@ async fn run_p2p_listener_inner(
         }
     }
 
+    if let Some(rejected_connections) = connection_limit_diagnostics.finish() {
+        report_connection_limit(rejected_connections, options.max_connections);
+    }
     drop(listener);
     // 连接接收同一停止信号，自行退房并结束 writer / heartbeat 后才返回。
     while connections.join_next().await.is_some() {}

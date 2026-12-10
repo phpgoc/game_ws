@@ -1,6 +1,55 @@
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 const MAX_LOGGED_INVALID_FRAMES: u64 = 4;
+const CONNECTION_LIMIT_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
+pub(super) struct ConnectionLimitDiagnostics {
+    last_report: Instant,
+    pending: u64,
+}
+
+impl ConnectionLimitDiagnostics {
+    pub(super) fn new() -> Self {
+        Self {
+            last_report: Instant::now(),
+            pending: 0,
+        }
+    }
+
+    pub(super) fn record(&mut self) -> Option<u64> {
+        self.record_at(Instant::now())
+    }
+
+    fn record_at(&mut self, now: Instant) -> Option<u64> {
+        self.pending = self.pending.saturating_add(1);
+        if now.saturating_duration_since(self.last_report) < CONNECTION_LIMIT_REPORT_INTERVAL {
+            return None;
+        }
+        self.last_report = now;
+        Some(std::mem::take(&mut self.pending))
+    }
+
+    pub(super) fn finish(self) -> Option<u64> {
+        (self.pending > 0).then_some(self.pending)
+    }
+}
+
+pub(super) fn report_connection_limit(rejected_connections: u64, max_connections: usize) {
+    #[cfg(feature = "official")]
+    tracing::warn!(
+        target: "lan_game_security",
+        rejected_connections,
+        max_connections,
+        "P2P connection limit reached; excess connections closed"
+    );
+    #[cfg(not(feature = "official"))]
+    eprintln!(
+        "P2P connection limit reached: rejected {rejected_connections} excess connections (max {max_connections})"
+    );
+}
 
 pub(super) struct ConnectionFrameDiagnostics {
     session_id: u64,
