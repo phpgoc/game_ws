@@ -37,6 +37,7 @@ use crate::config::IceServiceConfig;
 #[cfg(test)]
 use tokio::sync::mpsc;
 
+mod accept_retry;
 mod authorization;
 mod diagnostics;
 mod dispatch;
@@ -53,6 +54,7 @@ mod outbound;
 mod rate_limit;
 mod transport;
 mod transport_diagnostics;
+use accept_retry::AcceptRetry;
 use diagnostics::{
     ConnectionFrameDiagnostics, ConnectionLimitDiagnostics, report_connection_limit,
 };
@@ -1151,8 +1153,7 @@ async fn run_p2p_listener_inner(
     let options = Arc::new(options);
     let session_sequence = Arc::new(AtomicU64::new(1));
     let mut connections = JoinSet::new();
-    let mut next_accept_retry_delay = ACCEPT_RETRY_MIN_DELAY;
-    let mut accept_retry_remaining = Duration::ZERO;
+    let mut accept_retry = AcceptRetry::new();
     let mut connection_limit_diagnostics = ConnectionLimitDiagnostics::new();
     if let Some(ready) = ready {
         ready.try_send(stats.clone()).map_err(|error| match error {
@@ -1175,28 +1176,25 @@ async fn run_p2p_listener_inner(
                     eprintln!("p2p connection task failed: {error}");
                 }
             }
-            accepted = listener.accept(), if accept_retry_remaining.is_zero() => {
+            accepted = listener.accept(), if !accept_retry.is_waiting() => {
                 let (stream, peer) = match accepted {
                     Ok(connection) => {
-                        next_accept_retry_delay = ACCEPT_RETRY_MIN_DELAY;
+                        accept_retry.reset();
                         connection
                     }
                     Err(error) => {
-                        accept_retry_remaining = next_accept_retry_delay;
+                        let retry_delay = accept_retry.failed();
                         #[cfg(feature = "official")]
                         tracing::warn!(
                             %error,
-                            retry_in_ms = accept_retry_remaining.as_millis() as u64,
+                            retry_in_ms = retry_delay.as_millis() as u64,
                             "p2p listener accept failed; retrying"
                         );
                         #[cfg(not(feature = "official"))]
                         eprintln!(
                             "p2p listener accept failed ({error}); retrying in {} ms",
-                            accept_retry_remaining.as_millis()
+                            retry_delay.as_millis()
                         );
-                        next_accept_retry_delay = next_accept_retry_delay
-                            .saturating_mul(2)
-                            .min(ACCEPT_RETRY_MAX_DELAY);
                         continue;
                     }
                 };
@@ -1242,8 +1240,8 @@ async fn run_p2p_listener_inner(
                     }
                 });
             }
-            _ = tokio::time::sleep(accept_retry_remaining), if !accept_retry_remaining.is_zero() => {
-                accept_retry_remaining = Duration::ZERO;
+            _ = accept_retry.wait(), if accept_retry.is_waiting() => {
+                accept_retry.retry();
             }
         }
     }
