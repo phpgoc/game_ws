@@ -96,8 +96,30 @@ impl HoldemGameState {
         self.round_bets.get(&position).copied().unwrap_or_default()
     }
 
+    fn can_act(&self, position: usize) -> bool {
+        !self.folded.contains(&position) && !self.all_in.contains(&position)
+    }
+
+    fn has_betting_opponent(&self, position: usize) -> bool {
+        self.active_positions()
+            .into_iter()
+            .any(|other| other != position && self.can_act(other))
+    }
+
     pub fn call_amount(&self, position: usize) -> i32 {
-        (self.current_bet - self.bet_of(position)).max(0)
+        let target = if self.has_betting_opponent(position) {
+            self.current_bet
+        } else {
+            // No side betting is possible. Match only what a live opponent
+            // actually posted, even when an all-in blind was short.
+            self.active_not_folded_positions()
+                .into_iter()
+                .filter(|other| *other != position)
+                .map(|other| self.bet_of(other))
+                .max()
+                .unwrap_or(0)
+        };
+        (target - self.bet_of(position)).max(0)
     }
 
     /// An insufficient all-in raise does not reopen betting for a player who
@@ -105,9 +127,11 @@ impl HoldemGameState {
     /// may still raise a later opening all-in, and multiple short all-ins may
     /// cumulatively reach a full raise and reopen action.
     pub fn can_raise(&self, position: usize) -> bool {
-        !self.acted.contains(&position)
-            || (self.bet_of(position) == 0 && self.current_bet > 0)
-            || self.current_bet - self.bet_of(position) >= self.min_raise
+        self.can_act(position)
+            && self.has_betting_opponent(position)
+            && (!self.acted.contains(&position)
+                || (self.bet_of(position) == 0 && self.current_bet > 0)
+                || self.current_bet - self.bet_of(position) >= self.min_raise)
     }
 
     pub fn chip_count(&self, position: usize) -> i32 {
@@ -283,11 +307,18 @@ impl HoldemGameState {
     }
 
     pub fn is_round_complete(&self) -> bool {
-        self.active_positions().into_iter().all(|position| {
-            if self.folded.contains(&position) || self.all_in.contains(&position) {
-                return true;
-            }
-            self.acted.contains(&position) && self.bet_of(position) == self.current_bet
+        let positions = self.active_positions();
+        let mut able_to_act = positions.iter().copied().filter(|p| self.can_act(*p));
+        let Some(first) = able_to_act.next() else {
+            return true;
+        };
+        if able_to_act.next().is_none() {
+            // The sole remaining stack must still be allowed to call or fold.
+            return self.call_amount(first) == 0;
+        }
+        positions.into_iter().all(|position| {
+            !self.can_act(position)
+                || (self.acted.contains(&position) && self.bet_of(position) == self.current_bet)
         })
     }
 
@@ -296,10 +327,9 @@ impl HoldemGameState {
         let start = positions.iter().position(|position| *position == from)?;
         for offset in 1..=positions.len() {
             let candidate = positions[(start + offset) % positions.len()];
-            if self.folded.contains(&candidate) || self.all_in.contains(&candidate) {
-                continue;
+            if self.can_act(candidate) {
+                return Some(candidate);
             }
-            return Some(candidate);
         }
         None
     }

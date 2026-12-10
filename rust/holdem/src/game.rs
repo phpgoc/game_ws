@@ -121,6 +121,7 @@ fn apply_action(
         }
         TexasHoldEmAction::BET => {
             if s.current_bet != 0
+                || !s.can_raise(position)
                 || payload.amount <= 0
                 || payload.amount < s.big_blind
                 || payload.amount > s.chip_count(position)
@@ -152,7 +153,7 @@ fn apply_action(
             s.acted.insert(position);
         }
         TexasHoldEmAction::ALL_IN => {
-            let would_raise = s.bet_of(position) + s.chip_count(position) > s.current_bet;
+            let would_raise = s.chip_count(position) > call_amount;
             if would_raise && !s.can_raise(position) {
                 return None;
             }
@@ -453,7 +454,9 @@ impl HoldemGameHandler {
                         should_settle = true;
                         break;
                     }
-                    if s.next_action_position(s.dealer_position).is_some() {
+                    // Keep dealing while all remaining opponents are all-in.
+                    // A lone stack must not be asked to check every street.
+                    if !s.is_round_complete() {
                         break;
                     }
                 }
@@ -464,6 +467,7 @@ impl HoldemGameHandler {
 
         if should_settle {
             let mut settlement = settle_hand(state);
+            state.lock().unwrap().set_turn_countdown(0);
             self.record_finished_hand(room_service, room_key, state);
             let starting_chips = state.lock().unwrap().starting_chips.clone();
             let round = state.lock().unwrap().settlement_round;
@@ -901,7 +905,12 @@ impl HoldemGameHandler {
         }
         room_service.broadcast(&room_key, WsCode::START as i32, json!({}), &mut dispatch);
         self.push_private_deals(&room_key, room_service, &state, &mut dispatch);
-        self.push_turn_event(&room_key, room_service, &state, &mut dispatch);
+        let betting_complete = state.lock().unwrap().is_round_complete();
+        if betting_complete {
+            self.advance_after_action(&room_key, room_service, &state, &mut dispatch);
+        } else {
+            self.push_turn_event(&room_key, room_service, &state, &mut dispatch);
+        }
         room_service.push_ok_response(&mut dispatch, session_id, Routes::START as i32);
         dispatch
     }

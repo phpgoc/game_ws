@@ -143,6 +143,10 @@ fn apply_action_covers_full_and_under_raise_paths() {
     assert!(apply_action(&mut empty, 0, request(TexasHoldEmAction::ALL_IN, 0)).is_none());
 
     let mut checked_before_short_open = new_state();
+    checked_before_short_open
+        .hand_players
+        .insert(2, "p2".into());
+    checked_before_short_open.chips.insert(2, 100);
     apply_action(
         &mut checked_before_short_open,
         1,
@@ -451,6 +455,246 @@ fn join_two_player_table(handler: &HoldemGameHandler, room: &mut RoomService, fi
             handler.build_room_settings()
         });
         assert_eq!(room.session_position(session), Some(offset));
+    }
+}
+
+#[test]
+fn forced_all_in_blinds_run_out_the_board_without_a_turn() {
+    for variant in crate::poker_variant::POKER_VARIANTS {
+        assert_forced_all_in_blinds_run_out_the_board_without_a_turn(variant.game_id);
+    }
+}
+
+fn assert_forced_all_in_blinds_run_out_the_board_without_a_turn(game_id: GameId) {
+    let handler = HoldemGameHandler::default();
+    let mut room = RoomService::default();
+    for (session, name) in [(1, "owner"), (2, "guest")] {
+        let mut join = join_request(name);
+        join.data["game_id"] = serde_json::json!(game_id);
+        room.handle_common_request(session, &join, game_id, || handler.build_room_settings());
+    }
+    room.update_room_settings(
+        1,
+        &share_type_public::WsSettingPayload {
+            current_configs: HashMap::from([
+                ("initial_chips".into(), 200),
+                ("small_blind".into(), 200),
+                ("big_blind".into(), 300),
+            ]),
+        },
+    )
+    .unwrap();
+
+    let dispatch = handler.handle_start(&mut room, 1);
+    let owner_events = dispatch
+        .messages
+        .iter()
+        .filter_map(|message| match &message.payload {
+            OutboundPayload::Event(event) if message.recipient == 1 => Some(event),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        owner_events
+            .iter()
+            .map(|event| event.code)
+            .collect::<Vec<_>>(),
+        vec![
+            WsCode::START as i32,
+            WsCode::DEAL as i32,
+            WsCode::GAME_OVER as i32
+        ],
+    );
+    let settlement: WsTexasHoldEmSettlementEvent =
+        serde_json::from_value(owner_events.last().unwrap().data.clone()).unwrap();
+    assert_eq!(settlement.public_cards.len(), 5);
+    assert_eq!(settlement.pot, 400);
+    assert_eq!(settlement.players.iter().map(|p| p.chips).sum::<i32>(), 400);
+    assert!(!settlement.winners.is_empty());
+    let active = handler.state("room").unwrap();
+    assert_eq!(active.lock().unwrap().turn_countdown(), 0);
+    for session in [1, 2] {
+        let rejected = handler.handle_play(
+            &mut room,
+            session,
+            serde_json::to_value(request(TexasHoldEmAction::CHECK, 0)).unwrap(),
+        );
+        assert_eq!(rejected.messages.len(), 1);
+        assert!(matches!(
+            &rejected.messages[0].payload,
+            OutboundPayload::Response(ws_common::RequestResponse::WithoutData(response))
+                if response.route == Routes::PLAY as i32
+                    && matches!(response.code, share_type_public::WsResponseCode::NO_PERMISSION)
+        ));
+    }
+    let mut pending = Dispatch::default();
+    handler.auto_tick(&mut room, "room", &active, &mut pending);
+    assert!(pending.messages.is_empty());
+    assert_eq!(active.lock().unwrap().phase, TexasHoldEmPhase::Settlement);
+}
+
+#[test]
+fn one_remaining_stack_gets_only_the_call_owed_before_showdown() {
+    let handler = HoldemGameHandler::default();
+    let mut room = RoomService::default();
+    join_two_player_table(&handler, &mut room, 1);
+    handler.prepare_table_for_start(&room, "room", 1000);
+    {
+        let mut tables = handler.table_states.lock().unwrap();
+        let table = tables
+            .get_mut(&room.room_identity("room").unwrap())
+            .unwrap();
+        table.bankrolls.insert(1, 7);
+        table.dealer_position = None;
+    }
+    let started = handler.handle_start(&mut room, 1);
+    let active = handler.state("room").unwrap();
+    {
+        let state = active.lock().unwrap();
+        assert_eq!(state.phase, TexasHoldEmPhase::PreFlop);
+        assert_eq!(state.current_position, 0);
+        assert_eq!(state.call_amount(0), 2);
+        assert!(!state.can_raise(0));
+    }
+    let turn: share_type_public::games::texas_hold_em::WsTexasHoldEmTurnEvent = started
+        .messages
+        .iter()
+        .find_map(|message| match &message.payload {
+            OutboundPayload::Event(event) if event.code == WsCode::CHANGE_DEAL as i32 => {
+                Some(serde_json::from_value(event.data.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .expect("the remaining stack receives a call-or-fold turn");
+    assert_eq!(turn.position, 0);
+    assert_eq!(turn.call_amount, 2);
+    assert!(!turn.can_raise);
+    for action in [
+        TexasHoldEmAction::CHECK,
+        TexasHoldEmAction::RAISE,
+        TexasHoldEmAction::ALL_IN,
+    ] {
+        let rejected = handler.handle_play(
+            &mut room,
+            1,
+            serde_json::to_value(request(action, 10)).unwrap(),
+        );
+        assert_eq!(rejected.messages.len(), 1);
+        assert_eq!(active.lock().unwrap().pot, 12);
+    }
+    let called = handler.handle_play(
+        &mut room,
+        1,
+        serde_json::to_value(request(TexasHoldEmAction::CALL, 0)).unwrap(),
+    );
+    assert!(!called.messages.iter().any(|message| matches!(
+        &message.payload,
+        OutboundPayload::Event(event) if event.code == WsCode::CHANGE_DEAL as i32
+    )));
+    let settlement: WsTexasHoldEmSettlementEvent = called
+        .messages
+        .iter()
+        .find_map(|message| match &message.payload {
+            OutboundPayload::Event(event) if event.code == WsCode::GAME_OVER as i32 => {
+                Some(serde_json::from_value(event.data.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .expect("the last call immediately settles the hand");
+    assert_eq!(settlement.public_cards.len(), 5);
+    assert_eq!(settlement.pot, 14);
+    assert_eq!(active.lock().unwrap().turn_countdown(), 0);
+    assert_eq!(
+        settlement.players.iter().map(|p| p.chips).sum::<i32>(),
+        1007
+    );
+}
+
+#[test]
+fn all_in_round_completion_preserves_live_side_pot_betting() {
+    let mut state = new_state();
+    state.phase = TexasHoldEmPhase::PreFlop;
+    state.hand_players.insert(2, "p2".into());
+    state.chips.insert(2, 100);
+    state.chips.insert(0, 0);
+    state.all_in.insert(0);
+    state.current_bet = 10;
+    state.round_bets = HashMap::from([(0, 7), (1, 7), (2, 7)]);
+
+    // Two live stacks still owe the full blind and may build a side pot.
+    assert_eq!(state.call_amount(1), 3);
+    assert!(state.can_raise(1));
+    assert!(!state.is_round_complete());
+    state.round_bets.insert(1, 10);
+    state.round_bets.insert(2, 10);
+    state.acted.extend([1, 2]);
+    assert!(state.is_round_complete());
+
+    state.reveal_next_phase();
+    assert_eq!(state.phase, TexasHoldEmPhase::Flop);
+    assert!(!state.is_round_complete());
+    assert!(state.can_raise(1));
+    apply_action(&mut state, 1, request(TexasHoldEmAction::BET, 10))
+        .expect("live stacks may bet into a side pot");
+    assert_eq!(state.call_amount(2), 10);
+    assert!(!state.is_round_complete());
+}
+
+#[test]
+fn lone_stack_matches_only_live_all_ins_and_cannot_open_a_side_pot() {
+    let mut state = new_state();
+    state.phase = TexasHoldEmPhase::PreFlop;
+    state.hand_players.insert(2, "p2".into());
+    state.hand_players.insert(3, "p3".into());
+    state.all_in.extend([1, 2]);
+    state.folded.insert(3);
+    state.chips.insert(1, 0);
+    state.chips.insert(2, 0);
+    state.current_bet = 20;
+    state.round_bets = HashMap::from([(0, 5), (1, 7), (2, 12), (3, 20)]);
+
+    assert_eq!(state.call_amount(0), 7);
+    assert!(!state.is_round_complete());
+    assert!(!state.can_raise(0));
+    let called = apply_action(&mut state, 0, request(TexasHoldEmAction::CALL, 0))
+        .expect("the sole stack must still match the largest live all-in");
+    assert_eq!(called.amount, 7);
+    assert!(state.is_round_complete());
+
+    state.reveal_next_phase();
+    assert!(state.is_round_complete());
+    for action in [TexasHoldEmAction::BET, TexasHoldEmAction::ALL_IN] {
+        let before = (state.chip_count(0), state.pot, state.bet_of(0));
+        assert!(apply_action(&mut state, 0, request(action, 10)).is_none());
+        assert_eq!((state.chip_count(0), state.pot, state.bet_of(0)), before);
+    }
+}
+
+#[test]
+fn last_betting_stack_can_fold_or_make_a_short_all_in_call() {
+    for action in [TexasHoldEmAction::FOLD, TexasHoldEmAction::ALL_IN] {
+        let mut state = new_state();
+        state.phase = TexasHoldEmPhase::PreFlop;
+        state.current_bet = 10;
+        state.chips.insert(0, 3);
+        state.chips.insert(1, 0);
+        state.round_bets.insert(1, 10);
+        state.all_in.insert(1);
+        assert!(!state.is_round_complete());
+
+        let event = apply_action(&mut state, 0, request(action, 0))
+            .expect("an outstanding call still permits folding or a short all-in");
+        assert!(state.is_round_complete());
+        if action == TexasHoldEmAction::FOLD {
+            assert!(event.folded);
+            assert_eq!(state.chip_count(0), 3);
+            assert!(state.is_hand_over_by_folds());
+        } else {
+            assert!(event.all_in);
+            assert_eq!(event.amount, 3);
+            assert_eq!(state.chip_count(0), 0);
+            assert!(!state.is_hand_over_by_folds());
+        }
     }
 }
 
