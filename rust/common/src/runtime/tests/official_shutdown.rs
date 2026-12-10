@@ -127,6 +127,11 @@ async fn assert_official_drain(clear_room: bool, cancellation: Cancellation) {
         .await
         .expect("stop must signal finalization while room handles still exist")
         .unwrap();
+    // finalizer 已开始，监听器必须先释放。立即重绑并持有地址，避免排空后
+    // 再探测拒连时被其他并行测试复用临时端口，造成误判或连入无关服务。
+    let replacement = TcpListener::bind(stats.listen_addr())
+        .await
+        .expect("stop releases the original listener before official tasks finish draining");
     if cancellation == Cancellation::DuringDrain {
         runtime.abort();
         assert!(matches!((&mut runtime).await, Err(error) if error.is_cancelled()));
@@ -167,5 +172,5 @@ async fn assert_official_drain(clear_room: bool, cancellation: Cancellation) {
     })
     .await
     .expect("runtime releases its registry and private stats after draining");
-    assert!(TcpStream::connect(stats.listen_addr()).await.is_err());
+    assert_eq!(replacement.local_addr().unwrap(), stats.listen_addr());
 }
