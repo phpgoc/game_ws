@@ -1,6 +1,7 @@
 //! 统一监听入口、连接监督与停服排空。
 
 use super::*;
+use crate::callback::{catch_callback, discard_callback_panic};
 
 /// 解析通用命令行地址参数，并启动注册了多个游戏的 WebSocket 服务。
 pub async fn run_game_registry_server_with_cli(
@@ -191,9 +192,7 @@ pub(super) async fn run_game_registry_runtime(
             biased;
             _ = stop_signal.stopped() => break,
             Some(result) = connections.join_next(), if !connections.is_empty() => {
-                if let Err(error) = result {
-                    error!(?error, "connection task failed");
-                }
+                finish_connection_task(result);
                 continue;
             }
             result = listener.accept() => result,
@@ -257,20 +256,11 @@ pub(super) async fn run_game_registry_runtime(
             handshake_permit,
         };
 
-        connections.spawn(async move {
-            match AssertUnwindSafe(handle_connection(stream, peer, session_id, context))
-                .catch_unwind()
-                .await
-            {
-                Ok(Err(err)) => {
-                    debug!(session_id, peer = %peer, ?err, "connection ended with transport error");
-                }
-                Ok(Ok(())) => debug!(session_id, peer = %peer, "connection closed"),
-                Err(_) => {
-                    error!(session_id, peer = %peer, "connection task panicked");
-                }
-            }
-        });
+        connections.spawn(supervise_connection(
+            handle_connection(stream, peer, session_id, context),
+            session_id,
+            peer,
+        ));
     }
 
     if let Some(rejected_connections) = connection_limit_diagnostics.finish() {
@@ -295,15 +285,47 @@ pub(super) async fn run_game_registry_runtime(
     // 否则已登记的房间成员和发送器会留在 RuntimeStats 中。
     drop(listener);
     while let Some(result) = connections.join_next().await {
-        if let Err(error) = result {
-            error!(?error, "connection task failed during shutdown");
-        }
+        finish_connection_task(result);
     }
     // 连接退出后停止所有房间及清理计时器，再封闭官方任务登记；
     // 包括房间已清理但结算仍在运行的旧对局。
     // 等待期间不持有房间锁，允许已派发任务完成创建、结算及首次结束标记。
     lifecycle::close_games(&registry).await?;
     Ok(stats)
+}
+
+async fn supervise_connection(
+    connection: impl Future<Output = anyhow::Result<()>>,
+    session_id: SessionId,
+    peer: SocketAddr,
+) {
+    match AssertUnwindSafe(connection).catch_unwind().await {
+        Ok(Err(error)) => {
+            debug!(session_id, peer = %peer, "connection ended with transport error");
+            let _ = catch_callback(|| drop(error));
+        }
+        Ok(Ok(())) => debug!(session_id, peer = %peer, "connection closed"),
+        Err(panic) => {
+            error!(session_id, peer = %peer, "connection task panicked");
+            // handle_connection 已完成异步清理，此处只安全释放异常载荷。
+            discard_callback_panic(panic);
+        }
+    }
+}
+
+fn finish_connection_task(result: Result<(), tokio::task::JoinError>) {
+    let Err(error) = result else { return };
+    let failure_kind = if error.is_panic() {
+        "panic"
+    } else if error.is_cancelled() {
+        "cancelled"
+    } else {
+        "join_error"
+    };
+    error!(failure_kind, "connection task failed");
+    if error.is_panic() {
+        discard_callback_panic(error.into_panic());
+    }
 }
 
 fn report_admission_limit(
@@ -325,6 +347,9 @@ fn report_admission_limit(
 fn next_accept_retry_delay(current: Duration) -> Duration {
     current.saturating_mul(2).min(ACCEPT_RETRY_MAX_DELAY)
 }
+
+#[cfg(test)]
+mod tests;
 
 /// 运行房间服务，在监听就绪后经同步通道报告统计句柄，供集成测试使用。
 pub async fn run_room_runtime_until_stopped_with_ready<H>(
