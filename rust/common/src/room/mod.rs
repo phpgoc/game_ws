@@ -6,7 +6,6 @@
 mod ai_allocation;
 mod ai_control;
 mod background;
-mod callback;
 mod cleanup;
 mod departure;
 mod failure;
@@ -16,6 +15,8 @@ pub(crate) mod join_validation;
 mod model;
 mod requests;
 mod shutdown;
+
+use crate::callback;
 
 use std::{
     collections::{HashMap, HashSet},

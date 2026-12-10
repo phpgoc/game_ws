@@ -6,6 +6,8 @@ use std::{
 };
 use tokio::sync::watch;
 
+use crate::callback::{catch_callback, discard_callback_panic};
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OfficialTasks(Arc<std::sync::Mutex<OfficialTaskState>>);
 
@@ -29,17 +31,24 @@ impl OfficialTasks {
         runtime: &tokio::runtime::Handle,
         future: impl Future<Output = anyhow::Result<()>> + Send + 'static,
     ) -> bool {
-        let mut state = self.0.lock().unwrap();
-        if state.closed {
-            state.rejected_tasks = state.rejected_tasks.saturating_add(1);
-            tracing::error!("official task rejected after shutdown started");
-            return false;
+        loop {
+            let mut state = self.0.lock().unwrap();
+            if state.closed {
+                state.rejected_tasks = state.rejected_tasks.saturating_add(1);
+                drop(state);
+                tracing::error!("official task rejected after shutdown started");
+                return false;
+            }
+            let Some(result) = state.tasks.try_join_next() else {
+                state.tasks.spawn_on(future, runtime);
+                return true;
+            };
+            count_task_failure(&result, &mut state.failed_tasks);
+            // 错误析构可能访问任务登记器，不能持锁释放回调拥有的对象。
+            drop(state);
+            discard_task_result(result);
+            // 锁外清理期间可能开始停服，再次取得锁后须重新核对准入。
         }
-        while let Some(result) = state.tasks.try_join_next() {
-            count_task_failure(result, &mut state.failed_tasks);
-        }
-        state.tasks.spawn_on(future, runtime);
-        true
     }
 
     pub(crate) fn close(&self) -> OfficialTaskDrain {
@@ -55,7 +64,7 @@ impl OfficialTasks {
 }
 
 fn count_task_failure(
-    result: Result<anyhow::Result<()>, tokio::task::JoinError>,
+    result: &Result<anyhow::Result<()>, tokio::task::JoinError>,
     failed_tasks: &mut usize,
 ) {
     let failure_kind = match result {
@@ -69,9 +78,21 @@ fn count_task_failure(
     tracing::error!(failure_kind, "official background task failed");
 }
 
+fn discard_task_result(result: Result<anyhow::Result<()>, tokio::task::JoinError>) {
+    match result {
+        Ok(Err(error)) => {
+            // 自定义 Error 的 Drop 也可能 panic，不能跳过其他已接受任务。
+            let _ = catch_callback(|| drop(error));
+        }
+        Err(error) if error.is_panic() => discard_callback_panic(error.into_panic()),
+        _ => {}
+    }
+}
+
 pub(crate) async fn drain_official_tasks(mut drain: OfficialTaskDrain) -> usize {
     while let Some(result) = drain.tasks.join_next().await {
-        count_task_failure(result, &mut drain.failed_tasks);
+        count_task_failure(&result, &mut drain.failed_tasks);
+        discard_task_result(result);
     }
     let rejected_tasks = {
         let mut state = drain.state.lock().unwrap();

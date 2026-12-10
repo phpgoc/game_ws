@@ -3,6 +3,8 @@ use std::{process::Command, time::Duration};
 use tokio::sync::oneshot;
 use tracing_subscriber::util::SubscriberInitExt;
 
+mod payload;
+
 #[tokio::test]
 async fn task_failure_logs_classify_errors_without_logging_their_contents() {
     const CHILD_ENV: &str = "WS_COMMON_OFFICIAL_TASK_LOG_CHILD";

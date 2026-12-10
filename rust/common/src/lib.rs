@@ -22,6 +22,7 @@ macro_rules! dlog {
 
 mod android;
 mod automatic;
+mod callback;
 mod cli;
 mod client;
 mod game_setting;
