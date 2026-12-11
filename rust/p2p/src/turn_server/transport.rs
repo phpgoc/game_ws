@@ -10,10 +10,13 @@ use std::{
 };
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use stun::message::{CLASS_REQUEST, Getter, METHOD_ALLOCATE, Message};
 use tokio::sync::watch;
 use turn::relay::RelayAddressGenerator;
 use util::Conn;
+
+use super::failure::{CleanupFailures, discard_panic};
 
 const MAX_RELAY_ATTEMPTS_PER_DATAGRAM: usize = 32;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -68,6 +71,7 @@ pub(super) struct TrackedConn {
     inner: Arc<dyn Conn + Send + Sync>,
     _released: watch::Sender<()>,
     relay_budget: Option<Arc<RelayAllocationBudget>>,
+    cleanup_failures: Arc<CleanupFailures>,
 }
 
 impl TrackedConn {
@@ -76,6 +80,7 @@ impl TrackedConn {
             inner,
             _released: released,
             relay_budget: None,
+            cleanup_failures: Arc::default(),
         }
     }
 
@@ -88,7 +93,13 @@ impl TrackedConn {
             inner,
             _released: released,
             relay_budget: Some(relay_budget),
+            cleanup_failures: Arc::default(),
         }
+    }
+
+    pub(super) fn track_cleanup(mut self, failures: Arc<CleanupFailures>) -> Self {
+        self.cleanup_failures = failures;
+        self
     }
 
     fn received(&self, packet: &[u8]) {
@@ -140,7 +151,22 @@ impl Conn for TrackedConn {
     }
 
     async fn close(&self) -> util::Result<()> {
-        self.inner.close().await
+        // Allocation 会忽略 close 返回的错误，但 panic 会跳过其他 relay。
+        // 就地隔离并独立计数，让上层继续清理，停服时再汇总报告失败。
+        let result = match std::panic::AssertUnwindSafe(async { self.inner.close().await })
+            .catch_unwind()
+            .await
+        {
+            Ok(result) => result,
+            Err(payload) => {
+                discard_panic(payload);
+                Err(util::Error::Other("TURN transport cleanup panicked".into()))
+            }
+        };
+        if result.is_err() {
+            self.cleanup_failures.record();
+        }
+        result
     }
 
     fn as_any(&self) -> &(dyn Any + Send + Sync) {
@@ -153,6 +179,7 @@ pub(super) struct TrackedRelayAddressGenerator {
     released: watch::Sender<()>,
     relay_budget: Arc<RelayAllocationBudget>,
     port_range: RangeInclusive<u16>,
+    cleanup_failures: Arc<CleanupFailures>,
 }
 
 impl TrackedRelayAddressGenerator {
@@ -167,7 +194,13 @@ impl TrackedRelayAddressGenerator {
             released,
             relay_budget,
             port_range,
+            cleanup_failures: Arc::default(),
         }
+    }
+
+    pub(super) fn track_cleanup(mut self, failures: Arc<CleanupFailures>) -> Self {
+        self.cleanup_failures = failures;
+        self
     }
 
     async fn allocate_even(
@@ -212,7 +245,10 @@ impl RelayAddressGenerator for TrackedRelayAddressGenerator {
                 self.inner.allocate_conn(use_ipv4, requested_port).await?
             };
         Ok((
-            Arc::new(TrackedConn::new(connection, self.released.clone())),
+            Arc::new(
+                TrackedConn::new(connection, self.released.clone())
+                    .track_cleanup(self.cleanup_failures.clone()),
+            ),
             address,
         ))
     }

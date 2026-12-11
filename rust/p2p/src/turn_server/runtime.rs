@@ -1,7 +1,6 @@
 use std::{collections::HashMap, io::ErrorKind, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
-use futures_util::FutureExt;
 use tokio::{
     sync::{Mutex, watch},
     task::JoinHandle,
@@ -16,7 +15,11 @@ use turn::{
 };
 use util::Conn;
 
-use super::{diagnostics::RequestDiagnostics, nonces};
+use super::{
+    diagnostics::RequestDiagnostics,
+    failure::{CleanupFailures, contain, discard_panic},
+    nonces,
+};
 
 // 与 turn::Server 的 UDP 接收边界相同；请求解码和响应均复用其 Request 实现。
 const INBOUND_MTU: usize = 1500;
@@ -26,6 +29,7 @@ pub(super) struct TurnRuntime {
     stop: watch::Sender<bool>,
     task: JoinHandle<anyhow::Result<()>>,
     stopped: watch::Receiver<()>,
+    cleanup_failures: Arc<CleanupFailures>,
     #[cfg(test)]
     pub(super) nonces: Arc<Mutex<HashMap<String, Instant>>>,
     #[cfg(test)]
@@ -38,6 +42,7 @@ impl TurnRuntime {
         relay: Box<dyn RelayAddressGenerator + Send + Sync>,
         auth: Arc<dyn AuthHandler + Send + Sync>,
         realm: String,
+        cleanup_failures: Arc<CleanupFailures>,
     ) -> anyhow::Result<Self> {
         relay.validate().context("validate embedded TURN relay")?;
         let allocations = Arc::new(Manager::new(ManagerConfig {
@@ -65,6 +70,7 @@ impl TurnRuntime {
             stop,
             task,
             stopped,
+            cleanup_failures,
             #[cfg(test)]
             nonces,
             #[cfg(test)]
@@ -78,9 +84,15 @@ impl TurnRuntime {
 
     pub(super) async fn close(&mut self) -> anyhow::Result<()> {
         self.stop.send_replace(true);
-        (&mut self.task)
-            .await
-            .context("embedded TURN task failed")?
+        let result = match (&mut self.task).await {
+            Ok(result) => result,
+            Err(error) if error.is_panic() => {
+                discard_panic(error.into_panic());
+                Err(anyhow::anyhow!("embedded TURN task panicked"))
+            }
+            Err(_) => Err(anyhow::anyhow!("embedded TURN task cancelled")),
+        };
+        result.and(self.cleanup_failures.result())
     }
 }
 
@@ -102,7 +114,7 @@ async fn run(
 ) -> anyhow::Result<()> {
     let mut diagnostics = RequestDiagnostics::new();
     // 请求或传输实现 panic 时仍先关闭 allocation，避免其后台任务保留 relay。
-    let result = std::panic::AssertUnwindSafe(async {
+    let result = contain("TURN receive loop panicked", async {
         let mut sweep = tokio::time::interval(nonces::SWEEP_INTERVAL);
         sweep.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut buffer = [0; INBOUND_MTU];
@@ -138,18 +150,20 @@ async fn run(
             }
         }
     })
-    .catch_unwind()
     .await;
     // 接收结束后立即通知信令停服，不等待下方可能受阻的传输清理。
     // 通知不消费 JoinHandle；close 仍等待清理并返回同一个原始故障。
     drop(running);
     diagnostics.finish();
-    let close_allocations = allocations.close().await.context("close TURN allocations");
-    let close_control = conn.close().await.context("close TURN control socket");
-    match result {
-        Ok(result) => result.and(close_allocations).and(close_control),
-        Err(panic) => std::panic::resume_unwind(panic),
-    }
+    let close_allocations = contain("TURN allocation cleanup panicked", async {
+        allocations.close().await.context("close TURN allocations")
+    })
+    .await;
+    let close_control = contain("TURN control cleanup panicked", async {
+        conn.close().await.context("close TURN control socket")
+    })
+    .await;
+    result.and(close_allocations).and(close_control)
 }
 
 async fn receive(

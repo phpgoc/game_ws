@@ -14,9 +14,10 @@ use util::{Conn, vnet::net::Net};
 
 use crate::config::{EmbeddedTurnConfig, turn_password, unix_time};
 
+mod diagnostics;
+mod failure;
 #[cfg(test)]
 pub(crate) mod failure_fixture;
-mod diagnostics;
 mod nonces;
 mod relay;
 mod runtime;
@@ -107,24 +108,28 @@ async fn start_embedded_turn_on_conn(
 ) -> anyhow::Result<EmbeddedTurnServer> {
     let (released, transports_released) = watch::channel(());
     let relay_budget = Arc::new(RelayAllocationBudget::default());
+    let cleanup_failures = Arc::new(failure::CleanupFailures::default());
     let server = TurnRuntime::start(
-        Arc::new(TrackedConn::control(
-            socket,
-            released.clone(),
-            relay_budget.clone(),
-        )),
-        Box::new(TrackedRelayAddressGenerator::new(
-            relay,
-            released,
-            relay_budget,
-            config.relay_min_port..=config.relay_max_port,
-        )),
+        Arc::new(
+            TrackedConn::control(socket, released.clone(), relay_budget.clone())
+                .track_cleanup(cleanup_failures.clone()),
+        ),
+        Box::new(
+            TrackedRelayAddressGenerator::new(
+                relay,
+                released,
+                relay_budget,
+                config.relay_min_port..=config.relay_max_port,
+            )
+            .track_cleanup(cleanup_failures.clone()),
+        ),
         Arc::new(ExpiringAuthHandler {
             secret: config.turn_secret.clone(),
             realm: config.realm.clone(),
             maximum_ttl_seconds: config.credential_ttl_seconds,
         }),
         config.realm.clone(),
+        cleanup_failures,
     )
     .context("start embedded STUN/TURN server")?;
     Ok(EmbeddedTurnServer {

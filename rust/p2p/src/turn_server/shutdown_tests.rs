@@ -3,6 +3,9 @@ use async_trait::async_trait;
 use std::any::Any;
 use tokio::sync::Notify;
 
+#[path = "shutdown_tests/failure.rs"]
+mod failure;
+
 struct PausedClose {
     socket: Arc<dyn Conn + Send + Sync>,
     closing: Arc<Notify>,

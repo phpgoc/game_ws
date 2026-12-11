@@ -13,7 +13,7 @@ async fn turn_receive_failure_stops_signaling_and_releases_live_relay() {
 
 #[tokio::test]
 async fn turn_panic_stops_signaling_and_releases_live_relay() {
-    assert_turn_failure(Failure::Panic, "injected TURN receive panic", false).await;
+    assert_turn_failure(Failure::Panic, "TURN receive loop panicked", false).await;
 }
 
 #[tokio::test]
@@ -23,7 +23,7 @@ async fn turn_receive_failure_stops_signaling_before_cleanup_finishes() {
 
 #[tokio::test]
 async fn turn_panic_stops_signaling_before_cleanup_finishes() {
-    assert_turn_failure(Failure::Panic, "injected TURN receive panic", true).await;
+    assert_turn_failure(Failure::Panic, "TURN receive loop panicked", true).await;
 }
 
 async fn assert_turn_failure(failure: Failure, expected: &str, pause_cleanup: bool) {
@@ -183,7 +183,7 @@ async fn assert_turn_failure(failure: Failure, expected: &str, pause_cleanup: bo
 async fn turn_failure_before_signaling_startup_skips_readiness_and_releases_sockets() {
     for (failure, expected) in [
         (Failure::Receive, "injected TURN receive failure"),
-        (Failure::Panic, "injected TURN receive panic"),
+        (Failure::Panic, "TURN receive loop panicked"),
     ] {
         for _ in 0..32 {
             assert_turn_failure_before_startup(failure.clone(), expected).await;
@@ -237,7 +237,7 @@ async fn assert_turn_failure_before_startup(failure: Failure, expected: &str) {
 async fn turn_failure_before_startup_releases_tcp_without_readiness_while_udp_cleanup_waits() {
     for (failure, expected) in [
         (Failure::Receive, "injected TURN receive failure"),
-        (Failure::Panic, "injected TURN receive panic"),
+        (Failure::Panic, "TURN receive loop panicked"),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp = listener.local_addr().unwrap();
