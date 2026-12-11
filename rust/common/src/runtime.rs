@@ -387,3 +387,7 @@ mod join_validation_tests;
 #[cfg(test)]
 #[path = "runtime/tests/registry.rs"]
 mod registry_tests;
+
+#[cfg(test)]
+#[path = "runtime/tests/connection_cleanup.rs"]
+mod connection_cleanup_tests;

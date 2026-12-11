@@ -2,6 +2,7 @@
 
 use super::transport::ConnectionTasks;
 use super::*;
+use anyhow::Context;
 use serde::Deserialize;
 
 pub(super) struct ConnectionContext {
@@ -614,7 +615,7 @@ where
         Ok(())
     };
     match outcome {
-        Ok(result) => result.and(cleanup_result),
+        Ok(result) => combine_connection_results(result, cleanup_result),
         Err(panic) => {
             if let Err(error) = cleanup_result {
                 warn!(
@@ -624,6 +625,19 @@ where
                 );
             }
             std::panic::resume_unwind(panic)
+        }
+    }
+}
+
+pub(super) fn combine_connection_results(
+    request_result: anyhow::Result<()>,
+    cleanup_result: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match (request_result, cleanup_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(request_error), Err(cleanup_error)) => {
+            Err(request_error.context(format!("connection cleanup also failed: {cleanup_error:#}")))
         }
     }
 }
