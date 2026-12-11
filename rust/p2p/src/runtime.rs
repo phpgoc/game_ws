@@ -46,6 +46,7 @@ mod dispatch;
 #[path = "runtime/tests/dispatch_ordering.rs"]
 mod dispatch_ordering_tests;
 mod handshake;
+mod json_limits;
 mod heartbeat;
 #[cfg(test)]
 #[path = "runtime/tests/heartbeat_timing.rs"]
@@ -547,6 +548,18 @@ async fn handle_connection(
                 }
                 _ => continue,
             };
+            if !json_limits::within_structure_limit(&text) {
+                frame_diagnostics.record("json_structure");
+                send_serialized(
+                    &sender,
+                    &WsWithoutDataResponse {
+                        request_id: None,
+                        route: 0,
+                        code: WsResponseCode::ERROR_FORMAT,
+                    },
+                );
+                continue;
+            }
             let request = match serde_json::from_str::<WsRequest<Value>>(&text) {
                 Ok(request) => request,
                 Err(_) => {
