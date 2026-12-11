@@ -1,6 +1,11 @@
 //! 给自动操作的排队与计算共用一个期限，逾期交给各游戏的裁判兜底。
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio::{
     sync::Semaphore,
@@ -35,13 +40,32 @@ pub async fn calculate_automatic_action<T: Send + 'static, Check: Future<Output 
         let mut worker = AbortQueuedWorker(tokio::task::spawn_blocking(move || {
             // 工作开始后即使房间先走了兜底，也要持有许可到计算结束。
             let _permit = permit;
-            if Instant::now() >= deadline {
-                return None;
-            }
-            calculate()
+            // 在计算线程内隔离，超时或换回合导致宿主不再接收结果时，
+            // 异常载荷仍会被安全释放，不会留给已丢弃的 JoinHandle 析构。
+            catch_unwind(AssertUnwindSafe(move || {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                calculate()
+            }))
+            .map_err(|panic| {
+                crate::callback::discard_callback_panic(panic);
+                "panic"
+            })
         }));
-        Current((&mut worker.0).await.unwrap_or_else(|error| {
-            tracing::warn!(%error, "automatic action calculation failed");
+        let outcome = (&mut worker.0).await.unwrap_or_else(|error| {
+            let failure_kind = if error.is_panic() {
+                "panic"
+            } else {
+                "cancelled"
+            };
+            if error.is_panic() {
+                crate::callback::discard_callback_panic(error.into_panic());
+            }
+            Err(failure_kind)
+        });
+        Current(outcome.unwrap_or_else(|failure_kind| {
+            tracing::warn!(failure_kind, "automatic action calculation failed");
             None
         }))
     };
@@ -71,3 +95,6 @@ impl<T> Drop for AbortQueuedWorker<T> {
         self.0.abort();
     }
 }
+
+#[cfg(test)]
+mod tests;
