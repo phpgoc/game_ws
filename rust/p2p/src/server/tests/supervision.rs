@@ -26,6 +26,47 @@ async fn turn_panic_stops_signaling_before_cleanup_finishes() {
     assert_turn_failure(Failure::Panic, "TURN receive loop panicked", true).await;
 }
 
+#[tokio::test]
+async fn signaling_failure_preserves_turn_cleanup_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp = listener.local_addr().unwrap();
+    let config = config("127.0.0.1:0".parse().unwrap());
+    let (turn, fail) = failure_fixture::start(&config.turn).await;
+    let udp = turn.listen_addr();
+    let ice = config.ice_for_bound_turn(udp).unwrap();
+    fail.send_replace(Some(Failure::ClosePanic));
+    let (_stop, signal) = watch::channel(false);
+    let (ready, receiver) = std::sync::mpsc::sync_channel(1);
+    drop(receiver);
+
+    let error = match super::super::supervision::run(
+        listener,
+        ice,
+        P2pRuntimeOptions::default(),
+        signal,
+        Some(ready),
+        turn,
+    )
+    .await
+    {
+        Ok(_) => panic!("disconnected readiness receiver must fail startup"),
+        Err(error) => error,
+    };
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("ready receiver is disconnected"),
+        "{message}"
+    );
+    assert!(message.contains("TURN cleanup also failed"), "{message}");
+    assert!(
+        message.contains("TURN transport cleanup failed in 1 call(s)"),
+        "{message}"
+    );
+    assert!(!message.contains("private-turn-close-failure"), "{message}");
+    assert!(TcpListener::bind(tcp).await.is_ok());
+    assert!(UdpSocket::bind(udp).await.is_ok());
+}
+
 async fn assert_turn_failure(failure: Failure, expected: &str, pause_cleanup: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp = listener.local_addr().unwrap();

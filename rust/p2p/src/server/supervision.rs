@@ -47,17 +47,18 @@ pub(super) async fn run(
             );
             Ok(stats)
         }
-        Err(error) => {
-            #[cfg(feature = "official")]
-            if let Err(close_error) = close_result {
+        Err(error) => match close_result {
+            Ok(()) => Err(error),
+            Err(close_error) => {
+                let result =
+                    Err(error.context(format!("TURN cleanup also failed: {close_error:#}")));
+                #[cfg(feature = "official")]
                 tracing::warn!(
                     error = %close_error,
                     "failed to close embedded TURN server after P2P runtime failure"
                 );
+                result
             }
-            #[cfg(not(feature = "official"))]
-            let _ = close_result;
-            Err(error)
-        }
+        },
     }
 }

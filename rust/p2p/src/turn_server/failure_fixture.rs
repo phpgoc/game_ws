@@ -8,6 +8,7 @@ use tokio::sync::Notify;
 pub(crate) enum Failure {
     Receive,
     Panic,
+    ClosePanic,
     Io {
         kind: std::io::ErrorKind,
         remaining: Arc<AtomicUsize>,
@@ -30,6 +31,7 @@ impl Failure {
         match self {
             Self::Io { remaining, .. } => remaining.load(Ordering::Relaxed) > 0,
             Self::Receive | Self::Panic => true,
+            Self::ClosePanic => false,
         }
     }
 }
@@ -104,6 +106,9 @@ impl Conn for FailingConn {
                         remaining.fetch_sub(1, Ordering::Relaxed);
                         Err(std::io::Error::from(*kind).into())
                     }
+                    Failure::ClosePanic => Err(util::Error::Other(
+                        "close-only failure was requested during receive".into(),
+                    )),
                 }
             }
             result = self.socket.recv_from(buffer) => result.map_err(Into::into),
@@ -134,6 +139,9 @@ impl Conn for FailingConn {
             closing.notify_one();
             let mut signal = signal.clone();
             let _ = signal.wait_for(|released| *released).await;
+        }
+        if matches!(&*self.failure.borrow(), Some(Failure::ClosePanic)) {
+            panic!("private-turn-close-failure");
         }
         Ok(())
     }
