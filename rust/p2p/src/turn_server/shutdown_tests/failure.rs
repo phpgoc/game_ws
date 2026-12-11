@@ -254,6 +254,10 @@ async fn recursive_receive_and_close_panics_return_a_sanitized_error_after_clean
     assert_eq!(dropped.load(Ordering::SeqCst), 2);
     let message = format!("{error:#}");
     assert!(message.contains("TURN receive loop panicked"), "{message}");
+    assert!(
+        message.contains("TURN transport cleanup failed in 1 call(s)"),
+        "cleanup failure must not be hidden by the receive-loop failure: {message}"
+    );
     drop(error);
     let _rebound = UdpSocket::bind(address).await.unwrap();
 }

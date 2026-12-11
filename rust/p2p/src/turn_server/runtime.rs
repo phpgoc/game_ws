@@ -17,7 +17,7 @@ use util::Conn;
 
 use super::{
     diagnostics::RequestDiagnostics,
-    failure::{CleanupFailures, contain, discard_panic},
+    failure::{CleanupFailures, combine, contain, discard_panic},
     nonces,
 };
 
@@ -92,7 +92,7 @@ impl TurnRuntime {
             }
             Err(_) => Err(anyhow::anyhow!("embedded TURN task cancelled")),
         };
-        result.and(self.cleanup_failures.result())
+        combine([result, self.cleanup_failures.result()])
     }
 }
 
@@ -160,10 +160,13 @@ async fn run(
     })
     .await;
     let close_control = contain("TURN control cleanup panicked", async {
-        conn.close().await.context("close TURN control socket")
+        // TrackedConn 将 close 错误写入共享计数；Manager 对 relay socket
+        // 也会忽略错误，因此统一在 TurnRuntime::close 中汇总，避免漏报。
+        let _ = conn.close().await;
+        Ok(())
     })
     .await;
-    result.and(close_allocations).and(close_control)
+    combine([result, close_allocations, close_control])
 }
 
 async fn receive(

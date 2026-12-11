@@ -7,6 +7,19 @@ use std::{
 
 use futures_util::FutureExt;
 
+pub(super) fn combine(results: impl IntoIterator<Item = anyhow::Result<()>>) -> anyhow::Result<()> {
+    let mut failures = results.into_iter().filter_map(Result::err);
+    let Some(primary) = failures.next() else {
+        return Ok(());
+    };
+    let additional: Vec<_> = failures.map(|error| format!("{error:#}")).collect();
+    if additional.is_empty() {
+        Err(primary)
+    } else {
+        Err(primary.context(format!("additional failures: {}", additional.join("; "))))
+    }
+}
+
 pub(super) fn discard_panic(payload: Box<dyn Any + Send>) {
     if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
         // 二次载荷仍可能递归 panic，不能再析构它而中断其余清理阶段。
