@@ -95,6 +95,9 @@ fn bursts_are_aggregated_at_most_once_per_interval_without_catch_up() {
         })
     );
     diagnostics.record(&turn::Error::ErrMaxRetriesExceeded);
+    diagnostics.record_receive_reset();
+    diagnostics.record_receive_reset();
+    assert_eq!(diagnostics.pending.udp_receive_resets, 2);
     assert!(diagnostics.take_due(start + REPORT_INTERVAL).is_none());
     // 长时间没有执行维护也只输出一份汇总，不为错过的每个周期补日志。
     let later = start + REPORT_INTERVAL * 20;
@@ -102,6 +105,7 @@ fn bursts_are_aggregated_at_most_once_per_interval_without_catch_up() {
         diagnostics.take_due(later),
         Some(FailureCounts {
             relay_capacity_failures: 1,
+            udp_receive_resets: 2,
             ..Default::default()
         })
     );
@@ -116,6 +120,7 @@ fn counters_saturate_and_tail_can_be_flushed_only_once() {
         io_failures: u64::MAX,
         write_failures: u64::MAX,
         relay_capacity_failures: u64::MAX,
+        udp_receive_resets: u64::MAX,
     };
     for failure in [
         RequestFailure::Timeout,
@@ -129,6 +134,8 @@ fn counters_saturate_and_tail_can_be_flushed_only_once() {
     assert_eq!(counts.io_failures, u64::MAX);
     assert_eq!(counts.write_failures, u64::MAX);
     assert_eq!(counts.relay_capacity_failures, u64::MAX);
+    counts.record_receive_reset();
+    assert_eq!(counts.udp_receive_resets, u64::MAX);
     assert!(counts.take().is_some());
     assert!(counts.take().is_none());
 }
@@ -142,12 +149,14 @@ fn reports_only_counts_and_flushes_the_remaining_failures() {
     diagnostics.record(&turn::Error::from(std::io::Error::other(
         "private-credential\nforged-log-line",
     )));
+    diagnostics.record_receive_reset();
     diagnostics.record(&turn::Error::Other("private-credential".repeat(100)));
     assert!(logs.output().is_empty());
     diagnostics.finish();
     let output = logs.output();
     assert_eq!(output.matches("embedded TURN request failures").count(), 1);
     assert!(output.contains("io_failures=1"));
+    assert!(output.contains("udp_receive_resets=1"));
     assert!(!output.contains("private-credential"));
     assert!(!output.contains("forged-log-line"));
     assert!(output.len() < 512);

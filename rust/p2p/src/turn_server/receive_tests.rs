@@ -54,7 +54,6 @@ async fn other_receive_io_errors_still_fail_and_release_control_socket() {
         ErrorKind::PermissionDenied,
         ErrorKind::NotConnected,
         ErrorKind::WouldBlock,
-        ErrorKind::ConnectionReset,
     ] {
         let (mut server, fail) = failure_fixture::start(&tests::embedded_config()).await;
         let address = server.listen_addr();
@@ -75,4 +74,20 @@ async fn other_receive_io_errors_still_fail_and_release_control_socket() {
         );
         UdpSocket::bind(address).await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_connection_reset_does_not_stop_turn_listener() {
+    let (server, fail) = failure_fixture::start(&tests::embedded_config()).await;
+    let address = server.listen_addr();
+    let (error, remaining) = Failure::io(ErrorKind::ConnectionReset, 1);
+    fail.send_replace(Some(error));
+    wait_for_remaining(&remaining, 0).await;
+
+    assert!(
+        std::net::UdpSocket::bind(address).is_err(),
+        "a transient UDP receive reset must leave the TURN socket bound"
+    );
+    server.close().await.unwrap();
+    assert!(std::net::UdpSocket::bind(address).is_ok());
 }

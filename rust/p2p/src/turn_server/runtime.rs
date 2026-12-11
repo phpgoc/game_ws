@@ -25,6 +25,11 @@ use super::{
 const INBOUND_MTU: usize = 1500;
 const RECEIVE_RETRY_DELAY: Duration = Duration::from_millis(10);
 
+enum ReceiveOutcome {
+    Datagram((usize, SocketAddr)),
+    ConnectionReset,
+}
+
 pub(super) struct TurnRuntime {
     stop: watch::Sender<bool>,
     task: JoinHandle<anyhow::Result<()>>,
@@ -128,7 +133,11 @@ async fn run(
                     continue;
                 }
                 received = receive(conn.as_ref(), &mut buffer) => match received {
-                    Ok(received) => received,
+                    Ok(ReceiveOutcome::Datagram(received)) => received,
+                    Ok(ReceiveOutcome::ConnectionReset) => {
+                        diagnostics.record_receive_reset();
+                        continue;
+                    }
                     Err(error) => break Err(error).context("receive embedded TURN datagram"),
                 },
             };
@@ -172,14 +181,21 @@ async fn run(
 async fn receive(
     conn: &(dyn Conn + Send + Sync),
     buffer: &mut [u8],
-) -> util::Result<(usize, SocketAddr)> {
+) -> util::Result<ReceiveOutcome> {
     loop {
         match conn.recv_from(buffer).await {
             Err(util::Error::Io(error)) if error.0.kind() == ErrorKind::Interrupted => {
                 // 只重试中断；连续立即报错也须退避。外层 select 可取消等待并停服。
                 tokio::time::sleep(RECEIVE_RETRY_DELAY).await;
             }
-            result => return result,
+            Err(util::Error::Io(error)) if error.0.kind() == ErrorKind::ConnectionReset => {
+                // UDP may report ICMP port-unreachable for a prior reply. Discard that
+                // datagram and keep the bound listener available to other peers.
+                tokio::time::sleep(RECEIVE_RETRY_DELAY).await;
+                return Ok(ReceiveOutcome::ConnectionReset);
+            }
+            Ok(received) => return Ok(ReceiveOutcome::Datagram(received)),
+            Err(error) => return Err(error),
         }
     }
 }
