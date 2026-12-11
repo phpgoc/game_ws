@@ -12,7 +12,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Context;
 use futures_util::{FutureExt, StreamExt};
 #[cfg(test)]
 use tokio::net::TcpStream;

@@ -340,7 +340,18 @@ async fn startup_failure_drains_official_work_before_returning_the_cause() {
             .unwrap()
             .unwrap();
         let error = result.err().expect("startup failure must be returned");
-        assert!(error.to_string().contains(expected), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(message.contains(expected), "{message}");
+        if context_panics {
+            assert!(
+                message.contains("websocket startup cleanup also failed"),
+                "{message}"
+            );
+            assert!(
+                message.contains("game stop callback panicked in 1 room(s)"),
+                "{message}"
+            );
+        }
         assert_eq!(finished.await.unwrap(), 102);
         if let Some(listening) = listening {
             assert!(matches!(

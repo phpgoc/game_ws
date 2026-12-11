@@ -6,6 +6,7 @@ use super::{
     listener_events::{ListenerEvent, ListenerEvents},
 };
 use crate::callback::{catch_callback, discard_callback_panic};
+use anyhow::Context;
 
 /// 解析通用命令行地址参数，并启动注册了多个游戏的 WebSocket 服务。
 pub async fn run_game_registry_server_with_cli(
@@ -189,6 +190,9 @@ pub(super) async fn run_game_registry_runtime(
         drop(listener);
         if let Err(cleanup_error) = lifecycle::close_games(&registry).await {
             error!(%startup_error, %cleanup_error, "websocket startup cleanup also failed");
+            return Err(startup_error.context(format!(
+                "websocket startup cleanup also failed: {cleanup_error:#}"
+            )));
         }
         return Err(startup_error);
     }
