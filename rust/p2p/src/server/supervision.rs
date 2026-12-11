@@ -29,12 +29,13 @@ pub(super) async fn run(
             stop.send_replace(true);
             (signaling.await, false)
         }
-        result = &mut signaling => (result, false),
         _ = turn_server.wait_stopped() => {
-            // 中继失效后停止接收新连接，并等待现有连接退房。
+            // 先检查中继故障，再轮询可能派发监听任务的信令 Future，
+            // 避免已失败的 TURN 在多线程启动时仍短暂报告监听就绪。
             stop.send_replace(true);
             (signaling.await, true)
         }
+        result = &mut signaling => (result, false),
     };
     let close_result = turn_server.close().await;
     match result {

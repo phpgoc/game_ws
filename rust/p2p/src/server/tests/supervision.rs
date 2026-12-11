@@ -179,15 +179,26 @@ async fn assert_turn_failure(failure: Failure, expected: &str, pause_cleanup: bo
     .expect("TURN failure closes signaling peers");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turn_failure_before_signaling_startup_skips_readiness_and_releases_sockets() {
+    for (failure, expected) in [
+        (Failure::Receive, "injected TURN receive failure"),
+        (Failure::Panic, "injected TURN receive panic"),
+    ] {
+        for _ in 0..32 {
+            assert_turn_failure_before_startup(failure.clone(), expected).await;
+        }
+    }
+}
+
+async fn assert_turn_failure_before_startup(failure: Failure, expected: &str) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp = listener.local_addr().unwrap();
     let config = config("127.0.0.1:0".parse().unwrap());
     let (mut turn, fail) = failure_fixture::start(&config.turn).await;
     let udp = turn.listen_addr();
     let ice = config.ice_for_bound_turn(udp).unwrap();
-    fail.send_replace(Some(Failure::Receive));
+    fail.send_replace(Some(failure));
     tokio::time::timeout(Duration::from_secs(2), turn.wait_stopped())
         .await
         .unwrap();
@@ -207,11 +218,11 @@ async fn turn_failure_before_signaling_startup_skips_readiness_and_releases_sock
     )
     .await
     {
-        Ok(_) => panic!("disconnected readiness channel must fail"),
+        Ok(_) => panic!("a TURN failure before startup must fail the service"),
         Err(error) => error,
     };
     assert!(
-        format!("{error:#}").contains("injected TURN receive failure"),
+        format!("{error:#}").contains(expected),
         "the failed TURN service remains the startup failure: {error:#}"
     );
     assert!(matches!(
@@ -220,4 +231,71 @@ async fn turn_failure_before_signaling_startup_skips_readiness_and_releases_sock
     ));
     assert!(TcpListener::bind(tcp).await.is_ok());
     assert!(UdpSocket::bind(udp).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_failure_before_startup_releases_tcp_without_readiness_while_udp_cleanup_waits() {
+    for (failure, expected) in [
+        (Failure::Receive, "injected TURN receive failure"),
+        (Failure::Panic, "injected TURN receive panic"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = listener.local_addr().unwrap();
+        let config = config("127.0.0.1:0".parse().unwrap());
+        let (mut turn, fail, closing, release) =
+            failure_fixture::start_with_paused_cleanup(&config.turn).await;
+        let udp = turn.listen_addr();
+        let ice = config.ice_for_bound_turn(udp).unwrap();
+        fail.send_replace(Some(failure));
+        tokio::time::timeout(Duration::from_secs(2), turn.wait_stopped())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), closing.notified())
+            .await
+            .unwrap();
+        let (_stop, signal) = watch::channel(false);
+        let (ready, receiver) = std::sync::mpsc::sync_channel(1);
+        let task = tokio::spawn(super::super::supervision::run(
+            listener,
+            ice,
+            P2pRuntimeOptions::default(),
+            signal,
+            Some(ready),
+            turn,
+        ));
+        let rebound = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(listener) = TcpListener::bind(tcp).await {
+                    break listener;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let readiness = receiver.try_recv();
+        let returned_early = task.is_finished();
+        let udp_still_held = UdpSocket::bind(udp).await.is_err();
+        // 先释放故障屏障再断言，回归失败也不能遗留等待中的清理任务。
+        release.send_replace(true);
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let error = match result {
+            Ok(_) => panic!("TURN failure must fail the service"),
+            Err(error) => error,
+        };
+        assert!(
+            rebound.is_ok(),
+            "failed startup must stop TCP before TURN cleanup finishes"
+        );
+        assert!(matches!(
+            readiness,
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(!returned_early, "service must wait for TURN cleanup");
+        assert!(udp_still_held);
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        let _rebound_udp = UdpSocket::bind(udp).await.unwrap();
+    }
 }
