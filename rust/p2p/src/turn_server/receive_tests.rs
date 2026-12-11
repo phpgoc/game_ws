@@ -80,9 +80,15 @@ async fn other_receive_io_errors_still_fail_and_release_control_socket() {
 async fn udp_connection_reset_does_not_stop_turn_listener() {
     let (server, fail) = failure_fixture::start(&tests::embedded_config()).await;
     let address = server.listen_addr();
+    let config = tests::embedded_config();
     let (error, remaining) = Failure::io(ErrorKind::ConnectionReset, 1);
     fail.send_replace(Some(error));
     wait_for_remaining(&remaining, 0).await;
+
+    // 监听器必须能处理 reset 之后真正到达的新数据报，而不只是占着端口。
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let nonce = super::authentication_tests::challenge(&client, address, &config.realm).await;
+    assert!(!nonce.text.is_empty());
 
     assert!(
         std::net::UdpSocket::bind(address).is_err(),
