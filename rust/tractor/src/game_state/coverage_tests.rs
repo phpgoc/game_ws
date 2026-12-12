@@ -185,6 +185,35 @@ fn auto_play_handles_void_follow_and_away_forced_points() {
 }
 
 #[test]
+fn auto_play_breaks_equal_off_suit_pair_ties_consistently() {
+    // 261219506 的第 26 组相容分牌。梅花对子领出，两对副牌 Q 都能垫。
+    let mut state = state();
+    state.rules.target_rank = TractorRank::THREE;
+    state.rules.trump_suit = Some(TractorSuit::DIAMOND);
+    state.current_position = 2;
+    state.current_trick = vec![
+        WsTractorPlayedCards {
+            position: 0,
+            name: "p0".to_owned(),
+            cards: vec![36, 136],
+        },
+        WsTractorPlayedCards {
+            position: 1,
+            name: "p1".to_owned(),
+            cards: vec![30, 130],
+        },
+    ];
+    let mut hand = vec![24, 124, 125, 109, 11, 111, 52, 148, 101, 114, 151, 112];
+    for _ in 0..hand.len() {
+        state.hands.insert(2, hand.clone());
+        let mut cards = state.choose_auto_play(2).unwrap();
+        cards.sort_unstable();
+        assert_eq!(cards, [11, 111]);
+        hand.rotate_left(1);
+    }
+}
+
+#[test]
 fn automatic_plays_fall_back_when_an_incomplete_hand_cannot_follow() {
     let mut state = state();
     state.current_trick = vec![WsTractorPlayedCards {

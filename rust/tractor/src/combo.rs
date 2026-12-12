@@ -16,7 +16,7 @@
 //! 下面的纯函数同时被服务端动作校验和 AI 使用；比较牌力时必须经过主牌、
 //! 级牌和副数规则转换，不能直接比较协议卡牌编号。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use share_type_public::WsTractorPlayedCards;
 
@@ -603,7 +603,8 @@ pub fn enumerate_leads(hand: &[i32], rules: &TractorRules) -> Vec<Vec<i32>> {
     let mut out: Vec<Vec<i32>> = hand.iter().map(|card| vec![*card]).collect();
 
     // Group cards by (group, base) so pairs use identical cards.
-    let mut groups: HashMap<Option<i32>, HashMap<i32, Vec<i32>>> = HashMap::new();
+    // 普通托管在同分同强时取首个候选，跨花色的组也要按固定顺序枚举。
+    let mut groups: BTreeMap<Option<i32>, HashMap<i32, Vec<i32>>> = BTreeMap::new();
     for card in hand {
         let group = if is_trump_card(*card, rules) {
             None
