@@ -1,9 +1,9 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::Instant,
+};
 
 pub(super) const MAX_CONCURRENT_HANDSHAKES: usize = 256;
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -28,13 +28,18 @@ impl HandshakeAdmission {
             Ok(permit) => Some(permit),
             Err(_) => {
                 self.rejected = self.rejected.saturating_add(1);
-                if self.last_report.elapsed() >= REPORT_INTERVAL {
-                    self.report();
-                    self.last_report = Instant::now();
-                }
+                self.report_if_due();
                 None
             }
         }
+    }
+
+    pub(super) fn report_if_due(&mut self) {
+        if self.rejected == 0 || self.last_report.elapsed() < REPORT_INTERVAL {
+            return;
+        }
+        self.last_report = Instant::now();
+        self.report();
     }
 
     fn report(&mut self) {
@@ -61,3 +66,7 @@ impl Drop for HandshakeAdmission {
         self.report();
     }
 }
+
+#[cfg(test)]
+#[path = "handshake/tests.rs"]
+mod tests;

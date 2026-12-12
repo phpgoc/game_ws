@@ -1,7 +1,5 @@
-use std::{
-    net::SocketAddr,
-    time::{Duration, Instant},
-};
+use std::{net::SocketAddr, time::Duration};
+use tokio::time::Instant;
 
 const MAX_LOGGED_INVALID_FRAMES: u64 = 4;
 const CONNECTION_LIMIT_REPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -25,7 +23,17 @@ impl ConnectionLimitDiagnostics {
 
     fn record_at(&mut self, now: Instant) -> Option<u64> {
         self.pending = self.pending.saturating_add(1);
-        if now.saturating_duration_since(self.last_report) < CONNECTION_LIMIT_REPORT_INTERVAL {
+        self.report_due_at(now)
+    }
+
+    pub(super) fn report_due(&mut self) -> Option<u64> {
+        self.report_due_at(Instant::now())
+    }
+
+    fn report_due_at(&mut self, now: Instant) -> Option<u64> {
+        if self.pending == 0
+            || now.saturating_duration_since(self.last_report) < CONNECTION_LIMIT_REPORT_INTERVAL
+        {
             return None;
         }
         self.last_report = now;

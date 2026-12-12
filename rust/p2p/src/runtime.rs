@@ -1147,6 +1147,8 @@ async fn run_p2p_listener_inner(
     let mut events = ListenerEvents::new();
     let mut accept_retry = AcceptRetry::new();
     let mut connection_limit_diagnostics = ConnectionLimitDiagnostics::new();
+    let mut diagnostics_tick = tokio::time::interval(Duration::from_secs(1));
+    diagnostics_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     if *stop_signal.borrow() || stop_signal.has_changed().is_err() {
         drop(listener);
         return Ok(stats);
@@ -1163,16 +1165,22 @@ async fn run_p2p_listener_inner(
     enum AcceptEvent {
         Accepted(std::io::Result<(TcpStream, SocketAddr)>),
         RetryElapsed,
+        DiagnosticsTick,
     }
     loop {
         let event = match events
             .next(
                 async {
                     if accept_retry.is_waiting() {
-                        accept_retry.wait().await;
-                        AcceptEvent::RetryElapsed
+                        tokio::select! {
+                            _ = diagnostics_tick.tick() => AcceptEvent::DiagnosticsTick,
+                            _ = accept_retry.wait() => AcceptEvent::RetryElapsed,
+                        }
                     } else {
-                        AcceptEvent::Accepted(listener.accept().await)
+                        tokio::select! {
+                            accepted = listener.accept() => AcceptEvent::Accepted(accepted),
+                            _ = diagnostics_tick.tick() => AcceptEvent::DiagnosticsTick,
+                        }
                     }
                 },
                 &mut connections,
@@ -1255,6 +1263,12 @@ async fn run_p2p_listener_inner(
             }
             AcceptEvent::RetryElapsed => {
                 accept_retry.retry();
+            }
+            AcceptEvent::DiagnosticsTick => {
+                if let Some(rejected_connections) = connection_limit_diagnostics.report_due() {
+                    report_connection_limit(rejected_connections, options.max_connections);
+                }
+                handshake_admission.report_if_due();
             }
         }
     }

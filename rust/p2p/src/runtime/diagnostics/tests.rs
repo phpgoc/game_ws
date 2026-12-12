@@ -1,9 +1,12 @@
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use tokio::time::Instant;
 
-use super::{ConnectionFrameDiagnostics, ConnectionLimitDiagnostics};
+use super::{
+    CONNECTION_LIMIT_REPORT_INTERVAL, ConnectionFrameDiagnostics, ConnectionLimitDiagnostics,
+};
 
 #[test]
 fn connection_limit_rejections_are_aggregated_and_flushed() {
@@ -43,6 +46,22 @@ fn connection_limit_rejection_tail_is_reported_on_shutdown() {
         None
     );
     assert_eq!(diagnostics.finish(), Some(2));
+}
+
+#[test]
+fn connection_limit_rejection_tail_can_be_reported_while_listener_is_idle() {
+    let start = Instant::now();
+    let mut diagnostics = ConnectionLimitDiagnostics {
+        last_report: start,
+        pending: 0,
+    };
+
+    assert_eq!(diagnostics.record_at(start), None);
+    assert_eq!(
+        diagnostics.report_due_at(start + CONNECTION_LIMIT_REPORT_INTERVAL),
+        Some(1)
+    );
+    assert_eq!(diagnostics.finish(), None);
 }
 
 #[test]
