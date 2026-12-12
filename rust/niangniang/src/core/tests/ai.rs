@@ -1,3 +1,6 @@
+#[path = "../../../../../../ai/niangniang/src/embedded/tests/paired_evaluation.rs"]
+mod paired_evaluation;
+
 use super::*;
 use crate::ai_input::PublicTurn;
 use std::collections::BTreeMap;
