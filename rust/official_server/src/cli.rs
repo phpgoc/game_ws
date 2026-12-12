@@ -9,7 +9,7 @@ use official_game_ai::{data, landlord, runtime_common};
 #[tokio::main]
 pub async fn main() {
     #[cfg(feature = "official")]
-    let logging = match runtime_common::init_logging(SERVICE_NAME, env!("CARGO_PKG_NAME")) {
+    let logging = match runtime_common::init_server_logging(SERVICE_NAME, env!("CARGO_PKG_NAME")) {
         Ok(logging) => logging,
         Err(error) => {
             eprintln!("failed to initialize server logging: {error}");

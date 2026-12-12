@@ -6,7 +6,7 @@ use tokio::sync::watch;
 #[tokio::main]
 async fn main() {
     #[cfg(feature = "official")]
-    let logging = match runtime_common::init_logging("p2p", env!("CARGO_PKG_NAME")) {
+    let logging = match runtime_common::init_server_logging("p2p", env!("CARGO_PKG_NAME")) {
         Ok(logging) => logging,
         Err(error) => {
             eprintln!("failed to initialize server logging: {error}");
