@@ -19,6 +19,7 @@ use super::{
     diagnostics::RequestDiagnostics,
     failure::{CleanupFailures, combine, contain, discard_panic},
     nonces,
+    request_limits::AllocationRequestLimits,
 };
 
 // 与 turn::Server 的 UDP 接收边界相同；请求解码和响应均复用其 Request 实现。
@@ -122,6 +123,11 @@ async fn run(
     let result = contain("TURN receive loop panicked", async {
         let mut sweep = tokio::time::interval(nonces::SWEEP_INTERVAL);
         sweep.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let server_addr = conn
+            .local_addr()
+            .map_err(turn::Error::from)
+            .context("get embedded TURN listener address")?;
+        let mut request_limits = AllocationRequestLimits::default();
         let mut buffer = [0; INBOUND_MTU];
         loop {
             let (size, source) = tokio::select! {
@@ -129,6 +135,7 @@ async fn run(
                 _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => break Ok(()),
                 _ = sweep.tick() => {
                     nonces::maintain(&nonces, Instant::now()).await;
+                    request_limits.retain_live_allocations(&allocations).await;
                     diagnostics.report_if_due();
                     continue;
                 }
@@ -143,6 +150,24 @@ async fn run(
             };
             // 一个顺序请求最多创建一个 nonce，先留出容量，不依赖客户端再次提交旧挑战。
             nonces::reserve_challenge(&nonces).await;
+            if let Some(rejection) = request_limits
+                .check_and_record(
+                    &allocations,
+                    server_addr,
+                    source,
+                    &buffer[..size],
+                    &realm,
+                    auth.as_ref(),
+                    &nonces,
+                )
+                .await
+            {
+                diagnostics.record_request_quota_rejection();
+                if let Err(error) = rejection.send(conn.as_ref(), source).await {
+                    diagnostics.record(&error);
+                }
+                continue;
+            }
             let mut request = Request {
                 conn: conn.clone(),
                 src_addr: source,

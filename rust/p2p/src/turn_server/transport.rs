@@ -20,7 +20,7 @@ use super::failure::{CleanupFailures, discard_panic};
 
 const MAX_RELAY_ATTEMPTS_PER_DATAGRAM: usize = 32;
 // TURN Manager 不限制活跃 allocation；即使配置扩大 relay 端口范围，也封顶中继 socket 数。
-const MAX_ACTIVE_RELAY_SOCKETS: usize = 512;
+pub(super) const MAX_ACTIVE_RELAY_SOCKETS: usize = 512;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(test)]

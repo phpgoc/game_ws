@@ -95,6 +95,7 @@ fn bursts_are_aggregated_at_most_once_per_interval_without_catch_up() {
         })
     );
     diagnostics.record(&turn::Error::ErrMaxRetriesExceeded);
+    diagnostics.record_request_quota_rejection();
     diagnostics.record_receive_reset();
     diagnostics.record_receive_reset();
     assert_eq!(diagnostics.pending.udp_receive_resets, 2);
@@ -105,6 +106,7 @@ fn bursts_are_aggregated_at_most_once_per_interval_without_catch_up() {
         diagnostics.take_due(later),
         Some(FailureCounts {
             relay_capacity_failures: 1,
+            request_quota_rejections: 1,
             udp_receive_resets: 2,
             ..Default::default()
         })
@@ -120,6 +122,7 @@ fn counters_saturate_and_tail_can_be_flushed_only_once() {
         io_failures: u64::MAX,
         write_failures: u64::MAX,
         relay_capacity_failures: u64::MAX,
+        request_quota_rejections: u64::MAX,
         udp_receive_resets: u64::MAX,
     };
     for failure in [
@@ -134,6 +137,8 @@ fn counters_saturate_and_tail_can_be_flushed_only_once() {
     assert_eq!(counts.io_failures, u64::MAX);
     assert_eq!(counts.write_failures, u64::MAX);
     assert_eq!(counts.relay_capacity_failures, u64::MAX);
+    counts.record_request_quota_rejection();
+    assert_eq!(counts.request_quota_rejections, u64::MAX);
     counts.record_receive_reset();
     assert_eq!(counts.udp_receive_resets, u64::MAX);
     assert!(counts.take().is_some());
@@ -150,6 +155,7 @@ fn reports_only_counts_and_flushes_the_remaining_failures() {
         "private-credential\nforged-log-line",
     )));
     diagnostics.record_receive_reset();
+    diagnostics.record_request_quota_rejection();
     diagnostics.record(&turn::Error::Other("private-credential".repeat(100)));
     assert!(logs.output().is_empty());
     diagnostics.finish();
@@ -157,6 +163,7 @@ fn reports_only_counts_and_flushes_the_remaining_failures() {
     assert_eq!(output.matches("embedded TURN request failures").count(), 1);
     assert!(output.contains("io_failures=1"));
     assert!(output.contains("udp_receive_resets=1"));
+    assert!(output.contains("request_quota_rejections=1"));
     assert!(!output.contains("private-credential"));
     assert!(!output.contains("forged-log-line"));
     assert!(output.len() < 512);

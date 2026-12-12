@@ -20,6 +20,7 @@ mod failure;
 pub(crate) mod failure_fixture;
 mod nonces;
 mod relay;
+mod request_limits;
 mod runtime;
 mod transport;
 use relay::PortRangeRelayAddressGenerator;

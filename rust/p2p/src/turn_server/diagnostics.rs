@@ -44,12 +44,17 @@ struct FailureCounts {
     io_failures: u64,
     write_failures: u64,
     relay_capacity_failures: u64,
+    request_quota_rejections: u64,
     udp_receive_resets: u64,
 }
 
 impl FailureCounts {
     fn record_receive_reset(&mut self) {
         self.udp_receive_resets = self.udp_receive_resets.saturating_add(1);
+    }
+
+    fn record_request_quota_rejection(&mut self) {
+        self.request_quota_rejections = self.request_quota_rejections.saturating_add(1);
     }
 
     fn record(&mut self, failure: RequestFailure) {
@@ -96,6 +101,11 @@ impl RequestDiagnostics {
         self.report_if_due();
     }
 
+    pub(super) fn record_request_quota_rejection(&mut self) {
+        self.pending.record_request_quota_rejection();
+        self.report_if_due();
+    }
+
     pub(super) fn report_if_due(&mut self) {
         if let Some(counts) = self.take_due(Instant::now()) {
             report(counts);
@@ -126,16 +136,18 @@ fn report(counts: FailureCounts) {
         io_failures = counts.io_failures,
         write_failures = counts.write_failures,
         relay_capacity_failures = counts.relay_capacity_failures,
+        request_quota_rejections = counts.request_quota_rejections,
         udp_receive_resets = counts.udp_receive_resets,
         "embedded TURN request failures"
     );
     #[cfg(not(feature = "official"))]
     eprintln!(
-        "embedded TURN request failures: timeouts={}, io_failures={}, write_failures={}, relay_capacity_failures={}, udp_receive_resets={}",
+        "embedded TURN request failures: timeouts={}, io_failures={}, write_failures={}, relay_capacity_failures={}, request_quota_rejections={}, udp_receive_resets={}",
         counts.timeouts,
         counts.io_failures,
         counts.write_failures,
         counts.relay_capacity_failures,
+        counts.request_quota_rejections,
         counts.udp_receive_resets
     );
 }
