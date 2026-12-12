@@ -12,13 +12,15 @@ use std::{
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use stun::message::{CLASS_REQUEST, Getter, METHOD_ALLOCATE, Message};
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use turn::relay::RelayAddressGenerator;
 use util::Conn;
 
 use super::failure::{CleanupFailures, discard_panic};
 
 const MAX_RELAY_ATTEMPTS_PER_DATAGRAM: usize = 32;
+// TURN Manager 不限制活跃 allocation；即使配置扩大 relay 端口范围，也封顶中继 socket 数。
+const MAX_ACTIVE_RELAY_SOCKETS: usize = 512;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
@@ -27,6 +29,7 @@ mod tests;
 pub(super) struct RelayAllocationBudget {
     remaining: AtomicUsize,
     even_only: AtomicBool,
+    active_relays: Arc<Semaphore>,
 }
 
 impl Default for RelayAllocationBudget {
@@ -34,6 +37,7 @@ impl Default for RelayAllocationBudget {
         Self {
             remaining: AtomicUsize::new(MAX_RELAY_ATTEMPTS_PER_DATAGRAM),
             even_only: AtomicBool::new(false),
+            active_relays: Arc::new(Semaphore::new(MAX_ACTIVE_RELAY_SOCKETS)),
         }
     }
 }
@@ -64,6 +68,12 @@ impl RelayAllocationBudget {
             .map(|_| ())
             .map_err(|_| turn::Error::ErrMaxRetriesExceeded)
     }
+
+    fn reserve_relay_socket(&self) -> Result<OwnedSemaphorePermit, turn::Error> {
+        Arc::clone(&self.active_relays)
+            .try_acquire_owned()
+            .map_err(|_| turn::Error::ErrMaxRetriesExceeded)
+    }
 }
 
 pub(super) struct TrackedConn {
@@ -71,6 +81,7 @@ pub(super) struct TrackedConn {
     inner: Arc<dyn Conn + Send + Sync>,
     _released: watch::Sender<()>,
     relay_budget: Option<Arc<RelayAllocationBudget>>,
+    _allocation_permit: Option<OwnedSemaphorePermit>,
     cleanup_failures: Arc<CleanupFailures>,
 }
 
@@ -80,6 +91,7 @@ impl TrackedConn {
             inner,
             _released: released,
             relay_budget: None,
+            _allocation_permit: None,
             cleanup_failures: Arc::default(),
         }
     }
@@ -93,8 +105,14 @@ impl TrackedConn {
             inner,
             _released: released,
             relay_budget: Some(relay_budget),
+            _allocation_permit: None,
             cleanup_failures: Arc::default(),
         }
+    }
+
+    fn with_allocation_permit(mut self, permit: OwnedSemaphorePermit) -> Self {
+        self._allocation_permit = Some(permit);
+        self
     }
 
     pub(super) fn track_cleanup(mut self, failures: Arc<CleanupFailures>) -> Self {
@@ -237,6 +255,8 @@ impl RelayAddressGenerator for TrackedRelayAddressGenerator {
         use_ipv4: bool,
         requested_port: u16,
     ) -> Result<(Arc<dyn Conn + Send + Sync>, SocketAddr), turn::Error> {
+        // 额度随已绑定或短期预留的 relay socket 持有；释放 socket 时自动归还。
+        let allocation_permit = self.relay_budget.reserve_relay_socket()?;
         let (connection, address) =
             if requested_port == 0 && self.relay_budget.even_only.load(Ordering::Relaxed) {
                 self.allocate_even(use_ipv4).await?
@@ -247,6 +267,7 @@ impl RelayAddressGenerator for TrackedRelayAddressGenerator {
         Ok((
             Arc::new(
                 TrackedConn::new(connection, self.released.clone())
+                    .with_allocation_permit(allocation_permit)
                     .track_cleanup(self.cleanup_failures.clone()),
             ),
             address,

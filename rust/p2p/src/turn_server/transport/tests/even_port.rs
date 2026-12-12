@@ -88,7 +88,10 @@ async fn exhausted_even_port_candidates_are_distinct_in_range_and_bounded() {
 #[tokio::test]
 async fn successful_even_port_probe_and_final_allocation_share_the_request_budget() {
     let attempts = Arc::new(Mutex::new(Vec::new()));
-    let budget = Arc::new(RelayAllocationBudget::default());
+    let budget = Arc::new(RelayAllocationBudget {
+        active_relays: Arc::new(tokio::sync::Semaphore::new(1)),
+        ..RelayAllocationBudget::default()
+    });
     let (released, _finished) = watch::channel(());
     let generator = TrackedRelayAddressGenerator::new(
         Box::new(RecordingRelay {
