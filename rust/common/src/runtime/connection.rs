@@ -216,6 +216,50 @@ where
                 .and_then(serde_json::Value::as_i64)
                 .and_then(|value| i32::try_from(value).ok())
                 .and_then(|value| share_type_public::GameId::try_from(value).ok());
+            if let (Some(connected_slot), Some(cache)) =
+                (bound_slot.as_ref(), registry.user_room_claim_cache.as_ref())
+            {
+                let identity = connected_slot
+                    .room_service
+                    .lock()
+                    .await
+                    .official_session_for_user(session_id);
+                if let Some((user_id, official_session)) = identity {
+                    let current = authorization::run(
+                        &registry.authorization_slots,
+                        authorization_timeout,
+                        "SESSION",
+                        cache.is_current_session(user_id, official_session),
+                    )
+                    .await??;
+                    if !current {
+                        let Some(room) = lifecycle::while_connected(
+                            connected_slot.room_service.lock(),
+                            &mut stop_signal,
+                            &mut disconnect_rx,
+                        )
+                        .await
+                        else {
+                            break;
+                        };
+                        let mut dispatch = room.error_response(
+                            session_id,
+                            request.route,
+                            share_type_public::WsResponseCode::NO_PERMISSION,
+                        );
+                        drop(room);
+                        annotate_request_id(
+                            &mut dispatch,
+                            session_id,
+                            request_route,
+                            request_id.as_deref(),
+                        );
+                        deliver(dispatch, &senders).await?;
+                        break;
+                    }
+                }
+            }
+
             let selected_slot = if request.route == share_type_public::Routes::JOIN as i32 {
                 requested_game_id
                     .and_then(|game_id| registry.slot_for_game_id(game_id))
@@ -304,23 +348,25 @@ where
                 } else {
                     false
                 };
-                let join_authorization = if valid_join {
+                let (join_authorization, join_claim_reservation) = if valid_join {
                     let join = parsed_join.as_ref().expect("membership join parsed");
-                    Some(
-                        authorization::run(
-                            &registry.authorization_slots,
-                            authorization_timeout,
-                            "JOIN",
-                            async {
-                                // 取得名额后再构造查询；查询期间释放处理器锁。
-                                let authorization = slot.handler.lock().await.authorize_join(join);
-                                authorization.await
-                            },
-                        )
-                        .await?,
+                    let (authorization, reservation) = authorization::run(
+                        &registry.authorization_slots,
+                        authorization_timeout,
+                        "JOIN",
+                        async {
+                            let authorization_future = {
+                                let handler = slot.handler.lock().await;
+                                handler.authorize_join(join)
+                            };
+                            let authorization = authorization_future.await;
+                            claim_authorized_room(&registry, join, authorization).await
+                        },
                     )
+                    .await?;
+                    (Some(authorization), reservation)
                 } else {
-                    None
+                    (None, None)
                 };
                 let refresh_start_membership = if request.route
                     == share_type_public::Routes::START as i32
@@ -357,14 +403,19 @@ where
                 } else {
                     None
                 };
-                Ok::<_, anyhow::Error>((join_authorization, refresh_start_membership))
+                Ok::<_, anyhow::Error>((
+                    join_authorization,
+                    join_claim_reservation,
+                    refresh_start_membership,
+                ))
             };
             let Some(prepared) =
                 lifecycle::while_connected(preparation, &mut stop_signal, &mut disconnect_rx).await
             else {
                 break;
             };
-            let (join_authorization, refresh_start_membership) = prepared?;
+            let (join_authorization, mut join_claim_reservation, refresh_start_membership) =
+                prepared?;
 
             let provisional_slot = if request.route == share_type_public::Routes::JOIN as i32
                 && bound_slot.is_none()
@@ -401,6 +452,8 @@ where
             else {
                 break;
             };
+            let departure_claims =
+                departure_claims_for_request(&registry, &room, session_id, request_route);
             let dispatch = {
                 let creates_room_on_join = parsed_join
                     .as_ref()
@@ -552,6 +605,15 @@ where
 
             let joined_room = request_route == share_type_public::Routes::JOIN as i32
                 && room.room_key_of(session_id).is_some();
+            let accepted_join = parsed_join.as_ref().is_some_and(|join| {
+                room.room_key_of(session_id).as_deref() == Some(join.password.as_str())
+                    && successful_response(
+                        &dispatch,
+                        session_id,
+                        share_type_public::Routes::JOIN as i32,
+                        share_type_public::WsResponseCode::JOINED as i32,
+                    )
+            });
             let mut dispatch = dispatch;
             annotate_request_id(
                 &mut dispatch,
@@ -559,8 +621,20 @@ where
                 request_route,
                 request_id.as_deref(),
             );
-            deliver(dispatch, &senders).await?;
+            let successful_departure =
+                successful_common_response(&dispatch, session_id, request_route);
+            if accepted_join && let Some(reservation) = &mut join_claim_reservation {
+                reservation.commit();
+            }
+            let delivery_result = deliver(dispatch, &senders).await;
             drop(room);
+            if successful_departure {
+                release_user_room_claims(&registry, departure_claims).await;
+            }
+            if !accepted_join && let Some(reservation) = &mut join_claim_reservation {
+                reservation.release().await;
+            }
+            delivery_result?;
 
             if joined_room && bound_slot.is_none() {
                 bound_slot = Some(Arc::clone(&slot));
@@ -575,11 +649,13 @@ where
                 connected_slot = None;
                 deliver(cleanup_dispatch, &senders).await?;
                 if let Some(cleanup) = cleanup {
-                    schedule_abandoned_room_cleanup(
+                    schedule_abandoned_room_cleanup_with_claim_cache(
                         Arc::clone(&provisional.room_service),
                         Arc::clone(&senders),
                         cleanup,
                         LAST_HUMAN_DISCONNECT_GRACE,
+                        registry.user_room_claim_cache.clone(),
+                        registry.user_room_server_id.clone(),
                     )
                     .await;
                 }
@@ -602,11 +678,13 @@ where
         let result = deliver(disconnect_dispatch, &senders).await;
         drop(room);
         if let Some(cleanup) = cleanup {
-            schedule_abandoned_room_cleanup(
+            schedule_abandoned_room_cleanup_with_claim_cache(
                 Arc::clone(&slot.room_service),
                 Arc::clone(&senders),
                 cleanup,
                 LAST_HUMAN_DISCONNECT_GRACE,
+                registry.user_room_claim_cache.clone(),
+                registry.user_room_server_id.clone(),
             )
             .await;
         }
@@ -657,6 +735,140 @@ where
     .await
     .context("websocket handshake timed out")?
     .context("websocket handshake failed")
+}
+
+async fn claim_authorized_room(
+    registry: &GameRegistry,
+    join: &share_type_public::WsJoinRequest,
+    mut authorization: JoinAuthorization,
+) -> (JoinAuthorization, Option<UserRoomClaimReservation>) {
+    let Some(user_id) = authorization.user_id else {
+        return (authorization, None);
+    };
+    let (Some(cache), Some(server_id)) = (
+        registry.user_room_claim_cache.as_ref(),
+        registry.user_room_server_id.as_ref(),
+    ) else {
+        return (authorization, None);
+    };
+    if !authorization.can_join_existing_room {
+        return (authorization, None);
+    }
+    let claim = UserRoomClaim {
+        user_id,
+        game_id: join.game_id,
+        room_key: join.password.clone(),
+        server_id: server_id.clone(),
+    };
+    match cache.claim(claim.clone()).await {
+        Ok(UserRoomClaimOutcome::Claimed) => (
+            authorization,
+            Some(UserRoomClaimReservation::new(
+                Arc::clone(cache),
+                claim,
+                true,
+            )),
+        ),
+        Ok(UserRoomClaimOutcome::AlreadyClaimed) => (
+            authorization,
+            Some(UserRoomClaimReservation::new(
+                Arc::clone(cache),
+                claim,
+                false,
+            )),
+        ),
+        Ok(UserRoomClaimOutcome::Conflict) => {
+            authorization.can_create_room = false;
+            authorization.can_join_existing_room = false;
+            (authorization, None)
+        }
+        Err(error) => {
+            warn!(%error, user_id, "official room claim check failed");
+            authorization.can_create_room = false;
+            authorization.can_join_existing_room = false;
+            (authorization, None)
+        }
+    }
+}
+
+fn departure_claims_for_request(
+    registry: &GameRegistry,
+    room: &RoomService,
+    session_id: SessionId,
+    route: i32,
+) -> Vec<UserRoomClaim> {
+    if registry.user_room_claim_cache.is_none() {
+        return Vec::new();
+    }
+    let is_quit = route == share_type_public::Routes::QUIT as i32;
+    let is_disband = route == share_type_public::Routes::DISBAND as i32;
+    if !is_quit && !is_disband {
+        return Vec::new();
+    }
+    let Some(room_key) = room.room_key_of(session_id) else {
+        return Vec::new();
+    };
+    let Some(game_id) = room.room_game_id(&room_key) else {
+        return Vec::new();
+    };
+    let Some(server_id) = registry.user_room_server_id.as_ref() else {
+        return Vec::new();
+    };
+    let user_ids = if is_disband || room.session_position(session_id) == Some(0) {
+        room.room_official_user_ids_by_position(&room_key)
+            .into_values()
+            .collect::<Vec<_>>()
+    } else {
+        room.official_user_id_for_session(session_id)
+            .into_iter()
+            .collect()
+    };
+    user_ids
+        .into_iter()
+        .map(|user_id| UserRoomClaim {
+            user_id,
+            game_id,
+            room_key: room_key.clone(),
+            server_id: server_id.clone(),
+        })
+        .collect()
+}
+
+fn successful_response(dispatch: &Dispatch, session_id: SessionId, route: i32, code: i32) -> bool {
+    dispatch.messages.iter().any(|delivery| {
+        if delivery.recipient != session_id {
+            return false;
+        }
+        match &delivery.payload {
+            OutboundPayload::Response(RequestResponse::WithoutData(response)) => {
+                response.route == route && response.code as i32 == code
+            }
+            OutboundPayload::Response(RequestResponse::WithData(response)) => {
+                response.route == route && response.code as i32 == code
+            }
+            OutboundPayload::Event(_) => false,
+        }
+    })
+}
+
+fn successful_common_response(dispatch: &Dispatch, session_id: SessionId, route: i32) -> bool {
+    successful_response(
+        dispatch,
+        session_id,
+        route,
+        share_type_public::WsResponseCode::OK as i32,
+    )
+}
+
+async fn release_user_room_claims(registry: &GameRegistry, claims: Vec<UserRoomClaim>) {
+    let Some(cache) = registry.user_room_claim_cache.as_ref() else {
+        return;
+    };
+    for claim in claims {
+        if let Err(error) = cache.release(claim).await {
+            warn!(%error, "failed to release official room claim after departure");
+        }
+    }
 }
 
 /// 将请求 payload 中的可选 request_id 回显到同一路由的私有响应，覆盖

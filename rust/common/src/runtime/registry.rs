@@ -16,6 +16,8 @@ pub struct GameRegistry {
     pub(super) inbound_budget: Arc<Semaphore>,
     pub(super) outbound_budget: Arc<Semaphore>,
     pub(super) authorization_slots: Arc<Semaphore>,
+    pub(super) user_room_claim_cache: Option<Arc<dyn UserRoomClaimCache>>,
+    pub(super) user_room_server_id: Option<String>,
 }
 
 impl Default for GameRegistry {
@@ -27,6 +29,8 @@ impl Default for GameRegistry {
             inbound_budget: inbound_queue::runtime_budget(),
             outbound_budget: message_queue::runtime_budget(),
             authorization_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_AUTHORIZATIONS)),
+            user_room_claim_cache: None,
+            user_room_server_id: None,
         }
     }
 }
@@ -35,6 +39,17 @@ impl GameRegistry {
     /// 创建空注册表。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 配置官方用户跨服务器房间占用缓存。
+    pub fn with_user_room_claim_cache(
+        mut self,
+        server_id: impl Into<String>,
+        cache: Arc<dyn UserRoomClaimCache>,
+    ) -> Self {
+        self.user_room_server_id = Some(server_id.into());
+        self.user_room_claim_cache = Some(cache);
+        self
     }
 
     /// 注册处理器声明的游戏编号；每个处理器拥有一个独立房间服务。

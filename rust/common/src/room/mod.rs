@@ -92,9 +92,11 @@ impl Drop for RoomEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RoomCleanupToken {
-    room_key: String,
+    pub(crate) room_key: String,
     generation: u64,
     force: bool,
+    pub(crate) game_id: GameId,
+    pub(crate) official_user_ids: Vec<i32>,
     pub(crate) disconnected_at: tokio::time::Instant,
 }
 
@@ -339,10 +341,18 @@ impl RoomService {
             disconnected_at
         };
         entry.pending_cleanup_generation = Some(generation);
+        let game_id = entry.game_id;
+        let official_user_ids = entry
+            .official_user_ids_by_position
+            .values()
+            .copied()
+            .collect();
         Some(RoomCleanupToken {
             room_key: room_key.to_owned(),
             generation,
             force: owner_disconnected,
+            game_id,
+            official_user_ids,
             disconnected_at,
         })
     }
@@ -808,6 +818,20 @@ impl RoomService {
             .iter()
             .map(|(pos, (sid, name))| (*sid, name.clone(), *pos, entry.state.player_avatar(*pos)))
             .collect()
+    }
+
+    /// 返回当前连接已通过官方 session 验证的用户 ID。
+    pub fn official_user_id_for_session(&self, session_id: SessionId) -> Option<i32> {
+        self.sessions.get(&session_id)?.official_user_id
+    }
+
+    /// 返回当前连接的官方用户 ID 与 session，用于拦截重新登录后的旧连接。
+    pub fn official_session_for_user(&self, session_id: SessionId) -> Option<(i32, String)> {
+        let session = self.sessions.get(&session_id)?;
+        Some((
+            session.official_user_id?,
+            session.official_session_id.clone()?,
+        ))
     }
 
     /// 返回房间关联的官方比赛记录 ID。
