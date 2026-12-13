@@ -135,4 +135,8 @@ pub enum WsResponseCode {
     NO_PERMISSION = 403,
     ROOM_FULL = 409,
     NOT_IN_RANGE = 410,
+    ROOM_OCCUPIED = 411,
 }
+
+/// 从服务端判定连接断开起，所有游戏保留两分钟重连时间。
+pub const ROOM_RECONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(120);

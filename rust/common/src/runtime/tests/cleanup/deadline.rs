@@ -1,7 +1,7 @@
 use super::*;
 use crate::SessionSenders;
 
-const GRACE: Duration = Duration::from_secs(30);
+const GRACE: Duration = share_type_public::r#const::ROOM_RECONNECT_GRACE;
 
 async fn fixture() -> (
     Arc<Mutex<RoomService>>,
@@ -86,7 +86,7 @@ async fn cleanup_deadline_preserves_only_the_remaining_grace_after_registration(
     tokio::time::advance(Duration::from_secs(20)).await;
     drop(locked);
     let task = registration.await;
-    tokio::time::advance(Duration::from_secs(9)).await;
+    tokio::time::advance(GRACE - Duration::from_secs(21)).await;
     assert!(!task.is_finished());
     assert!(service.lock().await.room_exists(ROOM));
     assert_eq!(common.lock().unwrap().turn_countdown, 17);
@@ -99,7 +99,8 @@ async fn cleanup_deadline_preserves_only_the_remaining_grace_after_registration(
 async fn cleanup_deadline_keeps_the_full_grace_without_contention() {
     let (service, senders, mut receiver, token, common) = fixture().await;
     let task = schedule_abandoned_room_cleanup(service.clone(), senders, token, GRACE).await;
-    tokio::time::advance(GRACE - Duration::from_secs(1)).await;
+    assert_eq!(GRACE, Duration::from_secs(120));
+    tokio::time::advance(Duration::from_secs(119)).await;
     assert!(!task.is_finished());
     assert!(service.lock().await.room_exists(ROOM));
     assert_eq!(common.lock().unwrap().turn_countdown, 17);
@@ -179,7 +180,7 @@ async fn cleanup_deadline_includes_delay_between_disconnect_and_scheduling() {
     let (service, senders, mut receiver, token, common) = fixture().await;
     tokio::time::advance(Duration::from_secs(20)).await;
     let task = schedule_abandoned_room_cleanup(service.clone(), senders, token, GRACE).await;
-    tokio::time::advance(Duration::from_secs(9)).await;
+    tokio::time::advance(GRACE - Duration::from_secs(21)).await;
     assert!(service.lock().await.room_exists(ROOM));
     assert!(!common.lock().unwrap().stop_requested);
     assert_eq!(common.lock().unwrap().turn_countdown, 17);

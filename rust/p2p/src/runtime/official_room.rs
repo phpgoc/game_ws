@@ -1,0 +1,253 @@
+//! 官方 P2P 与牌桌共用账号占房。掉线保留原位置，明确离开立即释放。
+use super::*;
+use data::service::game_room::{self, UserRoomClaimResult};
+use share_type_public::{GameId, WsOccupiedRoom, r#const::ROOM_RECONNECT_GRACE};
+
+#[derive(Default)]
+pub(super) struct Claims {
+    active: HashMap<SessionId, Arc<Reservation>>,
+    away: HashMap<RoomKey, [Option<Away>; 2]>,
+}
+
+struct Away {
+    connection: SessionId,
+    reservation: Arc<Reservation>,
+}
+
+pub(super) struct Reservation {
+    user: i32,
+    owner: String,
+    released: bool,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let user = self.user;
+        let owner = self.owner.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(error) = game_room::release_user_room(user, &owner).await {
+                    tracing::warn!(%error, user, "failed to release P2P room");
+                }
+            });
+        }
+    }
+}
+
+pub(super) async fn release(reservation: Arc<Reservation>) {
+    if let Ok(mut reservation) = Arc::try_unwrap(reservation) {
+        reservation.released = game_room::release_user_room(reservation.user, &reservation.owner)
+            .await
+            .is_ok();
+    }
+}
+
+impl Claims {
+    fn previous(&self, key: &RoomKey, user: i32) -> Option<Arc<Reservation>> {
+        self.away
+            .get(key)?
+            .iter()
+            .flatten()
+            .find(|away| away.reservation.user == user)
+            .map(|away| away.reservation.clone())
+    }
+
+    pub(super) fn position(
+        &self,
+        key: &RoomKey,
+        room: &Room,
+        reservation: &Arc<Reservation>,
+    ) -> Option<usize> {
+        if self
+            .active
+            .values()
+            .any(|current| Arc::ptr_eq(current, reservation))
+        {
+            return None;
+        }
+        if let Some(seats) = self.away.get(key) {
+            if let Some(position) = seats.iter().position(|seat| {
+                seat.as_ref()
+                    .is_some_and(|away| Arc::ptr_eq(&away.reservation, reservation))
+            }) {
+                return Some(position);
+            }
+            return (0..2).find(|&pos| seats[pos].is_none() && room.peers[pos].is_none());
+        }
+        room.peers.iter().position(Option::is_none)
+    }
+
+    fn remove_away(&mut self, key: &RoomKey, position: usize) -> Option<Arc<Reservation>> {
+        let seats = self.away.get_mut(key)?;
+        let removed = seats[position].take()?;
+        if seats.iter().all(Option::is_none) {
+            self.away.remove(key);
+        }
+        Some(removed.reservation)
+    }
+
+    pub(super) fn attach(
+        &mut self,
+        key: &RoomKey,
+        position: usize,
+        session: SessionId,
+        reservation: Arc<Reservation>,
+    ) {
+        self.remove_away(key, position);
+        self.active.insert(session, reservation);
+    }
+
+    pub(super) fn disconnect(
+        &mut self,
+        state: &Arc<Mutex<SignalingState>>,
+        session: SessionId,
+        membership: &Membership,
+    ) {
+        let Some(reservation) = self.active.remove(&session) else {
+            return;
+        };
+        let Membership { key, position } = membership.clone();
+        self.away.entry(key.clone()).or_default()[position] = Some(Away {
+            connection: session,
+            reservation,
+        });
+        let state = Arc::downgrade(state);
+        let deadline = tokio::time::Instant::now() + ROOM_RECONNECT_GRACE;
+        tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            let Some(state) = state.upgrade() else { return };
+            let expired = {
+                let mut state = state.lock().await;
+                let claims = &mut state.claims;
+                let connection = claims
+                    .away
+                    .get(&key)
+                    .and_then(|seats| seats[position].as_ref())
+                    .map(|away| away.connection);
+                if connection != Some(session) {
+                    return;
+                }
+                claims.remove_away(&key, position)
+            };
+            if let Some(expired) = expired {
+                release(expired).await;
+            }
+        });
+    }
+
+    pub(super) fn take(&mut self, session: SessionId) -> Option<Arc<Reservation>> {
+        self.active.remove(&session)
+    }
+
+    pub(super) async fn shutdown(self) {
+        let disconnected = self
+            .away
+            .into_values()
+            .flatten()
+            .flatten()
+            .map(|away| away.reservation);
+        for reservation in self.active.into_values().chain(disconnected) {
+            release(reservation).await;
+        }
+    }
+}
+
+pub(super) async fn authorize(
+    state: &Arc<Mutex<SignalingState>>,
+    slots: Arc<Semaphore>,
+    key: &RoomKey,
+    session: Option<&str>,
+    sender: &Sender,
+) -> Result<(bool, Arc<Reservation>), Delivery> {
+    let route = P2pRoutes::JOIN as i32;
+    let deny = || response_delivery(sender.clone(), route, WsResponseCode::NO_PERMISSION);
+    let session = session.ok_or_else(deny)?;
+    let game = match key.game.as_str() {
+        "quoridor" => "quridor",
+        "xiangqi" | "jieqi" | "paper_battleship" | "connect_four" => &key.game,
+        _ => return Err(deny()),
+    };
+    let location = WsOccupiedRoom {
+        game: game.to_owned(),
+        room: key.room.clone(),
+    };
+    tokio::time::timeout(AUTHORIZATION_TIMEOUT, async {
+        let _permit = slots.acquire_owned().await.map_err(|_| deny())?;
+        let auth = game_room::authorize(session, GameId::P2P)
+            .await
+            .map_err(|_| deny())?;
+        let user = auth.user_id;
+        let previous = state.lock().await.claims.previous(key, user);
+        let prior_owner = previous.as_ref().map(|held| held.owner.clone());
+        let reservation = previous.unwrap_or_else(|| {
+            Arc::new(Reservation {
+                user,
+                owner: format!("p2p-{:032x}", rand::random::<u128>()),
+                released: false,
+            })
+        });
+        match game_room::claim_user_room(
+            user,
+            session,
+            &location,
+            &reservation.owner,
+            prior_owner.as_deref(),
+        )
+        .await
+        {
+            Ok(UserRoomClaimResult::Claimed) => Ok((auth.has_active_membership, reservation)),
+            Ok(UserRoomClaimResult::Conflict(data)) => Err(serialized_delivery(
+                sender.clone(),
+                &WsResponse {
+                    route,
+                    request_id: None,
+                    code: WsResponseCode::ROOM_OCCUPIED,
+                    data,
+                },
+            )),
+            _ => Err(deny()),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err(deny()))
+}
+
+/// 签发或续期 TURN 前验证双方仍持有原占房，重新登录后旧连接失效。
+pub(super) async fn current(state: &Arc<Mutex<SignalingState>>, session: SessionId) -> bool {
+    let claims = {
+        let state = state.lock().await;
+        let Some(member) = state.memberships.get(&session) else {
+            return false;
+        };
+        let Some(room) = state.rooms.get(&member.key) else {
+            return false;
+        };
+        let mut claims = Vec::with_capacity(2);
+        for peer in room.peers.iter().flatten() {
+            let Some(claim) = state.claims.active.get(&peer.session_id) else {
+                return false;
+            };
+            claims.push((peer.session_id, claim.user, claim.owner.clone()));
+        }
+        claims
+    };
+    for (_, user, owner) in &claims {
+        if !game_room::owns_user_room(*user, owner)
+            .await
+            .unwrap_or(false)
+        {
+            return false;
+        }
+    }
+    let state = state.lock().await;
+    claims.iter().all(|(id, _, owner)| {
+        state
+            .claims
+            .active
+            .get(id)
+            .is_some_and(|current| current.owner == *owner)
+    })
+}

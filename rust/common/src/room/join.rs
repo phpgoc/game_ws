@@ -144,6 +144,7 @@ impl RoomService {
                     cleanup_task: None,
                     membership_checked_positions: HashSet::new(),
                     official_user_ids_by_position: HashMap::new(),
+                    claims: HashMap::new(),
                 },
             );
         } else if self
@@ -363,6 +364,9 @@ impl RoomService {
                 // clears its avatar and away state without touching the
                 // game-specific, position-keyed hand state.
                 entry.state.remove_player(position);
+                if let Some(user) = entry.official_user_ids_by_position.get(&position) {
+                    entry.claims.remove(user);
+                }
                 entry.membership_checked_positions.remove(&position);
             }
             entry.state.add_player(position, session_id, &name);

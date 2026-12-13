@@ -45,6 +45,7 @@ pub use room::{
     ClientRequest, Delivery, Dispatch, GameLoopGuard, GameLoopRegistration, OfficialStartIdentity,
     OutboundPayload, RequestResponse, RoomIdentity, RoomService, SessionId, SettingsBuilderResult,
 };
+pub use share_type_public::WsOccupiedRoom;
 pub use runtime::{
     GameHandler, GameRegistry, GameRegistryListener, JoinAuthorization, JoinAuthorizationFuture,
     RuntimeConfig, RuntimeShutdownSignal, RuntimeStats, RuntimeStopHandle, SessionSender,

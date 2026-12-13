@@ -57,6 +57,8 @@ async fn recursive_permission_panic_preserves_listener_peer_and_connection_capac
         let drops = Arc::new(AtomicUsize::new(0));
         let options = P2pRuntimeOptions {
             max_connections: 2,
+            #[cfg(feature = "official")]
+            official_rooms: false,
             turn_permission_checker: Some(Arc::new({
                 let drops = drops.clone();
                 move |session| {

@@ -13,6 +13,7 @@ use std::{
 };
 
 use futures_util::{FutureExt, StreamExt};
+use share_type_public::r#const::ROOM_RECONNECT_GRACE;
 #[cfg(test)]
 use tokio::net::TcpStream;
 use tokio::{
@@ -44,7 +45,6 @@ const WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(10);
 const INBOUND_MESSAGES_PER_SECOND: f64 = 30.0;
 const INBOUND_MESSAGE_BURST: f64 = 60.0;
-const LAST_HUMAN_DISCONNECT_GRACE: Duration = Duration::from_secs(30);
 const ACCEPT_RETRY_MIN_DELAY: Duration = Duration::from_millis(100);
 const ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -263,93 +263,37 @@ pub struct StopSignal {
     rx: watch::Receiver<bool>,
 }
 
-#[cfg(test)]
 fn cleanup_abandoned_room_after(
     room_service: Arc<Mutex<RoomService>>,
     senders: SessionSenders,
     cleanup: RoomCleanupToken,
     grace: Duration,
 ) -> impl Future<Output = ()> {
-    cleanup_abandoned_room_after_with_claim_cache(room_service, senders, cleanup, grace, None, None)
-}
-
-fn cleanup_abandoned_room_after_with_claim_cache(
-    room_service: Arc<Mutex<RoomService>>,
-    senders: SessionSenders,
-    cleanup: RoomCleanupToken,
-    grace: Duration,
-    cache: Option<Arc<dyn UserRoomClaimCache>>,
-    server_id: Option<String>,
-) -> impl Future<Output = ()> {
+    // 从断线登记计时，通知入队、任务登记等锁和首次调度均计入宽限期。
     let deadline = cleanup.disconnected_at + grace;
     async move {
         tokio::time::sleep_until(deadline).await;
-        let released_room = cleanup.room_key.clone();
-        let released_game = cleanup.game_id;
-        let released_users = cleanup.official_user_ids.clone();
-        let retired = {
-            let mut room = room_service.lock().await;
-            let dispatch = room.complete_scheduled_cleanup(cleanup);
-            let retired = dispatch.is_some();
-            if let Some(dispatch) = dispatch
-                && let Err(error) = deliver(dispatch, &senders).await
-            {
-                warn!(?error, "failed to deliver disconnected-room cleanup event");
-            }
-            retired
-        };
-        if retired {
-            if let (Some(cache), Some(server_id)) = (cache, server_id) {
-                for user_id in released_users {
-                    let claim = UserRoomClaim {
-                        user_id,
-                        game_id: released_game,
-                        room_key: released_room.clone(),
-                        server_id: server_id.clone(),
-                    };
-                    if let Err(error) = cache.release(claim).await {
-                        warn!(%error, user_id, "failed to release official room claim after cleanup");
-                    }
-                }
-            }
+        // 与请求和游戏循环保持相同的顺序：先变更房间，再在锁内把消息入队，
+        // 避免旧房间的 DISBAND 晚于同一连接重新入房的 JOINED。
+        let mut room = room_service.lock().await;
+        let dispatch = room.complete_scheduled_cleanup(cleanup);
+        if let Some(dispatch) = dispatch
+            && let Err(error) = deliver(dispatch, &senders).await
+        {
+            warn!(?error, "failed to deliver disconnected-room cleanup event");
         }
+        drop(room);
     }
 }
 
-#[cfg(test)]
 async fn schedule_abandoned_room_cleanup(
     room_service: Arc<Mutex<RoomService>>,
     senders: SessionSenders,
     cleanup: RoomCleanupToken,
     grace: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    schedule_abandoned_room_cleanup_with_claim_cache(
-        room_service,
-        senders,
-        cleanup,
-        grace,
-        None,
-        None,
-    )
-    .await
-}
-
-async fn schedule_abandoned_room_cleanup_with_claim_cache(
-    room_service: Arc<Mutex<RoomService>>,
-    senders: SessionSenders,
-    cleanup: RoomCleanupToken,
-    grace: Duration,
-    cache: Option<Arc<dyn UserRoomClaimCache>>,
-    server_id: Option<String>,
-) -> tokio::task::JoinHandle<()> {
-    let cleanup_task = cleanup_abandoned_room_after_with_claim_cache(
-        Arc::clone(&room_service),
-        senders,
-        cleanup.clone(),
-        grace,
-        cache,
-        server_id,
-    );
+    let cleanup_task =
+        cleanup_abandoned_room_after(Arc::clone(&room_service), senders, cleanup.clone(), grace);
     let mut room = room_service.lock().await;
     let task = tokio::spawn(cleanup_task);
     room.track_cleanup_task(&cleanup, task.abort_handle());

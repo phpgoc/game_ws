@@ -53,6 +53,8 @@ mod heartbeat;
 mod heartbeat_timing_tests;
 mod listener_events;
 mod message_queue;
+#[cfg(feature = "official")]
+mod official_room;
 mod outbound;
 mod rate_limit;
 mod transport;
@@ -148,6 +150,8 @@ pub type P2pTurnPermissionChecker =
 
 #[derive(Clone)]
 pub struct P2pRuntimeOptions {
+    #[cfg(feature = "official")]
+    pub official_rooms: bool,
     /// Maximum concurrent accepted TCP connections, including pending handshakes
     /// and permission checks. Must be greater than zero.
     pub max_connections: usize,
@@ -163,6 +167,8 @@ pub struct P2pRuntimeOptions {
 impl Default for P2pRuntimeOptions {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "official")]
+            official_rooms: false,
             max_connections: 4_096,
             turn_permission_checker: None,
         }
@@ -191,6 +197,8 @@ impl P2pRuntimeOptions {
 }
 
 struct SignalingState {
+    #[cfg(feature = "official")]
+    claims: official_room::Claims,
     rooms: HashMap<RoomKey, Room>,
     memberships: HashMap<SessionId, Membership>,
     next_pairing_id: u64,
@@ -201,6 +209,8 @@ struct SignalingState {
 impl Default for SignalingState {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "official")]
+            claims: official_room::Claims::default(),
             rooms: HashMap::new(),
             memberships: HashMap::new(),
             next_pairing_id: 0,
@@ -628,6 +638,23 @@ async fn handle_request<'a>(
     if !sender.can_process_requests() {
         return Vec::new().into();
     }
+    #[cfg(feature = "official")]
+    if options.official_rooms
+        && [
+            P2pRoutes::NETWORK_RESULT as i32,
+            P2pRoutes::REFRESH_ICE_CONFIG as i32,
+            P2pRoutes::SIGNAL as i32,
+        ]
+        .contains(&request.route)
+        && !official_room::current(state, session_id).await
+    {
+        return vec![response_delivery(
+            sender,
+            request.route,
+            WsResponseCode::NO_PERMISSION,
+        )]
+        .into();
+    }
     match request.route {
         route if route == P2pRoutes::JOIN as i32 => {
             let Ok(join) = serde_json::from_value::<WsP2pJoinRequest>(request.data) else {
@@ -652,6 +679,15 @@ async fn handle_request<'a>(
             forward_signal(state, session_id, sender, signal).await
         }
         route if route == P2pRoutes::LEAVE as i32 => {
+            #[cfg(feature = "official")]
+            if options.official_rooms {
+                let reservation = state.lock().await.claims.take(session_id);
+                deliver(leave_room(state, session_id).await);
+                if let Some(reservation) = reservation {
+                    official_room::release(reservation).await;
+                }
+                return vec![response_delivery(sender, route, WsResponseCode::OK)].into();
+            }
             let mut deliveries = leave_room(state, session_id).await;
             deliveries.push(response_delivery(sender, route, WsResponseCode::OK));
             deliveries
@@ -766,11 +802,35 @@ async fn join_room<'a>(
         };
         (rejection, Arc::clone(&state.turn_permission_slots))
     };
+    #[cfg(feature = "official")]
+    let rejection = rejection
+        .filter(|code| !options.official_rooms || !matches!(code, WsResponseCode::ROOM_FULL));
     if let Some(code) = rejection {
         return vec![response_delivery(sender, P2pRoutes::JOIN as i32, code)].into();
     }
 
     // 查询期间不持有房间锁，写入席位前仍须重新检查成员身份和容量。
+    #[cfg(feature = "official")]
+    let (turn_allowed, reservation) = if options.official_rooms {
+        match official_room::authorize(
+            state,
+            permission_slots,
+            &key,
+            join.session_id.as_deref(),
+            &sender,
+        )
+        .await
+        {
+            Ok((allowed, reservation)) => (allowed, Some(reservation)),
+            Err(response) => return vec![response].into(),
+        }
+    } else {
+        (
+            authorization::turn_allowed(options, permission_slots, join.session_id.clone()).await,
+            None,
+        )
+    };
+    #[cfg(not(feature = "official"))]
     let turn_allowed =
         authorization::turn_allowed(options, permission_slots, join.session_id.clone()).await;
 
@@ -785,6 +845,8 @@ async fn join_room<'a>(
             rooms,
             memberships,
             next_pairing_id,
+            #[cfg(feature = "official")]
+            claims,
             ..
         } = &mut *state;
         if memberships.contains_key(&session_id) {
@@ -796,7 +858,15 @@ async fn join_room<'a>(
             .into();
         }
         let room = rooms.entry(key.clone()).or_insert_with(Room::new);
-        let Some(position) = room.peers.iter().position(Option::is_none) else {
+        let available = room.peers.iter().position(Option::is_none);
+        #[cfg(feature = "official")]
+        let available = reservation
+            .as_ref()
+            .map_or(available, |held| claims.position(&key, room, held));
+        let Some(position) = available else {
+            if room.peers.iter().all(Option::is_none) {
+                rooms.remove(&key);
+            }
             return vec![response_delivery(
                 sender,
                 P2pRoutes::JOIN as i32,
@@ -867,6 +937,10 @@ async fn join_room<'a>(
             .iter()
             .filter_map(|peer| peer.as_ref().map(|peer| peer.sender.clone()))
             .collect::<Vec<_>>();
+        #[cfg(feature = "official")]
+        if let Some(reservation) = reservation {
+            claims.attach(&key, position, session_id, reservation);
+        }
         memberships.insert(session_id, Membership { key, position });
         (
             position,
@@ -972,10 +1046,14 @@ async fn leave_room(
     state: &Arc<Mutex<SignalingState>>,
     session_id: SessionId,
 ) -> PendingDispatch<'_> {
+    #[cfg(feature = "official")]
+    let shared = state;
     let mut state = state.lock().await;
     let Some(membership) = state.memberships.remove(&session_id) else {
         return Vec::new().into();
     };
+    #[cfg(feature = "official")]
+    state.claims.disconnect(shared, session_id, &membership);
     let mut peer_delivery = None;
     let mut remove_room = false;
     if let Some(room) = state.rooms.get_mut(&membership.key) {
@@ -1280,6 +1358,11 @@ async fn run_p2p_listener_inner(
     // 连接接收同一停止信号，自行退房并结束 writer / heartbeat 后才返回。
     while let Some(result) = connections.join_next().await {
         connection_tasks::finish(result, "connection");
+    }
+    #[cfg(feature = "official")]
+    {
+        let claims = std::mem::take(&mut stats.state.lock().await.claims);
+        claims.shutdown().await;
     }
     Ok(stats)
 }

@@ -35,7 +35,10 @@ pub fn runtime_options() -> P2pRuntimeOptions {
             }
         })
     });
-    P2pRuntimeOptions::turn_permission_gated(checker)
+    P2pRuntimeOptions {
+        official_rooms: true,
+        ..P2pRuntimeOptions::turn_permission_gated(checker)
+    }
 }
 
 #[cfg(test)]

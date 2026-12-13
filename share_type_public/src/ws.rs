@@ -133,6 +133,14 @@ pub struct WsReJoinResponse {
     pub dominoes: Option<WsDominoesReJoinResponse>,
 }
 
+/// 仅向本人返回占房冲突的游戏路由和房间名。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsOccupiedRoom {
+    pub game: String,
+    pub room: String,
+}
+
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WsRequest<T> {

@@ -52,7 +52,9 @@ impl RoomService {
                 }
                 if let Some(pos) = position {
                     entry.state.remove_player(pos);
-                    entry.official_user_ids_by_position.remove(&pos);
+                    if let Some(user) = entry.official_user_ids_by_position.remove(&pos) {
+                        entry.claims.remove(&user);
+                    }
                 }
                 recipients.extend(entry.state.players().values().map(|(sid, _)| *sid));
                 // 主动退出终止当前游戏；普通断线仍走独立的 away/reconnect 流程。

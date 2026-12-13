@@ -2,7 +2,7 @@ use super::*;
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::connect_async;
 
-const GRACE: Duration = Duration::from_secs(30);
+const GRACE: Duration = Duration::from_secs(120);
 type Client = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 async fn response(client: &mut Client, route: i32) -> Value {

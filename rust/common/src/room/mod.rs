@@ -77,6 +77,7 @@ struct RoomEntry {
     cleanup_task: Option<tokio::task::AbortHandle>,
     membership_checked_positions: HashSet<usize>,
     official_user_ids_by_position: HashMap<usize, i32>,
+    claims: HashMap<i32, Arc<crate::runtime::UserRoomClaimReservation>>,
 }
 
 impl Drop for RoomEntry {
@@ -95,8 +96,6 @@ pub(crate) struct RoomCleanupToken {
     pub(crate) room_key: String,
     generation: u64,
     force: bool,
-    pub(crate) game_id: GameId,
-    pub(crate) official_user_ids: Vec<i32>,
     pub(crate) disconnected_at: tokio::time::Instant,
 }
 
@@ -341,18 +340,10 @@ impl RoomService {
             disconnected_at
         };
         entry.pending_cleanup_generation = Some(generation);
-        let game_id = entry.game_id;
-        let official_user_ids = entry
-            .official_user_ids_by_position
-            .values()
-            .copied()
-            .collect();
         Some(RoomCleanupToken {
             room_key: room_key.to_owned(),
             generation,
             force: owner_disconnected,
-            game_id,
-            official_user_ids,
             disconnected_at,
         })
     }
@@ -820,9 +811,87 @@ impl RoomService {
             .collect()
     }
 
-    /// 返回当前连接已通过官方 session 验证的用户 ID。
-    pub fn official_user_id_for_session(&self, session_id: SessionId) -> Option<i32> {
-        self.sessions.get(&session_id)?.official_user_id
+    pub(crate) fn claim_for_rejoin(
+        &self,
+        room: &str,
+        user: i32,
+        session: SessionId,
+    ) -> Option<Arc<crate::runtime::UserRoomClaimReservation>> {
+        let entry = self.rooms.get(room)?;
+        let (_, existing) = self.player_by_official_user_id(room, user)?;
+        if existing != session && self.session_active_in_room(existing, room) {
+            return None;
+        }
+        entry.claims.get(&user).cloned()
+    }
+
+    pub(crate) fn attach_claim(
+        &mut self,
+        reservation: Arc<crate::runtime::UserRoomClaimReservation>,
+    ) {
+        if let Some(entry) = self.rooms.get_mut(&reservation.claim.room_key) {
+            entry.claims.insert(reservation.claim.user_id, reservation);
+        }
+    }
+
+    pub(crate) fn drain_claims(&mut self) -> Vec<Arc<crate::runtime::UserRoomClaimReservation>> {
+        self.rooms
+            .values_mut()
+            .flat_map(|entry| entry.claims.drain().map(|(_, claim)| claim))
+            .collect()
+    }
+
+    pub(crate) fn departure_claims(
+        &self,
+        session: SessionId,
+        route: i32,
+    ) -> Vec<Arc<crate::runtime::UserRoomClaimReservation>> {
+        if route != Routes::QUIT as i32 && route != Routes::DISBAND as i32 {
+            return Vec::new();
+        }
+        let Some(state) = self.sessions.get(&session) else {
+            return Vec::new();
+        };
+        let Some(entry) = state.room_key.as_ref().and_then(|key| self.rooms.get(key)) else {
+            return Vec::new();
+        };
+        if state.position == Some(0) {
+            entry.claims.values().cloned().collect()
+        } else {
+            state
+                .official_user_id
+                .and_then(|id| entry.claims.get(&id).cloned())
+                .into_iter()
+                .collect()
+        }
+    }
+
+    pub(crate) fn session_claim(&self, session: SessionId) -> Option<crate::UserRoomClaim> {
+        let state = self.sessions.get(&session)?;
+        let entry = self.rooms.get(state.room_key.as_ref()?)?;
+        Some(entry.claims.get(&state.official_user_id?)?.claim.clone())
+    }
+
+    pub(crate) fn expire_claim(
+        &mut self,
+        claim: &crate::UserRoomClaim,
+        disconnected: SessionId,
+    ) -> Option<Arc<crate::runtime::UserRoomClaimReservation>> {
+        let (position, existing) =
+            self.player_by_official_user_id(&claim.room_key, claim.user_id)?;
+        let entry = self.rooms.get_mut(&claim.room_key)?;
+        if disconnected != existing
+            || !entry.state.is_disconnected(position)
+            || entry.claims.get(&claim.user_id)?.claim.owner != claim.owner
+        {
+            return None;
+        }
+        if position != 0 && !entry.state.position_reserved_for_join(position) {
+            entry.official_user_ids_by_position.remove(&position);
+            entry.membership_checked_positions.remove(&position);
+            entry.state.remove_player(position);
+        }
+        entry.claims.remove(&claim.user_id)
     }
 
     /// 返回当前连接的官方用户 ID 与 session，用于拦截重新登录后的旧连接。
@@ -1072,6 +1141,10 @@ impl RoomService {
         (1..max_players)
             .find(|position| {
                 entry.state.is_disconnected(*position)
+                    && !entry
+                        .official_user_ids_by_position
+                        .get(position)
+                        .is_some_and(|user| entry.claims.contains_key(user))
                     && !entry.state.position_reserved_for_join(*position)
             })
             .or_else(|| {

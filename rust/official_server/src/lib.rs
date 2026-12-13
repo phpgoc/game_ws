@@ -35,17 +35,12 @@ pub fn game_registry() -> anyhow::Result<GameRegistry> {
 
 #[cfg(feature = "official")]
 fn official_server_id() -> String {
-    if let Ok(value) = std::env::var("OFFICIAL_SERVER_ID") {
-        let value = value.trim();
-        if !value.is_empty() {
-            return value.to_owned();
-        }
-    }
+    let instance = std::env::var("OFFICIAL_SERVER_ID").unwrap_or_default();
     let started_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("{}-{started_at}", std::process::id())
+    format!("{instance}-{}-{started_at}", std::process::id())
 }
 
 #[cfg(feature = "official")]
@@ -53,29 +48,35 @@ struct DataUserRoomClaimCache;
 
 #[cfg(feature = "official")]
 impl UserRoomClaimCache for DataUserRoomClaimCache {
-    fn claim(&self, claim: UserRoomClaim) -> UserRoomClaimFuture<UserRoomClaimOutcome> {
+    fn claim(
+        &self,
+        claim: UserRoomClaim,
+        session: String,
+        previous: Option<String>,
+    ) -> UserRoomClaimFuture<UserRoomClaimOutcome> {
         Box::pin(async move {
-            let data_claim = official_game_ai::data::service::game_room::UserRoomClaim {
-                game_id: i32::from(claim.game_id),
-                room_key: claim.room_key,
-                server_id: claim.server_id,
+            use official_game_ai::data::service::game_room::{
+                UserRoomClaimResult, claim_user_room,
             };
-            let result = official_game_ai::data::service::game_room::claim_user_room(
-                claim.user_id,
-                &data_claim,
+            let location = ws_common::WsOccupiedRoom {
+                game: format!("{:?}", claim.game_id).to_ascii_lowercase(),
+                room: claim.room_key,
+            };
+            Ok(
+                match claim_user_room(
+                    claim.user_id,
+                    &session,
+                    &location,
+                    &claim.owner,
+                    previous.as_deref(),
+                )
+                .await?
+                {
+                    UserRoomClaimResult::Claimed => UserRoomClaimOutcome::Claimed,
+                    UserRoomClaimResult::Conflict(room) => UserRoomClaimOutcome::Conflict(room),
+                    UserRoomClaimResult::Inactive => UserRoomClaimOutcome::Inactive,
+                },
             )
-            .await?;
-            Ok(match result {
-                official_game_ai::data::service::game_room::UserRoomClaimResult::Claimed => {
-                    UserRoomClaimOutcome::Claimed
-                }
-                official_game_ai::data::service::game_room::UserRoomClaimResult::AlreadyClaimed => {
-                    UserRoomClaimOutcome::AlreadyClaimed
-                }
-                official_game_ai::data::service::game_room::UserRoomClaimResult::Conflict => {
-                    UserRoomClaimOutcome::Conflict
-                }
-            })
         })
     }
 
@@ -89,14 +90,9 @@ impl UserRoomClaimCache for DataUserRoomClaimCache {
 
     fn release(&self, claim: UserRoomClaim) -> UserRoomClaimFuture<bool> {
         Box::pin(async move {
-            let data_claim = official_game_ai::data::service::game_room::UserRoomClaim {
-                game_id: i32::from(claim.game_id),
-                room_key: claim.room_key,
-                server_id: claim.server_id,
-            };
             official_game_ai::data::service::game_room::release_user_room(
                 claim.user_id,
-                &data_claim,
+                &claim.owner,
             )
             .await
             .map_err(Into::into)

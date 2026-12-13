@@ -131,10 +131,18 @@ pub(super) async fn retire_failed_join(
 pub(super) async fn close_games(registry: &GameRegistry) -> anyhow::Result<()> {
     let mut official_tasks = Vec::with_capacity(registry.slots.len());
     let mut failed_room_count = 0_usize;
+    let mut claims = Vec::new();
     for slot in &registry.slots {
-        let (tasks, room_failures) = slot.room_service.lock().await.close_runtime_tasks();
+        let mut room = slot.room_service.lock().await;
+        claims.extend(room.drain_claims());
+        let (tasks, room_failures) = room.close_runtime_tasks();
         official_tasks.push(tasks);
         failed_room_count = failed_room_count.saturating_add(room_failures);
+    }
+    for claim in claims {
+        if let Ok(mut reservation) = std::sync::Arc::try_unwrap(claim) {
+            reservation.release().await;
+        }
     }
     let failed_tasks = futures_util::future::join_all(
         official_tasks
