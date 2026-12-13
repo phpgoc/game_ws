@@ -88,6 +88,12 @@ fn official_nonmember_owner_cannot_start_a_full_room() {
         Some(WsResponseCode::NO_PERMISSION as i32)
     );
     assert!(handler.state("upgrade-room").is_none());
+
+    // 只有房主需要会员，更新该座位的资格后可以直接在原房间开局。
+    assert!(room.set_session_active_membership(1, true));
+    let started = handler.handle_start(&mut room, 1);
+    assert_eq!(response_code(&started), Some(WsResponseCode::OK as i32));
+    assert!(handler.state("upgrade-room").is_some());
 }
 
 #[test]

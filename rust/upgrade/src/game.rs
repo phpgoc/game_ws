@@ -189,9 +189,9 @@ impl UpgradeGameHandler {
         let Some(room_key) = room_service.room_key_of(session_id) else {
             return room_service.error_response(session_id, route, WsResponseCode::NOT_LOGIN);
         };
-        if cfg!(feature = "official")
-            && room_service.room_position_has_membership_record(&room_key, 0)
-            && !room_service.room_position_has_active_membership(&room_key, 0)
+        #[cfg(feature = "official")]
+        if room_service.room_position_has_membership_record(&room_key, position)
+            && !room_service.room_position_has_active_membership(&room_key, position)
         {
             return room_service.error_response(session_id, route, WsResponseCode::NO_PERMISSION);
         }
