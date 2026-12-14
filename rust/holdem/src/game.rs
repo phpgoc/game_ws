@@ -237,6 +237,14 @@ fn settle_hand(state: &HoldemStateHandle) -> WsTexasHoldEmSettlementEvent {
             continue;
         }
 
+        // Nobody matched this layer. Returning it is not a pot win.
+        if let [position] = contributors.as_slice() {
+            *s.chips.entry(*position).or_default() += pot_amount;
+            s.contributions.insert(*position, level - pot_amount);
+            s.pot -= pot_amount;
+            continue;
+        }
+
         let eligible: Vec<usize> = contributors
             .iter()
             .copied()

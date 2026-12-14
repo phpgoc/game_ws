@@ -186,6 +186,59 @@ fn actions_reject_unfunded_bets_and_raises_that_do_not_cover_the_call() {
 }
 
 #[test]
+fn heads_up_all_in_only_contests_the_matched_stack_in_either_order() {
+    for opener in [0, 1] {
+        let mut state = new_state();
+        state.phase = TexasHoldEmPhase::River;
+        state.public_cards = vec![1, 16, 32, 47, 10];
+        state.hands = HashMap::from([(0, vec![12, 11]), (1, vec![13, 26])]);
+        state.chips = HashMap::from([(0, 5000), (1, 2000)]);
+        state.starting_chips = state.chips.clone();
+        let caller = 1 - opener;
+        state.commit(caller, 100);
+        state.current_bet = 100;
+        apply_action(&mut state, opener, request(TexasHoldEmAction::ALL_IN, 0)).unwrap();
+        assert_eq!(state.call_amount(caller), 1900);
+        assert!(!state.can_raise(caller));
+        let call = apply_action(&mut state, caller, request(TexasHoldEmAction::CALL, 0)).unwrap();
+        assert_eq!(call.amount, 1900);
+        assert_eq!(call.all_in, caller == 1);
+        assert!(state.is_round_complete());
+
+        let handle = Arc::new(Mutex::new(state));
+        let result = settle_hand(&handle);
+        assert_eq!(result.winners, vec![1]);
+        assert_eq!(result.pot, 4000);
+        assert_eq!(result.players[0].chips, 3000);
+        assert_eq!(result.players[1].chips, 4000);
+        assert_eq!(result.players[0].chip_delta, -2000);
+        assert_eq!(result.players[1].chip_delta, 2000);
+        let state = handle.lock().unwrap();
+        assert_eq!(state.contributions.values().sum::<i32>(), result.pot);
+    }
+}
+
+#[test]
+fn unmatched_excess_is_refunded_after_main_and_side_pots() {
+    let mut state = new_state();
+    state.phase = TexasHoldEmPhase::River;
+    state.hand_players.insert(2, "p2".into());
+    state.public_cards = vec![1, 16, 32, 47, 10];
+    state.hands = HashMap::from([(0, vec![13, 26]), (1, vec![12, 25]), (2, vec![11, 24])]);
+    state.chips = HashMap::from([(0, 2000), (1, 5000), (2, 8000)]);
+    state.starting_chips = state.chips.clone();
+    for seat in [2, 0, 1] {
+        apply_action(&mut state, seat, request(TexasHoldEmAction::ALL_IN, 0)).unwrap();
+    }
+    let result = settle_hand(&Arc::new(Mutex::new(state)));
+    assert_eq!(result.pot, 12000);
+    assert_eq!(result.winners, vec![0, 1]);
+    assert_eq!(result.players[0].chips, 6000);
+    assert_eq!(result.players[1].chips, 6000);
+    assert_eq!(result.players[2].chips, 3000);
+}
+
+#[test]
 fn settlement_returns_excess_when_every_contributor_folded() {
     let mut state = new_state();
     state.phase = TexasHoldEmPhase::River;

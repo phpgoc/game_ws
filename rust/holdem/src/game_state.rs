@@ -120,7 +120,9 @@ impl HoldemGameState {
                 .max()
                 .unwrap_or(0)
         };
-        (target - self.bet_of(position)).max(0)
+        (target - self.bet_of(position))
+            .max(0)
+            .min(self.chip_count(position))
     }
 
     /// An insufficient all-in raise does not reopen betting for a player who
