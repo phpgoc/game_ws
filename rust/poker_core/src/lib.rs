@@ -16,26 +16,43 @@ pub fn card_suit(card: i32) -> i32 {
 }
 
 pub fn evaluate_best(cards: &[i32]) -> Option<EvaluatedHand> {
-    evaluate_best_with_rules(cards, false)
+    evaluate_holdem(&[], cards, None, 2)
 }
 
 pub fn evaluate_short_deck_best(cards: &[i32]) -> Option<EvaluatedHand> {
-    evaluate_best_with_rules(cards, true)
+    evaluate_holdem(&[], cards, None, 6)
 }
 
-fn evaluate_best_with_rules(cards: &[i32], short_deck: bool) -> Option<EvaluatedHand> {
-    if cards.len() < 5 {
+pub fn evaluate_omaha(hole_cards: &[i32], public_cards: &[i32]) -> Option<EvaluatedHand> {
+    evaluate_holdem(hole_cards, public_cards, Some(2), 2)
+}
+
+/// 底牌排在公共牌前面，枚举五张组合时按下标统计所用底牌数。
+pub fn evaluate_holdem(
+    hole: &[i32],
+    board: &[i32],
+    required_hole: Option<usize>,
+    min_rank: i32,
+) -> Option<EvaluatedHand> {
+    if hole.len() + board.len() < 5 || !(2..=10).contains(&min_rank) {
         return None;
     }
+    let cards = [hole, board].concat();
     let mut best: Option<EvaluatedHand> = None;
     for a in 0..cards.len() - 4 {
         for b in a + 1..cards.len() - 3 {
             for c in b + 1..cards.len() - 2 {
                 for d in c + 1..cards.len() - 1 {
                     for e in d + 1..cards.len() {
+                        if let Some(required) = required_hole {
+                            let used = [a, b, c, d, e].partition_point(|&i| i < hole.len());
+                            if used != required {
+                                continue;
+                            }
+                        }
                         let hand = evaluate_five_with_rules(
                             &[cards[a], cards[b], cards[c], cards[d], cards[e]],
-                            short_deck,
+                            min_rank,
                         );
                         if best.as_ref().is_none_or(|current| hand > *current) {
                             best = Some(hand);
@@ -49,10 +66,10 @@ fn evaluate_best_with_rules(cards: &[i32], short_deck: bool) -> Option<Evaluated
 }
 
 pub fn evaluate_five(cards: &[i32; 5]) -> EvaluatedHand {
-    evaluate_five_with_rules(cards, false)
+    evaluate_five_with_rules(cards, 2)
 }
 
-fn evaluate_five_with_rules(cards: &[i32; 5], short_deck: bool) -> EvaluatedHand {
+fn evaluate_five_with_rules(cards: &[i32; 5], min_rank: i32) -> EvaluatedHand {
     let mut ranks = cards.map(card_rank);
     ranks.sort_unstable_by(|a, b| b.cmp(a));
 
@@ -63,7 +80,8 @@ fn evaluate_five_with_rules(cards: &[i32; 5], short_deck: bool) -> EvaluatedHand
     let flush = cards
         .iter()
         .all(|card| card_suit(*card) == card_suit(cards[0]));
-    let straight = straight_high(&counts, short_deck);
+    let straight = straight_high(&counts, min_rank);
+    let short_deck = min_rank >= 6;
 
     if flush && let Some(high) = straight {
         return EvaluatedHand {
@@ -154,44 +172,15 @@ fn evaluate_five_with_rules(cards: &[i32; 5], short_deck: bool) -> EvaluatedHand
     }
 }
 
-pub fn evaluate_omaha(hole_cards: &[i32], public_cards: &[i32]) -> Option<EvaluatedHand> {
-    if hole_cards.len() < 2 || public_cards.len() < 3 {
-        return None;
-    }
-    let mut best: Option<EvaluatedHand> = None;
-    for a in 0..hole_cards.len() - 1 {
-        for b in a + 1..hole_cards.len() {
-            for c in 0..public_cards.len() - 2 {
-                for d in c + 1..public_cards.len() - 1 {
-                    for e in d + 1..public_cards.len() {
-                        let hand = evaluate_five(&[
-                            hole_cards[a],
-                            hole_cards[b],
-                            public_cards[c],
-                            public_cards[d],
-                            public_cards[e],
-                        ]);
-                        if best.as_ref().is_none_or(|current| hand > *current) {
-                            best = Some(hand);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    best
-}
-
-fn straight_high(counts: &[u8; 15], short_deck: bool) -> Option<i32> {
-    if short_deck && counts[14] > 0 && (6..=9).all(|rank| counts[rank] > 0) {
-        return Some(9);
-    }
-    for high in (6..=14).rev() {
+fn straight_high(counts: &[u8; 15], min_rank: i32) -> Option<i32> {
+    for high in (min_rank + 4..=14).rev() {
         if (high - 4..=high).all(|rank| counts[rank as usize] > 0) {
             return Some(high);
         }
     }
-    (counts[14] > 0 && (2..=5).all(|rank| counts[rank] > 0)).then_some(5)
+    // A 也可接在牌堆的最低点数之前，例如 A4567 或 A6789。
+    (counts[14] > 0 && (min_rank..min_rank + 4).all(|rank| counts[rank as usize] > 0))
+        .then_some(min_rank + 3)
 }
 
 impl Ord for EvaluatedHand {

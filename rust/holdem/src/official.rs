@@ -9,9 +9,7 @@ use share_type_public::WsTexasHoldEmSettlementEvent;
 pub fn create_match(room_service: &mut RoomService, room_key: &str, game_id: GameId) {
     use std::collections::HashMap;
 
-    // Only the standard Texas Hold'em table is an official game.  The open,
-    // short-deck and Omaha variants remain custom WS games and must not create
-    // official match/stat records.
+    // Only the legacy Texas identifier can reach this optional match hook.
     if game_id != GameId::TEXAS_HOLD_EM {
         return;
     }

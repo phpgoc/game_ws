@@ -865,6 +865,7 @@ impl HoldemGameHandler {
         let (dealer_position, starting_chips) =
             self.prepare_table_for_start(room_service, &room_key, initial_chips);
         let mut state = HoldemGameState::from_common_with_variant(Arc::clone(&common), variant);
+        state.min_rank = 2 + configs.get("removed_ranks").copied().unwrap_or_default();
         if state
             .deal_new_hand(
                 initial_chips,
@@ -2187,16 +2188,14 @@ mod tests {
     }
 
     #[test]
-    fn short_deck_removes_low_cards() {
-        let deals = started_deals_for(GameId::SHORT_DECK_HOLD_EM);
-        assert_eq!(deals.len(), 2);
-        for deal in deals {
-            assert_eq!(deal.my_cards.len(), 2);
-            assert!(
-                deal.my_cards
-                    .iter()
-                    .all(|card| crate::hand_evaluator::card_rank(*card) >= 6)
-            );
+    fn each_table_deals_the_configured_private_and_visible_cards() {
+        for variant in crate::poker_variant::POKER_VARIANTS {
+            let deals = started_deals_for(variant.game_id);
+            assert_eq!(deals.len(), 2);
+            for deal in deals {
+                assert_eq!(deal.my_cards.len(), variant.hole_cards);
+                assert_eq!(deal.open_cards.len(), variant.open_hole_cards);
+            }
         }
     }
 

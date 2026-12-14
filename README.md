@@ -14,13 +14,14 @@
 - `rust/common/`: Rust WS 公共库，包含房间、连接、运行时。
 - `rust/landlord/`: 斗地主 Rust 服务端。
 - `rust/shenyang_mahjong/`: 沈阳麻将 Rust 服务端。
-- `rust/holdem/`: Hold'em 系列 Rust 服务端，承载德州、明牌德州、短牌德州和奥马哈。
+- `rust/holdem/`: Hold'em 系列 Rust 服务端，承载经典德州、双必德州、明牌德州、明牌三必德州、四张自由德州、奥马哈和四必德州。
 - `rust/tractor/`: 拖拉机 Rust 服务端。
 - `rust/upgrade_common/`: 拖拉机与升级共享的牌、等级和分数进阶原语。
 - `rust/upgrade/`: 升级 Rust 服务端。
 - `rust/p2p/`: 独立的两人 WebRTC 信令服务与 STUN/TURN 临时凭证签发器，不依赖其他游戏 crate。
 - `rust/official_server/`: 七款官方游戏的统一服务；默认无 AI，单个 `official` feature 接入主项目的私有 AI、会员与统计。
-- `rust/server/`: 非官方德州系列统一 WebSocket 服务，按 JOIN 中的 `GameId` 路由到对应玩法。
+- `rust/server/`: 非官方德州系列统一 WebSocket 服务。经典（3）、明牌（5）、四张自由（16）任选底牌，双必（14）、明牌三必（15）、四必（17）用全部底牌，奥马哈（7）恰好用两张。原短牌编号 6 停用。
+  房主可在局间设置 removed_ranks 为 0–8，表示从 2 开始去掉几个点数，默认 0，10 至 A 始终保留。A 可接在最低点数前，剩余 36 张及以下时同花大于葫芦。人数上限为牌堆扣除 5 张公共牌和 3 张烧牌后除以每人发牌数，向下取整，最多 8 人。
 - `rust/dominoes/`: 3–4 人双六西洋骨牌游戏 crate，由统一 `official_server` 注册。
 - `rust/niangniang/`: 四人或六人娘娘升级游戏 crate，由统一 `official_server` 注册。
 - `rust/android_server/`: Android JNI bridge，按官方、非官方或 P2P feature 产出 `libws_server.so`。
@@ -36,7 +37,7 @@
 各游戏 crate 只提供规则与 handler，可单独编译测试；三类可执行服务都可从本子项目构建：
 
 - `official_server`（斗地主、沈阳麻将、拖拉机、升级、西洋骨牌、谁是地主、娘娘升级；默认无 AI）
-- `ws_server`（非官方德州、明牌德州、短牌德州、奥马哈）
+- `ws_server`（七款非官方德州）
 - `p2p`（独立的 P2P 信令与 TURN 服务）
 
 平台规则如下：
@@ -74,7 +75,7 @@ Windows 用户可执行 `py -3 ci/public.py prepare`，不要求 Git Bash 或符
 | ---: | --- | ---: |
 | 1 | 斗地主 | `official_server` |
 | 2 | 沈阳麻将 | `official_server` |
-| 3、5、6、7 | 德州扑克合集 | `ws_server` |
+| 3、5、7、14–17 | 德州扑克合集 | `ws_server` |
 | 4 | 拖拉机 | `official_server` |
 | 9 | P2P 信令 | 独立 `p2p` |
 | 10 | 升级 | `official_server` |

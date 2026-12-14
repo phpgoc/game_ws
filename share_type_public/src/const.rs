@@ -13,7 +13,6 @@ pub enum GameId {
     TEXAS_HOLD_EM = 3,
     TRACTOR = 4,
     OPEN_HOLD_EM = 5,
-    SHORT_DECK_HOLD_EM = 6,
     OMAHA_HOLD_EM = 7,
     /// 官方 P2P TURN 中继的会员权益，不对应某个自建 WS 游戏。
     P2P = 9,
@@ -25,6 +24,11 @@ pub enum GameId {
     WHO_IS_LANDLORD = 12,
     /// 娘娘升级四人官方游戏。
     NIANGNIANG = 13,
+    // 原短牌编号 6 停用，避免旧客户端误入其他玩法。
+    BOTH_HOLD_EM = 14,
+    OPEN_ALL_HOLD_EM = 15,
+    FOUR_HOLD_EM = 16,
+    FOUR_ALL_HOLD_EM = 17,
 }
 
 impl From<GameId> for i32 {
@@ -46,13 +50,16 @@ impl TryFrom<i32> for GameId {
             3 => Ok(Self::TEXAS_HOLD_EM),
             4 => Ok(Self::TRACTOR),
             5 => Ok(Self::OPEN_HOLD_EM),
-            6 => Ok(Self::SHORT_DECK_HOLD_EM),
             7 => Ok(Self::OMAHA_HOLD_EM),
             9 => Ok(Self::P2P),
             10 => Ok(Self::UPGRADE),
             11 => Ok(Self::DOMINOES),
             12 => Ok(Self::WHO_IS_LANDLORD),
             13 => Ok(Self::NIANGNIANG),
+            14 => Ok(Self::BOTH_HOLD_EM),
+            15 => Ok(Self::OPEN_ALL_HOLD_EM),
+            16 => Ok(Self::FOUR_HOLD_EM),
+            17 => Ok(Self::FOUR_ALL_HOLD_EM),
             _ => Err(()),
         }
     }

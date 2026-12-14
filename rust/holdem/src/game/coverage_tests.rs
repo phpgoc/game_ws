@@ -1214,3 +1214,52 @@ fn table_snapshots_ignore_sessions_that_are_not_in_the_room() {
     handler.push_table_snapshot(&RoomService::default(), 99, &state, &mut dispatch);
     assert!(dispatch.messages.is_empty());
 }
+
+#[test]
+fn smallest_deck_limits_bots_and_players_and_larger_decks_restore_seats() {
+    for variant in crate::poker_variant::POKER_VARIANTS {
+        let handler = HoldemGameHandler::default();
+        let mut room = RoomService::with_ai_players_enabled(true);
+        let join = |room: &mut RoomService, id| {
+            let mut request = join_request(&format!("p{id}"));
+            request.data["game_id"] = serde_json::json!(variant.game_id);
+            room.handle_common_request(id, &request, variant.game_id, || handler.build_room_settings());
+        };
+        let change = |room: &mut RoomService, removed| {
+            room.update_room_settings(
+                1,
+                &share_type_public::WsSettingPayload {
+                    current_configs: HashMap::from([("removed_ranks".to_owned(), removed)]),
+                },
+            )
+        };
+        join(&mut room, 1);
+        assert!(change(&mut room, 9).is_err());
+        change(&mut room, 8).unwrap();
+        room.handle_common_request(
+            1,
+            &ClientRequest {
+                route: Routes::ADD_AI as i32,
+                data: serde_json::json!({"count": 8}),
+            },
+            variant.game_id,
+            || handler.build_room_settings(),
+        );
+        let capacity = 12 / variant.hole_cards;
+        assert_eq!(room.room_members("room").len(), capacity);
+        join(&mut room, 2);
+        assert_eq!(room.session_position(2), None);
+        change(&mut room, 0).unwrap();
+        join(&mut room, 2);
+        assert_eq!(room.session_position(2), Some(capacity));
+        assert!(change(&mut room, 8).is_err());
+        assert_eq!(room.room_configs("room").unwrap()["removed_ranks"], 0);
+        change(&mut room, 7).unwrap();
+        handler.handle_start(&mut room, 1);
+        let state = handler.state("room").unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.min_rank, 9);
+        assert_eq!(state.hands.len(), capacity + 1);
+        assert!(state.deck.len() >= 8);
+    }
+}

@@ -392,7 +392,10 @@ fn every_non_p2p_game_id_can_add_ai_through_common_room_service() {
         GameId::TEXAS_HOLD_EM,
         GameId::TRACTOR,
         GameId::OPEN_HOLD_EM,
-        GameId::SHORT_DECK_HOLD_EM,
+        GameId::BOTH_HOLD_EM,
+        GameId::OPEN_ALL_HOLD_EM,
+        GameId::FOUR_HOLD_EM,
+        GameId::FOUR_ALL_HOLD_EM,
         GameId::OMAHA_HOLD_EM,
     ] {
         let mut service = room_service_with_ai();

@@ -10,8 +10,8 @@ use share_type_public::TexasHoldEmPhase;
 use ws_common::{CommonGameState, GameState};
 
 use crate::{
-    hand_evaluator::{EvaluatedHand, evaluate_best, evaluate_omaha},
-    poker_variant::{PokerHandRule, PokerVariant, STANDARD_TEXAS},
+    hand_evaluator::{EvaluatedHand, evaluate_holdem},
+    poker_variant::{PokerVariant, STANDARD_TEXAS},
 };
 
 #[derive(Debug)]
@@ -19,6 +19,7 @@ pub struct HoldemGameState {
     /// 牌局循环独占的可变状态，广播前会根据座位过滤底牌。
     pub base: Arc<Mutex<CommonGameState>>,
     pub variant: PokerVariant,
+    pub min_rank: i32,
     pub phase: TexasHoldEmPhase,
     pub settlement_round: i32,
     /// Seconds to keep the settlement view visible before the next hand.
@@ -179,11 +180,16 @@ impl HoldemGameState {
         if !(2..=8).contains(&positions.len()) {
             return Err("Holdem requires 2-8 players");
         }
+        // 为翻牌、转牌、河牌预留五张公共牌和三张烧牌。
+        let needed = positions.len() * self.variant.hole_cards + 8;
+        if !(2..=10).contains(&self.min_rank) || needed > (15 - self.min_rank) as usize * 4 {
+            return Err("Invalid deck for this table");
+        }
         self.hand_players = names;
         self.settlement_round = self.settlement_round.saturating_add(1);
         self.phase = TexasHoldEmPhase::PreFlop;
         self.deck = (1..=52)
-            .filter(|card| crate::hand_evaluator::card_rank(*card) >= self.variant.min_card)
+            .filter(|card| crate::hand_evaluator::card_rank(*card) >= self.min_rank)
             .collect();
         self.deck.shuffle(&mut rand::rng());
         self.public_cards.clear();
@@ -249,19 +255,12 @@ impl HoldemGameState {
 
     pub fn evaluated_hand(&self, position: usize) -> Option<EvaluatedHand> {
         let hole_cards = self.hands.get(&position)?;
-        match self.variant.hand_rule {
-            PokerHandRule::BestFiveAny => {
-                let mut cards = hole_cards.clone();
-                cards.extend(self.public_cards.iter().copied());
-                evaluate_best(&cards)
-            }
-            PokerHandRule::ShortDeckBestFiveAny => {
-                let mut cards = hole_cards.clone();
-                cards.extend(self.public_cards.iter().copied());
-                crate::hand_evaluator::evaluate_short_deck_best(&cards)
-            }
-            PokerHandRule::OmahaTwoHoleThreeBoard => evaluate_omaha(hole_cards, &self.public_cards),
-        }
+        evaluate_holdem(
+            hole_cards,
+            &self.public_cards,
+            self.variant.required_hole,
+            self.min_rank,
+        )
     }
 
     pub fn from_common(base: Arc<Mutex<CommonGameState>>) -> Self {
@@ -275,6 +274,7 @@ impl HoldemGameState {
         Self {
             base,
             variant,
+            min_rank: 2,
             phase: TexasHoldEmPhase::Start,
             settlement_round: 0,
             settlement_countdown: 0,

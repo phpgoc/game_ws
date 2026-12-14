@@ -1,10 +1,22 @@
 use std::collections::HashMap;
 
-use share_type_public::{GameParam, GameParamRange};
+use share_type_public::{GameParam, GameParamRange, settings::GameParamEnum};
 use ws_common::GameSettings;
 
 pub fn build_holdem_settings() -> (GameSettings, HashMap<String, GameParam>) {
     let params: HashMap<String, GameParam> = [
+        (
+            "removed_ranks".into(),
+            GameParam::Enum(GameParamEnum {
+                default: 0,
+                options: [
+                    "full", "drop_2", "drop_2_3", "drop_2_4", "drop_2_5", "drop_2_6", "drop_2_7",
+                    "drop_2_8", "drop_2_9",
+                ]
+                .map(String::from)
+                .to_vec(),
+            }),
+        ),
         (
             "initial_chips".into(),
             GameParam::Range(GameParamRange {
@@ -43,9 +55,11 @@ pub fn build_holdem_settings() -> (GameSettings, HashMap<String, GameParam>) {
 
     let mut settings = GameSettings::new(2, 8);
     for (key, param) in &params {
-        if let GameParam::Range(range) = param {
-            settings.values.insert(key.clone(), range.default);
-        }
+        let default = match param {
+            GameParam::Range(range) => range.default,
+            GameParam::Enum(choice) => choice.default as i32,
+        };
+        settings.values.insert(key.clone(), default);
     }
     (settings, params)
 }

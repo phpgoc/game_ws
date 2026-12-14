@@ -23,10 +23,13 @@ const OFFICIAL_GAMES: [GameId; 7] = [
     GameId::WHO_IS_LANDLORD,
     GameId::NIANGNIANG,
 ];
-const POKER_GAMES: [GameId; 4] = [
+const POKER_GAMES: [GameId; 7] = [
     GameId::TEXAS_HOLD_EM,
     GameId::OPEN_HOLD_EM,
-    GameId::SHORT_DECK_HOLD_EM,
+    GameId::BOTH_HOLD_EM,
+    GameId::OPEN_ALL_HOLD_EM,
+    GameId::FOUR_HOLD_EM,
+    GameId::FOUR_ALL_HOLD_EM,
     GameId::OMAHA_HOLD_EM,
 ];
 

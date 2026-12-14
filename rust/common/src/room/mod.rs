@@ -489,7 +489,10 @@ impl RoomService {
         let prefix = match game_id {
             GameId::TEXAS_HOLD_EM
             | GameId::OPEN_HOLD_EM
-            | GameId::SHORT_DECK_HOLD_EM
+            | GameId::BOTH_HOLD_EM
+            | GameId::OPEN_ALL_HOLD_EM
+            | GameId::FOUR_HOLD_EM
+            | GameId::FOUR_ALL_HOLD_EM
             | GameId::OMAHA_HOLD_EM => "Bot",
             _ => "AI",
         };
@@ -1258,6 +1261,16 @@ impl RoomService {
                     }
                 }
             }
+        }
+        if let Some(&removed) = payload.current_configs.get("removed_ranks") {
+            let capacity = share_type_public::games::texas_hold_em::holdem_capacity(
+                entry.game_id, removed,
+            )
+            .ok_or("Invalid deck size")?;
+            if entry.state.players().keys().any(|&seat| seat >= capacity) {
+                return Err("The selected deck cannot cover every occupied seat".to_string());
+            }
+            entry.max_players = capacity;
         }
         if entry.game_id == GameId::NIANGNIANG {
             use share_type_public::games::niangniang::{PLAYER_COUNT_SETTING, valid_player_count};

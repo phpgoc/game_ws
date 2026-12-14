@@ -3,6 +3,22 @@ use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::fmt::Display;
 use typeshare::typeshare;
 
+/// 人数取决于实际发出的底牌数，摊牌时选用的张数不影响牌堆。
+pub fn holdem_capacity(game: crate::GameId, removed_ranks: i32) -> Option<usize> {
+    use crate::GameId;
+    let hole_cards = match game {
+        GameId::TEXAS_HOLD_EM | GameId::BOTH_HOLD_EM => 2,
+        GameId::OPEN_HOLD_EM | GameId::OPEN_ALL_HOLD_EM => 3,
+        GameId::OMAHA_HOLD_EM | GameId::FOUR_HOLD_EM | GameId::FOUR_ALL_HOLD_EM => 4,
+        _ => return None,
+    };
+    if !(0..=8).contains(&removed_ranks) {
+        return None;
+    }
+    let deck = 52 - removed_ranks as usize * 4;
+    Some(((deck - 5 - 3) / hole_cards).min(8))
+}
+
 pub const TEXAS_HOLD_EM_CARDS: [i32; 52] = {
     let mut cards = [0; 52];
     let mut i = 0;

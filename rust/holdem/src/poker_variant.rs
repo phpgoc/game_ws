@@ -1,58 +1,58 @@
 use share_type_public::GameId;
 
-pub const OMAHA_HOLD_EM: PokerVariant = PokerVariant {
-    game_id: GameId::OMAHA_HOLD_EM,
-    hole_cards: 4,
+pub const STANDARD_TEXAS: PokerVariant = PokerVariant {
+    game_id: GameId::TEXAS_HOLD_EM,
+    hole_cards: 2,
     open_hole_cards: 0,
-    min_card: 1,
-    hand_rule: PokerHandRule::OmahaTwoHoleThreeBoard,
+    required_hole: None,
 };
 
 pub const OPEN_HOLD_EM: PokerVariant = PokerVariant {
     game_id: GameId::OPEN_HOLD_EM,
     hole_cards: 3,
     open_hole_cards: 1,
-    min_card: 1,
-    hand_rule: PokerHandRule::BestFiveAny,
+    required_hole: None,
 };
 
-pub const POKER_VARIANTS: [PokerVariant; 4] = [
+pub const OMAHA_HOLD_EM: PokerVariant = PokerVariant {
+    game_id: GameId::OMAHA_HOLD_EM,
+    hole_cards: 4,
+    open_hole_cards: 0,
+    required_hole: Some(2),
+};
+
+pub const POKER_VARIANTS: [PokerVariant; 7] = [
     STANDARD_TEXAS,
+    PokerVariant {
+        game_id: GameId::BOTH_HOLD_EM,
+        required_hole: Some(2),
+        ..STANDARD_TEXAS
+    },
     OPEN_HOLD_EM,
-    SHORT_DECK_HOLD_EM,
+    PokerVariant {
+        game_id: GameId::OPEN_ALL_HOLD_EM,
+        required_hole: Some(3),
+        ..OPEN_HOLD_EM
+    },
+    PokerVariant {
+        game_id: GameId::FOUR_HOLD_EM,
+        required_hole: None,
+        ..OMAHA_HOLD_EM
+    },
     OMAHA_HOLD_EM,
+    PokerVariant {
+        game_id: GameId::FOUR_ALL_HOLD_EM,
+        required_hole: Some(4),
+        ..OMAHA_HOLD_EM
+    },
 ];
-
-pub const SHORT_DECK_HOLD_EM: PokerVariant = PokerVariant {
-    game_id: GameId::SHORT_DECK_HOLD_EM,
-    hole_cards: 2,
-    open_hole_cards: 0,
-    min_card: 6,
-    hand_rule: PokerHandRule::ShortDeckBestFiveAny,
-};
-
-pub const STANDARD_TEXAS: PokerVariant = PokerVariant {
-    game_id: GameId::TEXAS_HOLD_EM,
-    hole_cards: 2,
-    open_hole_cards: 0,
-    min_card: 1,
-    hand_rule: PokerHandRule::BestFiveAny,
-};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PokerHandRule {
-    BestFiveAny,
-    ShortDeckBestFiveAny,
-    OmahaTwoHoleThreeBoard,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PokerVariant {
     pub game_id: GameId,
     pub hole_cards: usize,
     pub open_hole_cards: usize,
-    pub min_card: i32,
-    pub hand_rule: PokerHandRule,
+    pub required_hole: Option<usize>,
 }
 
 pub fn accepts_poker_game_id(game_id: GameId) -> bool {
