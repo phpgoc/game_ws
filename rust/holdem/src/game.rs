@@ -99,6 +99,7 @@ fn apply_action(
     payload: WsTexasHoldEmPlayRequest,
 ) -> Option<WsTexasHoldEmActionEvent> {
     let before_pot = s.pot;
+    let previous_bet = s.current_bet;
     let call_amount = s.call_amount(position);
 
     match payload.action {
@@ -173,6 +174,10 @@ fn apply_action(
             }
             s.acted.insert(position);
         }
+    }
+
+    if s.current_bet > previous_bet {
+        s.raised_this_round.insert(position);
     }
 
     Some(WsTexasHoldEmActionEvent {

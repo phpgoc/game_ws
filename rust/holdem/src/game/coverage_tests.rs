@@ -172,6 +172,66 @@ fn apply_action_covers_full_and_under_raise_paths() {
 }
 
 #[test]
+fn each_seat_can_increase_the_bet_once_per_street() {
+    use TexasHoldEmAction::{ALL_IN, BET, CALL, CHECK, RAISE};
+
+    let mut state = new_state();
+    state.phase = TexasHoldEmPhase::Flop;
+    state.hand_players.insert(2, "p2".into());
+    state.chips.insert(2, 100);
+
+    apply_action(&mut state, 0, request(CHECK, 0)).unwrap();
+    apply_action(&mut state, 1, request(BET, 20)).unwrap();
+    apply_action(&mut state, 2, request(CALL, 0)).unwrap();
+    apply_action(&mut state, 0, request(RAISE, 20)).unwrap();
+    assert_eq!(state.current_bet, 40);
+    assert!(!state.is_round_complete());
+    assert!(!state.can_raise(1));
+    assert!(apply_action(&mut state, 1, request(RAISE, 20)).is_none());
+    assert!(apply_action(&mut state, 1, request(ALL_IN, 0)).is_none());
+    assert_eq!(state.call_amount(1), 20);
+    apply_action(&mut state, 1, request(CALL, 0)).unwrap();
+
+    // The earlier call did not use seat 2's raise. Both prior raisers now owe 20.
+    apply_action(&mut state, 2, request(RAISE, 20)).unwrap();
+    for seat in [0, 1] {
+        assert!(!state.can_raise(seat));
+        assert!(apply_action(&mut state, seat, request(RAISE, 20)).is_none());
+        assert_eq!(state.call_amount(seat), 20);
+        apply_action(&mut state, seat, request(CALL, 0)).unwrap();
+    }
+    assert!(state.is_round_complete());
+    assert_eq!(state.pot, 180);
+    assert_eq!(state.reveal_next_phase(), TexasHoldEmPhase::Turn);
+    assert!((0..3).all(|seat| state.can_raise(seat)));
+    apply_action(&mut state, 1, request(BET, 20)).unwrap();
+    apply_action(&mut state, 2, request(RAISE, 20)).unwrap();
+    apply_action(&mut state, 0, request(CALL, 0)).unwrap();
+    // An all-in that only matches the bet is still legal.
+    let call = apply_action(&mut state, 1, request(ALL_IN, 0)).unwrap();
+    assert_eq!(call.amount, 20);
+    assert!(state.is_round_complete());
+}
+
+#[test]
+fn blinds_preserve_the_raise_and_new_hands_reset_it() {
+    use TexasHoldEmAction::{CALL, RAISE};
+
+    let mut state = new_state();
+    for _ in 0..2 {
+        state.deal_new_hand(100, 5, 10, 0, &HashMap::new()).unwrap();
+        let small = state.small_blind_position;
+        let big = state.big_blind_position;
+        apply_action(&mut state, small, request(CALL, 0)).unwrap();
+        apply_action(&mut state, big, request(RAISE, 10)).unwrap();
+        apply_action(&mut state, small, request(RAISE, 10)).unwrap();
+        assert!(!state.can_raise(big));
+        apply_action(&mut state, big, request(CALL, 0)).unwrap();
+        assert!(state.is_round_complete());
+    }
+}
+
+#[test]
 fn actions_reject_unfunded_bets_and_raises_that_do_not_cover_the_call() {
     let mut unfunded_bet = new_state();
     unfunded_bet.chips.insert(0, 0);

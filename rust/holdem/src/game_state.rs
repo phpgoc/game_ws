@@ -42,6 +42,8 @@ pub struct HoldemGameState {
     pub folded: HashSet<usize>,
     pub all_in: HashSet<usize>,
     pub acted: HashSet<usize>,
+    /// 每轮每人只能主动提高一次桌面下注额，其他玩家加注时不重置。
+    pub raised_this_round: HashSet<usize>,
     pub dealer_position: usize,
     pub small_blind_position: usize,
     pub big_blind_position: usize,
@@ -125,12 +127,10 @@ impl HoldemGameState {
             .min(self.chip_count(position))
     }
 
-    /// An insufficient all-in raise does not reopen betting for a player who
-    /// already called or bet after the last full raise. A player who checked
-    /// may still raise a later opening all-in, and multiple short all-ins may
-    /// cumulatively reach a full raise and reopen action.
+    /// 过牌和跟注保留机会。跟注后若只遇到短额全下，累计增量仍须达到最小加注额。
     pub fn can_raise(&self, position: usize) -> bool {
         self.can_act(position)
+            && !self.raised_this_round.contains(&position)
             && self.has_betting_opponent(position)
             && (!self.acted.contains(&position)
                 || (self.bet_of(position) == 0 && self.current_bet > 0)
@@ -203,6 +203,7 @@ impl HoldemGameState {
         self.folded.clear();
         self.all_in.clear();
         self.acted.clear();
+        self.raised_this_round.clear();
         self.pot = 0;
         self.current_bet = big_blind;
         self.min_raise = big_blind;
@@ -291,6 +292,7 @@ impl HoldemGameState {
             folded: HashSet::new(),
             all_in: HashSet::new(),
             acted: HashSet::new(),
+            raised_this_round: HashSet::new(),
             dealer_position: 0,
             small_blind_position: 0,
             big_blind_position: 0,
@@ -352,6 +354,7 @@ impl HoldemGameState {
     pub fn reveal_next_phase(&mut self) -> TexasHoldEmPhase {
         self.round_bets.clear();
         self.acted.clear();
+        self.raised_this_round.clear();
         self.current_bet = 0;
         self.min_raise = self.big_blind;
         self.phase = match self.phase {
