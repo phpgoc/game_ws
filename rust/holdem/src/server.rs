@@ -19,6 +19,18 @@ pub fn holdem_runtime_config(listen_addr: String) -> RuntimeConfig {
     }
 }
 
+pub async fn run_holdem_runtime_until_stopped(
+    listen_addr: String,
+    stop_signal: StopSignal,
+) -> anyhow::Result<RuntimeStats> {
+    ws_common::run_room_runtime_until_stopped(
+        holdem_runtime_config(listen_addr),
+        HoldemGameHandler::default(),
+        stop_signal,
+    )
+    .await
+}
+
 pub async fn run_holdem_runtime_until_stopped_with_ready(
     listen_addr: String,
     stop_signal: StopSignal,
