@@ -572,6 +572,75 @@ fn join_two_player_table(handler: &HoldemGameHandler, room: &mut RoomService, fi
 }
 
 #[test]
+fn all_variants_lock_the_same_starting_stack_for_late_joiners() {
+    for variant in crate::poker_variant::POKER_VARIANTS {
+        let handler = HoldemGameHandler::default();
+        let mut room = RoomService::default();
+        let join = |room: &mut RoomService, session, name| {
+            let mut req = join_request(name);
+            req.data["game_id"] = serde_json::json!(variant.game_id);
+            room.handle_common_request(session, &req, variant.game_id, || {
+                handler.build_room_settings()
+            })
+            .unwrap()
+        };
+        let settings = |chips| share_type_public::WsSettingPayload {
+            current_configs: HashMap::from([("initial_chips".into(), chips)]),
+        };
+        join(&mut room, 1, "owner");
+        handler.handle_start(&mut room, 1);
+        room.update_room_settings(1, &settings(5000)).unwrap();
+        join(&mut room, 2, "guest");
+        handler.handle_start(&mut room, 1);
+        let first = handler.state("room").unwrap();
+        let current = {
+            let game = first.lock().unwrap();
+            assert_eq!(game.starting_chips, HashMap::from([(0, 5000), (1, 5000)]));
+            game.current_position
+        };
+
+        let joined = join(&mut room, 3, "late");
+        let response = joined
+            .messages
+            .iter()
+            .filter(|message| message.recipient == 3)
+            .find_map(|message| match &message.payload {
+                OutboundPayload::Response(ws_common::RequestResponse::WithData(response)) => {
+                    Some(&response.data)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let range = &response["param_descriptions"]["initial_chips"]["Range"];
+        assert_eq!(range["min"], 5000);
+        assert_eq!(range["max"], 5000);
+        assert_eq!(response["current_configs"]["initial_chips"], 5000);
+        assert!(!first.lock().unwrap().hands.contains_key(&2));
+
+        handler.handle_play(
+            &mut room,
+            current as u64 + 1,
+            serde_json::to_value(request(TexasHoldEmAction::FOLD, 0)).unwrap(),
+        );
+        let mut expected = first.lock().unwrap().chips.clone();
+        expected.insert(2, 5000);
+        handler.finish_settlement(&mut room, "room", &first);
+        assert!(room.update_room_settings(1, &settings(3000)).is_err());
+        let mut changed = room.room_configs("room").unwrap();
+        changed.insert("initial_chips".into(), 3000);
+        assert!(room.replace_room_configs("room", changed).is_err());
+        let mut other = settings(5000);
+        other.current_configs.insert("big_blind".into(), 20);
+        room.update_room_settings(1, &other).unwrap();
+        handler.handle_start(&mut room, 1);
+        let second = handler.state("room").unwrap();
+        let second = second.lock().unwrap();
+        assert_eq!(second.big_blind, 20);
+        assert_eq!(second.starting_chips, expected);
+    }
+}
+
+#[test]
 fn forced_all_in_blinds_run_out_the_board_without_a_turn() {
     for variant in crate::poker_variant::POKER_VARIANTS {
         assert_forced_all_in_blinds_run_out_the_board_without_a_turn(variant.game_id);

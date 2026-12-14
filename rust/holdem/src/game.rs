@@ -895,6 +895,7 @@ impl HoldemGameHandler {
                 WsResponseCode::NOT_IN_RANGE,
             );
         }
+        room_service.lock_room_range(&room_key, "initial_chips");
         state.set_turn_countdown(play_time);
         let hand_positions = state.hand_players.keys().copied().collect();
         let state = Arc::new(std::sync::Mutex::new(state));

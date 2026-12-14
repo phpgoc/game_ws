@@ -647,6 +647,17 @@ impl RoomService {
         self.rooms.get(room_key).map(|e| e.configs.clone())
     }
 
+    /// 将房间的数值设置固定在当前值，后续加入和重连也能收到相同的范围。
+    pub fn lock_room_range(&mut self, room_key: &str, key: &str) {
+        let Some(entry) = self.rooms.get_mut(room_key) else {
+            return;
+        };
+        if let Some(GameParam::Range(range)) = entry.param_descriptions.get_mut(key) {
+            range.min = range.default;
+            range.max = range.default;
+        }
+    }
+
     /// 在游戏专用规则校验后，覆盖房间配置并同步参数默认值。
     ///
     /// 游戏可以用它把相互依赖的设置规范化，再由通用 SETTING 路由统一回传
@@ -668,6 +679,14 @@ impl RoomService {
             .any(|key| !entry.param_descriptions.contains_key(key))
         {
             return Err("Unknown setting in replacement config".to_owned());
+        }
+        for (key, param) in &entry.param_descriptions {
+            if let GameParam::Range(range) = param
+                && range.min == range.max
+                && configs.get(key) != entry.configs.get(key)
+            {
+                return Err(format!("Setting is locked: {key}"));
+            }
         }
         entry.configs = configs;
         for (key, value) in &entry.configs {
