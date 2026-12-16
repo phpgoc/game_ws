@@ -67,9 +67,18 @@ impl Turn {
     }
 
     pub(super) fn calculate(self, mut state: UpgradeGameState) -> Option<Action> {
+        let intelligent = self.controlled || self.member;
         match self.phase {
-            UpgradePhase::Bury => state.plan_timeout_bury().ok().flatten().map(Action::Bury),
-            UpgradePhase::Play => state.choose_timeout_play(self.position).map(Action::Play),
+            UpgradePhase::Bury if intelligent => {
+                state.plan_timeout_bury().ok().flatten().map(Action::Bury)
+            }
+            UpgradePhase::Bury => state
+                .choose_fallback_bury()
+                .map(|cards| Action::Bury(BuryPlan { trump: None, cards })),
+            UpgradePhase::Play if intelligent => {
+                state.choose_timeout_play(self.position).map(Action::Play)
+            }
+            UpgradePhase::Play => state.choose_fallback_play(self.position).map(Action::Play),
             _ => None,
         }
     }

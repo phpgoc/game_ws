@@ -6,10 +6,11 @@ license = "MIT"
 
 [features]
 default = []
-official = []
+official = ["dep:data", "data/cache-redis"]
 
 [dependencies]
 anyhow = "1"
+data = { path = "../../../data", optional = true }
 rand = "0.9"
 serde = "1"
 serde_json = "1"

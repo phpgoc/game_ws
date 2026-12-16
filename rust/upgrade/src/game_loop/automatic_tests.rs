@@ -366,6 +366,60 @@ async fn stale_bury_plan_cannot_change_a_new_trump_selection() {
     assert_eq!(state.hands[&0].len(), 1);
 }
 
+#[cfg(feature = "official")]
+#[test]
+fn ordinary_timeout_uses_fallback_while_member_and_ai_seats_use_official_ai() {
+    let hands = HashMap::from([
+        (0, vec![3, 103, 203, 5]),
+        (1, vec![14]),
+        (2, vec![27]),
+        (3, vec![40]),
+    ]);
+
+    let ordinary = running(UpgradePhase::Play);
+    ordinary.state.lock().unwrap().hands = hands.clone();
+    ordinary.common.lock().unwrap().turn_countdown = 0;
+    let (turn, snapshot) = automatic::prepare(&ordinary.state, 30, 5).unwrap();
+    let fallback = snapshot.choose_fallback_play(0).unwrap();
+    assert!(matches!(
+        turn.calculate(snapshot),
+        Some(automatic::Action::Play(cards)) if cards == fallback
+    ));
+
+    let member = running(UpgradePhase::Play);
+    member.state.lock().unwrap().hands = hands.clone();
+    {
+        let mut base = member.common.lock().unwrap();
+        base.set_member_position(0, true);
+        base.turn_countdown = 0;
+    }
+    let (turn, snapshot) = automatic::prepare(&member.state, 30, 5).unwrap();
+    let intelligent = crate::ai::decide(&snapshot, 0)
+        .or_else(|| snapshot.choose_fallback_play(0))
+        .unwrap();
+    assert_ne!(intelligent, fallback);
+    assert!(matches!(
+        turn.calculate(snapshot),
+        Some(automatic::Action::Play(cards)) if cards == intelligent
+    ));
+
+    let ai_seat = running(UpgradePhase::Play);
+    ai_seat.state.lock().unwrap().hands = hands;
+    {
+        let mut base = ai_seat.common.lock().unwrap();
+        base.mark_ai_position(0);
+        base.turn_countdown = 0;
+    }
+    let (turn, snapshot) = automatic::prepare(&ai_seat.state, 30, 5).unwrap();
+    let intelligent = crate::ai::decide(&snapshot, 0)
+        .or_else(|| snapshot.choose_fallback_play(0))
+        .unwrap();
+    assert!(matches!(
+        turn.calculate(snapshot),
+        Some(automatic::Action::Play(cards)) if cards == intelligent
+    ));
+}
+
 #[tokio::test]
 async fn failed_bury_calculation_uses_legal_fallback_and_rolls_back_trump_if_bury_fails() {
     for hand in [vec![1, 2, 3], vec![1]] {
