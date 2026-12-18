@@ -55,6 +55,7 @@ impl RoomService {
                     if let Some(user) = entry.official_user_ids_by_position.remove(&pos) {
                         entry.claims.remove(&user);
                     }
+                    entry.rejoin_tokens_by_position.remove(&pos);
                 }
                 recipients.extend(entry.state.players().values().map(|(sid, _)| *sid));
                 // 主动退出终止当前游戏；普通断线仍走独立的 away/reconnect 流程。
@@ -74,7 +75,6 @@ impl RoomService {
             None => {
                 tracing::error!(
                     session_id,
-                    room_key,
                     "game callback panicked during departure; retiring room"
                 );
                 if let Some(retired) = self.retire_room(&room_key, true, None) {

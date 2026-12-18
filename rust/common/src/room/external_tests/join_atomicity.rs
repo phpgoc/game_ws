@@ -133,6 +133,99 @@ fn full_room_rejection_leaves_the_new_session_unbound() {
 }
 
 #[test]
+fn client_generated_token_recovers_a_join_when_its_response_is_lost() {
+    let mut service = RoomService::default();
+    let token = "ab".repeat(32);
+    let joined = service
+        .handle_common_request_with_game_identity(
+            1,
+            &WsRequest {
+                route: Routes::JOIN as i32,
+                data: json!({
+                    "name": "owner",
+                    "password": "lost-initial-response",
+                    "game_id": GameId::LANDLORD as i32,
+                    "rejoin_token": token,
+                }),
+            },
+            |game| game == GameId::LANDLORD,
+            None,
+            settings_with_options,
+        )
+        .unwrap();
+    assert!(has_response(&joined, Routes::JOIN, WsResponseCode::JOINED));
+    let token_is_returned = joined
+        .messages
+        .iter()
+        .any(|delivery| match &delivery.payload {
+            OutboundPayload::Response(RequestResponse::WithData(response)) => {
+                response.data["rejoin_token"].as_str() == Some(token.as_str())
+            }
+            _ => false,
+        });
+    assert!(token_is_returned);
+    drop(joined);
+    service.disconnect(1);
+
+    let recovered = service
+        .handle_common_request_with_game_identity(
+            2,
+            &WsRequest {
+                route: Routes::JOIN as i32,
+                data: json!({
+                    "name": "owner",
+                    "password": "lost-initial-response",
+                    "game_id": GameId::LANDLORD as i32,
+                    "rejoin_token": token,
+                }),
+            },
+            |game| game == GameId::LANDLORD,
+            None,
+            settings_with_options,
+        )
+        .unwrap();
+    assert!(has_response(
+        &recovered,
+        Routes::JOIN,
+        WsResponseCode::JOINED
+    ));
+    assert_eq!(
+        service.room_key_of(2).as_deref(),
+        Some("lost-initial-response")
+    );
+    assert_eq!(service.session_position(2), Some(0));
+}
+
+#[test]
+fn malformed_rejoin_token_is_rejected_before_creating_a_room() {
+    let mut service = RoomService::default();
+    let rejected = service
+        .handle_common_request_with_game_identity(
+            1,
+            &WsRequest {
+                route: Routes::JOIN as i32,
+                data: json!({
+                    "name": "owner",
+                    "password": "malformed-token-room",
+                    "game_id": GameId::LANDLORD as i32,
+                    "rejoin_token": "zz".repeat(32),
+                }),
+            },
+            |game| game == GameId::LANDLORD,
+            None,
+            settings_with_options,
+        )
+        .unwrap();
+
+    assert!(has_response(
+        &rejected,
+        Routes::JOIN,
+        WsResponseCode::ERROR_FORMAT
+    ));
+    assert_eq!(service.room_count(), 0);
+}
+
+#[test]
 fn failed_room_switch_preserves_the_existing_membership() {
     let mut service = RoomService::default();
     let joined = join(&mut service, 1, "owner", "current-room", None);

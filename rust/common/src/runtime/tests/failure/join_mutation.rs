@@ -198,7 +198,8 @@ async fn assert_join_failure(failure: Failure, rejoining: bool) {
         );
     }
     if rejoining {
-        assert_eq!(request(&mut guest, Routes::JOIN as i32, serde_json::json!({"name":"guest", "password":"faulty", "game_id":GameId::LANDLORD as i32})).await["code"], WsResponseCode::JOINED as i32);
+        let joined = request(&mut guest, Routes::JOIN as i32, serde_json::json!({"name":"guest", "password":"faulty", "game_id":GameId::LANDLORD as i32})).await;
+        assert_eq!(joined["code"], WsResponseCode::JOINED as i32);
         assert_eq!(next_json(&mut owner).await["data"]["is_active"], true);
         guest.close(None).await.unwrap();
         assert_eq!(next_json(&mut owner).await["data"]["is_active"], false);
@@ -236,7 +237,24 @@ async fn assert_join_failure(failure: Failure, rejoining: bool) {
         );
         common
     };
-    guest.send(Message::Text(serde_json::json!({"route":Routes::JOIN as i32, "data":{"name":"guest", "password":"faulty", "game_id":GameId::LANDLORD as i32}}).to_string().into())).await.unwrap();
+    let rejoin_token = service
+        .lock()
+        .await
+        .rejoin_token_for_name("faulty", "guest");
+    let mut guest_join = serde_json::json!({
+        "name": "guest", "password": "faulty", "game_id": GameId::LANDLORD as i32
+    });
+    if let Some(rejoin_token) = rejoin_token {
+        guest_join["rejoin_token"] = serde_json::Value::String(rejoin_token);
+    }
+    guest
+        .send(Message::Text(
+            serde_json::json!({"route":Routes::JOIN as i32, "data":guest_join})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
     let event = next_json(&mut owner).await;
     assert_eq!(
         event["code"],

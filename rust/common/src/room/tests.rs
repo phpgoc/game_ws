@@ -51,17 +51,24 @@ fn join_room(
     room_key: &str,
     game_id: GameId,
 ) -> Dispatch {
-    common_request(
-        service,
-        session_id,
-        game_id,
-        Routes::JOIN,
-        serde_json::json!({
-            "name": name,
-            "password": room_key,
-            "game_id": game_id as i32
-        }),
-    )
+    let rejoin_token = service.rooms.get(room_key).and_then(|entry| {
+        entry
+            .state
+            .players()
+            .iter()
+            .find(|(_, (_, player_name))| player_name == name)
+            .and_then(|(position, _)| entry.rejoin_tokens_by_position.get(position))
+            .cloned()
+    });
+    let mut data = serde_json::json!({
+        "name": name,
+        "password": room_key,
+        "game_id": game_id as i32
+    });
+    if let Some(rejoin_token) = rejoin_token {
+        data["rejoin_token"] = serde_json::Value::String(rejoin_token);
+    }
+    common_request(service, session_id, game_id, Routes::JOIN, data)
 }
 
 fn join_official_room(
@@ -695,6 +702,9 @@ fn clearing_game_state_preserves_room_members() {
         settings,
     );
     let _ = service.disconnect(2);
+    let rejoin_token = service
+        .rejoin_token_for_name("p1", "u2")
+        .expect("rejoin token");
 
     service.clear_room_game_state("p1");
 
@@ -716,7 +726,7 @@ fn clearing_game_state_preserves_room_members() {
             2,
             &WsRequest {
                 route: Routes::JOIN as i32,
-                data: serde_json::json!({"name":"u2","password":"p1","game_id":GameId::LANDLORD as i32}),
+                data: serde_json::json!({"name":"u2","password":"p1","game_id":GameId::LANDLORD as i32,"rejoin_token":rejoin_token}),
             },
             GameId::LANDLORD,
             settings,
@@ -817,6 +827,9 @@ fn disconnected_name_can_rejoin_same_position() {
     );
 
     let common = service.room_common_state("p1").expect("common state");
+    let rejoin_token = service
+        .rejoin_token_for_name("p1", "u1")
+        .expect("rejoin token");
     common.lock().unwrap().mark_away(0);
     let disconnect = service.disconnect(1);
     let inactive_event = disconnect.messages.iter().any(|item| match &item.payload {
@@ -835,7 +848,7 @@ fn disconnected_name_can_rejoin_same_position() {
             3,
             &WsRequest {
                 route: Routes::JOIN as i32,
-                data: serde_json::json!({"name":"u1","password":"p1","game_id":GameId::LANDLORD as i32}),
+                data: serde_json::json!({"name":"u1","password":"p1","game_id":GameId::LANDLORD as i32,"rejoin_token":rejoin_token}),
             },
             GameId::LANDLORD,
             settings,
@@ -871,6 +884,121 @@ fn disconnected_name_can_rejoin_same_position() {
         _ => false,
     });
     assert!(joined);
+}
+
+#[test]
+fn self_hosted_rejoin_token_survives_lost_response_and_rejects_concurrent_use() {
+    let mut service = RoomService::default();
+    let joined = join_room(&mut service, 1, "owner", "token-room", GameId::LANDLORD);
+    let first_token = service
+        .rejoin_token_for_name("token-room", "owner")
+        .expect("initial join issues a rejoin token");
+    assert!(has_response(&joined, Routes::JOIN, WsResponseCode::JOINED));
+    let peer_joined = join_room(&mut service, 4, "peer", "token-room", GameId::LANDLORD);
+    assert!(has_response(
+        &peer_joined,
+        Routes::JOIN,
+        WsResponseCode::JOINED
+    ));
+
+    service.disconnect(1);
+    let forged = common_request(
+        &mut service,
+        2,
+        GameId::LANDLORD,
+        Routes::JOIN,
+        serde_json::json!({
+            "name": "owner",
+            "password": "token-room",
+            "game_id": GameId::LANDLORD as i32,
+            "rejoin_token": "00".repeat(32),
+        }),
+    );
+    assert!(has_response(
+        &forged,
+        Routes::JOIN,
+        WsResponseCode::NO_PERMISSION
+    ));
+    assert_eq!(service.session_position(2), None);
+    assert!(service.rooms["token-room"].state.is_disconnected(0));
+    assert_eq!(
+        service.rejoin_token_for_name("token-room", "owner"),
+        Some(first_token.clone())
+    );
+
+    let restored = common_request(
+        &mut service,
+        2,
+        GameId::LANDLORD,
+        Routes::JOIN,
+        serde_json::json!({
+            "name": "owner",
+            "password": "token-room",
+            "game_id": GameId::LANDLORD as i32,
+            "rejoin_token": first_token,
+        }),
+    );
+    assert!(has_response(
+        &restored,
+        Routes::JOIN,
+        WsResponseCode::JOINED
+    ));
+    assert_eq!(service.session_position(2), Some(0));
+    assert_eq!(
+        service
+            .rejoin_token_for_name("token-room", "owner")
+            .expect("rejoin keeps the room credential"),
+        first_token
+    );
+
+    let concurrent_replay = common_request(
+        &mut service,
+        3,
+        GameId::LANDLORD,
+        Routes::JOIN,
+        serde_json::json!({
+            "name": "owner",
+            "password": "token-room",
+            "game_id": GameId::LANDLORD as i32,
+            "rejoin_token": first_token,
+        }),
+    );
+    assert!(has_response(
+        &concurrent_replay,
+        Routes::JOIN,
+        WsResponseCode::NO_PERMISSION
+    ));
+    assert_eq!(service.session_position(3), None);
+    assert!(!service.rooms["token-room"].state.is_disconnected(0));
+    assert_eq!(
+        service.rejoin_token_for_name("token-room", "owner"),
+        Some(first_token.clone())
+    );
+
+    // 若成功 JOIN 响应丢失，客户端重连时仍持有首次 JOIN 返回的凭据。
+    drop(restored);
+    service.disconnect(2);
+    let recovered = common_request(
+        &mut service,
+        3,
+        GameId::LANDLORD,
+        Routes::JOIN,
+        serde_json::json!({
+            "name": "owner",
+            "password": "token-room",
+            "game_id": GameId::LANDLORD as i32,
+            "rejoin_token": first_token,
+        }),
+    );
+    assert!(has_response(
+        &recovered,
+        Routes::JOIN,
+        WsResponseCode::JOINED
+    ));
+    assert_eq!(service.session_position(3), Some(0));
+    let quit = common_request(&mut service, 3, GameId::LANDLORD, Routes::QUIT, Value::Null);
+    assert!(has_response(&quit, Routes::QUIT, WsResponseCode::OK));
+    assert_eq!(service.rejoin_token_for_name("token-room", "owner"), None);
 }
 
 #[test]

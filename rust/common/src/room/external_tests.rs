@@ -249,18 +249,31 @@ fn join_member(
     room_key: &str,
     official_session_id: &str,
 ) {
+    let rejoin_token = service.rooms.get(room_key).and_then(|entry| {
+        entry
+            .state
+            .players()
+            .iter()
+            .find(|(_, (_, player_name))| player_name == name)
+            .and_then(|(position, _)| entry.rejoin_tokens_by_position.get(position))
+            .cloned()
+    });
+    let mut data = json!({
+        "name": name,
+        "password": room_key,
+        "game_id": GameId::LANDLORD as i32,
+        "session_id": official_session_id,
+        "avatar_url": format!("https://example.com/{name}.png"),
+    });
+    if let Some(rejoin_token) = rejoin_token {
+        data["rejoin_token"] = Value::String(rejoin_token);
+    }
     let dispatch = service
         .handle_common_request(
             session_id,
             &WsRequest {
                 route: Routes::JOIN as i32,
-                data: json!({
-                    "name": name,
-                    "password": room_key,
-                    "game_id": GameId::LANDLORD as i32,
-                    "session_id": official_session_id,
-                    "avatar_url": format!("https://example.com/{name}.png"),
-                }),
+                data,
             },
             GameId::LANDLORD,
             settings_with_options,

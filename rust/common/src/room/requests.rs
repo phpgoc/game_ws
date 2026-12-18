@@ -428,6 +428,14 @@ impl RoomService {
             if let Some(user_id) = user_a {
                 entry.official_user_ids_by_position.insert(pos_b, user_id);
             }
+            let token_a = entry.rejoin_tokens_by_position.remove(&pos_a);
+            let token_b = entry.rejoin_tokens_by_position.remove(&pos_b);
+            if let Some(token) = token_b {
+                entry.rejoin_tokens_by_position.insert(pos_a, token);
+            }
+            if let Some(token) = token_a {
+                entry.rejoin_tokens_by_position.insert(pos_b, token);
+            }
         }
         // Update session positions
         if let Some(s) = self.sessions.get_mut(&sid_a) {

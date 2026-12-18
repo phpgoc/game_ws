@@ -45,6 +45,47 @@ fn join(
     )
 }
 
+fn join_token(dispatch: &Dispatch) -> String {
+    dispatch
+        .messages
+        .iter()
+        .find_map(|message| match &message.payload {
+            OutboundPayload::Response(RequestResponse::WithData(response))
+                if response.route == Routes::JOIN as i32
+                    && response.code as i32 == WsResponseCode::JOINED as i32 =>
+            {
+                response
+                    .data
+                    .get("rejoin_token")?
+                    .as_str()
+                    .map(str::to_owned)
+            }
+            _ => None,
+        })
+        .expect("JOIN response rejoin token")
+}
+
+fn join_with_token(
+    handler: &mut NiangniangHandler,
+    service: &mut RoomService,
+    session: u64,
+    name: &str,
+    token: &str,
+) -> Dispatch {
+    request(
+        handler,
+        service,
+        session,
+        Routes::JOIN as i32,
+        json!({
+            "name": name,
+            "password": "test-room",
+            "game_id": 13,
+            "rejoin_token": token,
+        }),
+    )
+}
+
 #[test]
 fn retired_game_does_not_broadcast_to_a_recreated_room() {
     let mut handler = NiangniangHandler::default();
@@ -174,8 +215,9 @@ fn private_snapshot_survives_reconnect_and_new_hand_uses_new_lifecycle() {
     );
     let old_base = service.room_common_state("test-room").unwrap();
     let old_round = handler.states.lock().unwrap()["test-room"].clone();
+    let token = join_token(&join(&mut handler, &mut service, 2, "p2"));
     service.disconnect(2);
-    let rejoin = join(&mut handler, &mut service, 99, "p2");
+    let rejoin = join_with_token(&mut handler, &mut service, 99, "p2", &token);
     assert!(response(
         &rejoin,
         Routes::JOIN as i32,
@@ -478,8 +520,9 @@ fn six_player_setting_controls_admission_start_and_reconnect() {
         setting,
         WsResponseCode::ERROR_FORMAT,
     ));
+    let token = join_token(&join(&mut handler, &mut service, 6, "p6"));
     service.disconnect(6);
-    let rejoin = join(&mut handler, &mut service, 99, "p6");
+    let rejoin = join_with_token(&mut handler, &mut service, 99, "p6", &token);
     assert!(response(
         &rejoin,
         Routes::JOIN as i32,

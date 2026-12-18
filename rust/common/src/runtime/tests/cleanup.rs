@@ -21,14 +21,19 @@ mod churn;
 
 fn join(service: &mut RoomService, session_id: SessionId, name: &str) {
     service.connect(session_id);
+    let rejoin_token = service.rejoin_token_for_name(ROOM, name);
+    let mut data = serde_json::json!({
+        "name": name, "password": ROOM, "game_id": GameId::LANDLORD as i32,
+    });
+    if let Some(rejoin_token) = rejoin_token {
+        data["rejoin_token"] = serde_json::Value::String(rejoin_token);
+    }
     let dispatch = service
         .handle_common_request(
             session_id,
             &ClientRequest {
                 route: share_type_public::Routes::JOIN as i32,
-                data: serde_json::json!({
-                    "name": name, "password": ROOM, "game_id": GameId::LANDLORD as i32,
-                }),
+                data,
             },
             GameId::LANDLORD,
             || (GameSettings::new(1, 4), HashMap::new()),

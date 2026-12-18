@@ -1861,8 +1861,11 @@ mod tests {
             .cloned()
             .expect("player cards");
 
+        let token = join_response(&join_with_hook(&mut handler, &mut room, 2, "u2"), 2)
+            .rejoin_token
+            .expect("rejoin token");
         room.disconnect(2);
-        let rejoined = join_with_hook(&mut handler, &mut room, 3, "u2");
+        let rejoined = join_with_rejoin_token(&mut handler, &mut room, 3, "u2", &token);
         let response = join_response(&rejoined, 3);
         assert_eq!(response.self_position, 1);
         let snapshot = table_snapshot(&rejoined, 3);
@@ -1900,6 +1903,9 @@ mod tests {
             .or_default()
             .insert(1, TexasHoldEmAutoStrategy::CHECK_CALL);
 
+        let token = join_response(&join_with_hook(&mut handler, &mut room, 2, "u2"), 2)
+            .rejoin_token
+            .expect("rejoin token");
         room.disconnect(2);
         let joined = join_with_hook(&mut handler, &mut room, 3, "spectator");
         assert_eq!(join_response(&joined, 3).self_position, 2);
@@ -1907,7 +1913,7 @@ mod tests {
         assert!(!snapshot.is_participating);
         assert!(snapshot.my_cards.is_empty());
 
-        let rejoined = join_with_hook(&mut handler, &mut room, 4, "u2");
+        let rejoined = join_with_rejoin_token(&mut handler, &mut room, 4, "u2", &token);
         let response = join_response(&rejoined, 4);
         assert_eq!(response.self_position, 1);
         let snapshot = table_snapshot(&rejoined, 4);
@@ -2081,6 +2087,24 @@ mod tests {
         dispatch
     }
 
+    fn join_with_rejoin_token(
+        handler: &mut HoldemGameHandler,
+        room: &mut RoomService,
+        session_id: SessionId,
+        name: &str,
+        token: &str,
+    ) -> Dispatch {
+        let mut request = join_request(name);
+        request.data["rejoin_token"] = serde_json::Value::String(token.to_owned());
+        let mut dispatch = room
+            .handle_common_request(session_id, &request, handler.game_id(), || {
+                handler.build_room_settings()
+            })
+            .expect("common JOIN dispatch");
+        handler.after_common_request(room, session_id, &request, &mut dispatch);
+        dispatch
+    }
+
     fn join_response(dispatch: &Dispatch, session_id: SessionId) -> WsJoinResponse {
         dispatch
             .messages
@@ -2163,6 +2187,7 @@ mod tests {
             route: Routes::JOIN as i32,
             data: serde_json::to_value(WsJoinRequest {
                 request_id: None,
+                rejoin_token: None,
                 name: name.to_string(),
                 password: "room".to_string(),
                 game_id,

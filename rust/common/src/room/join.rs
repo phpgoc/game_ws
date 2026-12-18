@@ -1,6 +1,7 @@
 //! 加入房间、座位恢复与成员快照。
 
 use super::*;
+use subtle::ConstantTimeEq;
 
 impl RoomService {
     pub(super) fn handle_join_request<F>(
@@ -24,6 +25,7 @@ impl RoomService {
         let fields_valid = join_validation::is_valid(&payload);
         let password = payload.password;
         let name = payload.name;
+        let requested_rejoin_token = payload.rejoin_token.clone();
         let request_id = payload.request_id;
         let official_session_id = (!payload.session_id.is_empty()).then_some(payload.session_id);
         let avatar_url = payload.avatar_url;
@@ -34,7 +36,12 @@ impl RoomService {
                 WsResponseCode::WRONG_GAME,
             );
         }
-        if !fields_valid {
+        if !fields_valid
+            || requested_rejoin_token.as_ref().is_some_and(|value| {
+                value.len() != REJOIN_TOKEN_LENGTH
+                    || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        {
             return self.error_response(
                 session_id,
                 Routes::JOIN as i32,
@@ -87,6 +94,7 @@ impl RoomService {
                         WsResponseCode::JOINED,
                         share_type_public::WsJoinResponse {
                             request_id: request_id.clone(),
+                            rejoin_token: entry.rejoin_tokens_by_position.get(&position).cloned(),
                             self_position: position as i32,
                             supports_ai_players: self.ai_players_enabled,
                             active_membership: None,
@@ -108,7 +116,8 @@ impl RoomService {
             );
         }
 
-        if !self.rooms.contains_key(&password) {
+        let created_room = !self.rooms.contains_key(&password);
+        if created_room {
             if self.rooms.len() >= MAX_ROOMS {
                 return self.error_response(
                     session_id,
@@ -145,6 +154,7 @@ impl RoomService {
                     membership_checked_positions: HashSet::new(),
                     official_user_ids_by_position: HashMap::new(),
                     claims: HashMap::new(),
+                    rejoin_tokens_by_position: HashMap::new(),
                 },
             );
         } else if self
@@ -213,7 +223,26 @@ impl RoomService {
                     WsResponseCode::NO_PERMISSION,
                 );
             }
-
+            let token_matches = self.rooms.get(&password).is_some_and(|entry| {
+                entry
+                    .rejoin_tokens_by_position
+                    .get(&position)
+                    .zip(requested_rejoin_token.as_ref())
+                    .is_some_and(|(expected, provided)| {
+                        bool::from(expected.as_bytes().ct_eq(provided.as_bytes()))
+                    })
+            });
+            if previous_user_id.is_none() && !token_matches {
+                tracing::warn!(
+                    position,
+                    "rejected self-hosted room rejoin without a valid token"
+                );
+                return self.error_response(
+                    session_id,
+                    Routes::JOIN as i32,
+                    WsResponseCode::NO_PERMISSION,
+                );
+            }
             {
                 let entry = self.rooms.get_mut(&password).unwrap();
                 entry.state.add_player(position, session_id, &name);
@@ -280,6 +309,7 @@ impl RoomService {
                 WsResponseCode::JOINED,
                 share_type_public::WsJoinResponse {
                     request_id: request_id.clone(),
+                    rejoin_token: entry.rejoin_tokens_by_position.get(&position).cloned(),
                     self_position: position as i32,
                     supports_ai_players: self.ai_players_enabled,
                     active_membership: None,
@@ -343,7 +373,28 @@ impl RoomService {
                 WsResponseCode::NO_PERMISSION,
             );
         }
-        // — 离开旧房间 —
+
+        // — 加入 —
+        let name_for_event = name.clone();
+        let rejoin_token = match requested_rejoin_token {
+            Some(token) => token,
+            None => match new_rejoin_token() {
+                Ok(token) => token,
+                Err(error) => {
+                    tracing::error!(error = %error, "failed to generate room rejoin token");
+                    if created_room {
+                        self.rooms.remove(&password);
+                    }
+                    return self.error_response(
+                        session_id,
+                        Routes::JOIN as i32,
+                        WsResponseCode::NO_PERMISSION,
+                    );
+                }
+            },
+        };
+
+        // Only leave the current room after the destination seat and its credentials are ready.
         let old_room = self
             .sessions
             .get(&session_id)
@@ -354,8 +405,6 @@ impl RoomService {
             self.sessions.insert(session_id, tmp);
         }
 
-        // — 加入 —
-        let name_for_event = name.clone();
         {
             let entry = self.rooms.get_mut(&password).unwrap();
             if entry.state.is_disconnected(position) {
@@ -368,6 +417,7 @@ impl RoomService {
                     entry.claims.remove(user);
                 }
                 entry.membership_checked_positions.remove(&position);
+                entry.rejoin_tokens_by_position.remove(&position);
             }
             entry.state.add_player(position, session_id, &name);
             entry.state.set_avatar(position, &avatar_url);
@@ -378,6 +428,9 @@ impl RoomService {
             } else {
                 entry.official_user_ids_by_position.remove(&position);
             }
+            entry
+                .rejoin_tokens_by_position
+                .insert(position, rejoin_token.clone());
         }
 
         {
@@ -430,6 +483,7 @@ impl RoomService {
                 WsResponseCode::JOINED,
                 share_type_public::WsJoinResponse {
                     request_id: request_id.clone(),
+                    rejoin_token: Some(rejoin_token),
                     self_position: position as i32,
                     supports_ai_players: self.ai_players_enabled,
                     active_membership: None,

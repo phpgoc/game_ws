@@ -600,6 +600,10 @@ async fn runtime_keeps_a_room_for_rejoin_after_the_last_client_disconnects() {
     let response: serde_json::Value = serde_json::from_str(&response).expect("join response json");
     assert_eq!(response["route"], Routes::JOIN as i32);
     assert_eq!(stats.room_count().await, 1);
+    let rejoin_token = response["data"]["rejoin_token"]
+        .as_str()
+        .expect("JOIN returns a rejoin token")
+        .to_owned();
 
     client.close(None).await.expect("close client");
     wait_for_client_count(&stats, 0).await;
@@ -616,6 +620,7 @@ async fn runtime_keeps_a_room_for_rejoin_after_the_last_client_disconnects() {
                     "name": "runtime owner",
                     "password": "runtime-room",
                     "game_id": GameId::LANDLORD as i32,
+                    "rejoin_token": rejoin_token,
                 }
             })
             .to_string()

@@ -832,10 +832,15 @@ mod tests {
     use share_type_public::{WsJoinRequest, games::tractor::WsTractorTableSnapshotEvent};
 
     fn join_request(name: &str) -> ClientRequest {
+        join_request_with_token(name, None)
+    }
+
+    fn join_request_with_token(name: &str, rejoin_token: Option<&str>) -> ClientRequest {
         ClientRequest {
             route: Routes::JOIN as i32,
             data: serde_json::to_value(WsJoinRequest {
                 request_id: None,
+                rejoin_token: rejoin_token.map(str::to_owned),
                 name: name.to_string(),
                 password: "room".to_string(),
                 game_id: GameId::TRACTOR,
@@ -852,7 +857,17 @@ mod tests {
         session_id: SessionId,
         name: &str,
     ) -> Dispatch {
-        let request = join_request(name);
+        join_with_hook_and_token(handler, room, session_id, name, None)
+    }
+
+    fn join_with_hook_and_token(
+        handler: &mut TractorGameHandler,
+        room: &mut RoomService,
+        session_id: SessionId,
+        name: &str,
+        rejoin_token: Option<&str>,
+    ) -> Dispatch {
+        let request = join_request_with_token(name, rejoin_token);
         let mut dispatch = room
             .handle_common_request(session_id, &request, handler.game_id(), || {
                 handler.build_room_settings()
@@ -860,6 +875,33 @@ mod tests {
             .expect("common JOIN dispatch");
         handler.after_common_request(room, session_id, &request, &mut dispatch);
         dispatch
+    }
+
+    fn rejoin_token(dispatch: &Dispatch, session_id: SessionId) -> String {
+        dispatch
+            .messages
+            .iter()
+            .find_map(|message| {
+                if message.recipient != session_id {
+                    return None;
+                }
+                let OutboundPayload::Response(RequestResponse::WithData(response)) =
+                    &message.payload
+                else {
+                    return None;
+                };
+                (response.route == Routes::JOIN as i32
+                    && response.code as i32 == WsResponseCode::JOINED as i32)
+                    .then(|| {
+                        response
+                            .data
+                            .get("rejoin_token")
+                            .and_then(serde_json::Value::as_str)
+                            .expect("successful JOIN returns rejoin token")
+                            .to_owned()
+                    })
+            })
+            .expect("successful JOIN response")
     }
 
     fn private_hand(dispatch: &Dispatch, session_id: SessionId) -> WsTractorHandEvent {
@@ -900,13 +942,17 @@ mod tests {
     fn disconnected_player_can_rejoin_but_its_hand_is_not_reassigned_during_play() {
         let mut handler = TractorGameHandler::default();
         let mut room = RoomService::default();
+        let mut issued_token = None;
         for session_id in 1..=4 {
-            join_with_hook(
+            let joined = join_with_hook(
                 &mut handler,
                 &mut room,
                 session_id,
                 &format!("u{session_id}"),
             );
+            if session_id == 2 {
+                issued_token = Some(rejoin_token(&joined, session_id));
+            }
         }
         handler.handle_start(&mut room, 1);
         let state = handler.state("room").expect("tractor state");
@@ -923,7 +969,29 @@ mod tests {
         }
 
         room.disconnect(2);
-        let rejoined = join_with_hook(&mut handler, &mut room, 5, "u2");
+        let forged_token = "00".repeat(32);
+        let forged_rejoin =
+            join_with_hook_and_token(&mut handler, &mut room, 5, "u2", Some(&forged_token));
+        assert_eq!(room.session_position(5), None);
+        assert!(forged_rejoin.messages.iter().any(|message| matches!(
+            &message.payload,
+            OutboundPayload::Response(RequestResponse::WithoutData(response))
+                if response.route == Routes::JOIN as i32
+                    && response.code as i32 == WsResponseCode::NO_PERMISSION as i32
+        )));
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .base
+                .lock()
+                .unwrap()
+                .is_disconnected(1)
+        );
+        let rejoined =
+            join_with_hook_and_token(&mut handler, &mut room, 5, "u2", issued_token.as_deref());
+        let retained_token = rejoin_token(&rejoined, 5);
+        assert_eq!(Some(retained_token.as_str()), issued_token.as_deref());
 
         assert_eq!(room.session_position(5), Some(1));
         assert_eq!(private_hand(&rejoined, 5).cards, expected_hand);
@@ -939,9 +1007,38 @@ mod tests {
         }
 
         room.disconnect(5);
-        let replaced = join_with_hook(&mut handler, &mut room, 6, "replacement");
+        let replay_rejoin =
+            join_with_hook_and_token(&mut handler, &mut room, 6, "u2", issued_token.as_deref());
+        assert_eq!(room.session_position(6), Some(1));
+        assert_eq!(private_hand(&replay_rejoin, 6).cards, expected_hand);
+        let current_token = rejoin_token(&replay_rejoin, 6);
+        assert_eq!(Some(current_token.as_str()), issued_token.as_deref());
+        room.disconnect(6);
 
-        assert_eq!(room.session_position(6), None);
+        let forged_token = "00".repeat(32);
+        let forged_replay =
+            join_with_hook_and_token(&mut handler, &mut room, 8, "u2", Some(&forged_token));
+        assert_eq!(room.session_position(8), None);
+        assert!(forged_replay.messages.iter().any(|message| matches!(
+            &message.payload,
+            OutboundPayload::Response(RequestResponse::WithoutData(response))
+                if response.route == Routes::JOIN as i32
+                    && response.code as i32 == WsResponseCode::NO_PERMISSION as i32
+        )));
+        assert_eq!(state.lock().unwrap().hands[&1], expected_hand);
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .base
+                .lock()
+                .unwrap()
+                .is_disconnected(1)
+        );
+
+        let replaced = join_with_hook(&mut handler, &mut room, 9, "replacement");
+
+        assert_eq!(room.session_position(9), None);
         assert!(replaced.messages.iter().any(|message| matches!(
             &message.payload,
             OutboundPayload::Response(RequestResponse::WithoutData(response))
@@ -959,9 +1056,11 @@ mod tests {
                 .unwrap()
                 .is_disconnected(1)
         );
-        let returned = join_with_hook(&mut handler, &mut room, 6, "u2");
-        assert_eq!(room.session_position(6), Some(1));
-        assert_eq!(private_hand(&returned, 6).cards, expected_hand);
+        let returned =
+            join_with_hook_and_token(&mut handler, &mut room, 9, "u2", Some(&current_token));
+        let settlement_token = rejoin_token(&returned, 9);
+        assert_eq!(room.session_position(9), Some(1));
+        assert_eq!(private_hand(&returned, 9).cards, expected_hand);
         assert!(
             room.room_members("room")
                 .iter()
@@ -969,8 +1068,9 @@ mod tests {
         );
 
         state.lock().unwrap().phase = share_type_public::TractorPhase::Settlement;
-        room.disconnect(6);
-        let settlement_rejoin = join_with_hook(&mut handler, &mut room, 7, "u2");
+        room.disconnect(9);
+        let settlement_rejoin =
+            join_with_hook_and_token(&mut handler, &mut room, 7, "u2", Some(&settlement_token));
         assert!(settlement_rejoin.messages.iter().any(|message| {
             message.recipient == 7
                 && matches!(
@@ -978,6 +1078,11 @@ mod tests {
                     OutboundPayload::Event(event) if event.code == WsCode::GAME_OVER as i32
                 )
         }));
+        assert_eq!(private_hand(&settlement_rejoin, 7).cards, expected_hand);
+        assert_eq!(
+            table_snapshot(&settlement_rejoin, 7).phase,
+            share_type_public::TractorPhase::Settlement
+        );
     }
 
     #[test]

@@ -262,6 +262,7 @@ impl RoomService {
 
         if let Some(entry) = self.rooms.get_mut(&room_key) {
             entry.state.remove_player(position);
+            entry.rejoin_tokens_by_position.remove(&position);
         }
         self.broadcast(
             &room_key,

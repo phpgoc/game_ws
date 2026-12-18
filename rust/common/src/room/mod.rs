@@ -16,14 +16,16 @@ mod model;
 mod requests;
 mod shutdown;
 
-use crate::callback;
-
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
 
+use crate::callback;
+
 use crate::official::{OfficialMatchHandle, OfficialMatchInfo, OfficialPlayerSession};
+use anyhow::Context;
+use rand::TryRngCore;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use share_type_public::{
@@ -56,6 +58,7 @@ const MAX_ROOM_KEY_BYTES: usize = 128;
 const MAX_PLAYER_NAME_BYTES: usize = 64;
 const MAX_AVATAR_URL_BYTES: usize = 1_024;
 const MAX_OFFICIAL_SESSION_ID_BYTES: usize = 512;
+const REJOIN_TOKEN_LENGTH: usize = 64;
 const MAX_CHAT_MESSAGE_BYTES: usize = 4 * 1024;
 
 /// 一个房间，由 password（room_key）标识。
@@ -78,6 +81,7 @@ struct RoomEntry {
     membership_checked_positions: HashSet<usize>,
     official_user_ids_by_position: HashMap<usize, i32>,
     claims: HashMap<i32, Arc<crate::runtime::UserRoomClaimReservation>>,
+    rejoin_tokens_by_position: HashMap<usize, String>,
 }
 
 impl Drop for RoomEntry {
@@ -120,6 +124,21 @@ struct SessionState {
 
 fn config_value(configs: &HashMap<String, i32>, key: &str, default: i32) -> i32 {
     configs.get(key).copied().unwrap_or(default)
+}
+
+fn new_rejoin_token() -> anyhow::Result<String> {
+    let mut bytes = [0; 32];
+    rand::rng()
+        .try_fill_bytes(&mut bytes)
+        .context("failed to generate room rejoin token")?;
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        token.push(HEX[(byte >> 4) as usize] as char);
+        token.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(token)
 }
 
 impl std::fmt::Debug for RoomEntry {
@@ -1021,7 +1040,6 @@ impl RoomService {
                 .filter(|id| **id > 0)
             else {
                 tracing::warn!(
-                    room_key,
                     position,
                     "official match participant has no authorized user ID"
                 );
@@ -1133,6 +1151,16 @@ impl RoomService {
             .get(room_key)
             .map(|entry| entry.official_user_ids_by_position.clone())
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rejoin_token_for_name(&self, room_key: &str, name: &str) -> Option<String> {
+        let entry = self.rooms.get(room_key)?;
+        let players = entry.state.players();
+        let (position, _) = players
+            .iter()
+            .find(|(_, (_, player_name))| player_name == name)?;
+        entry.rejoin_tokens_by_position.get(position).cloned()
     }
 
     /// 返回房间中指定座位绑定的官方用户 ID。

@@ -35,6 +35,9 @@ pub struct WsJoinRequest {
     /// 请求关联标识；旧客户端可省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// 断线重连凭据；客户端可在首次 JOIN 前生成，旧客户端省略时由服务端生成。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejoin_token: Option<String>,
     pub name: String,
     pub password: String,
     pub game_id: GameId,
@@ -53,6 +56,9 @@ pub struct WsJoinResponse {
     /// 回显 JOIN 请求关联标识；旧服务端响应可省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// 绑定当前座位和房间生命周期的断线重连凭据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejoin_token: Option<String>,
     pub self_position: i32,
     /// 当前 WS Server 是否支持服务端 AI 玩家。
     #[serde(default)]

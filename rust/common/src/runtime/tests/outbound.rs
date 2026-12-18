@@ -226,16 +226,23 @@ async fn cancelling_stalled_writer_drops_sink_and_closes_its_queue() {
 async fn write_timeout_cleans_session_and_keeps_listener_available_for_rejoin() {
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-    async fn join(client: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) {
+    async fn join(
+        client: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+        rejoin_token: Option<&str>,
+    ) -> String {
         let route = share_type_public::Routes::JOIN as i32;
+        let mut data = serde_json::json!({
+            "name": "owner", "password": "write-timeout-room",
+            "game_id": GameId::LANDLORD as i32,
+        });
+        if let Some(rejoin_token) = rejoin_token {
+            data["rejoin_token"] = Value::String(rejoin_token.to_owned());
+        }
         client
             .send(Message::Text(
                 serde_json::json!({
                     "route": route,
-                    "data": {
-                        "name": "owner", "password": "write-timeout-room",
-                        "game_id": GameId::LANDLORD as i32,
-                    },
+                    "data": data,
                 })
                 .to_string()
                 .into(),
@@ -248,13 +255,16 @@ async fn write_timeout_cleans_session_and_keeps_listener_available_for_rejoin() 
                     let response: Value = serde_json::from_str(&text).unwrap();
                     if response["route"] == route {
                         assert_eq!(response["code"], WsResponseCode::JOINED as i32);
-                        break;
+                        return response["data"]["rejoin_token"]
+                            .as_str()
+                            .expect("rejoin token")
+                            .to_owned();
                     }
                 }
             }
         })
         .await
-        .expect("JOIN response arrives");
+        .expect("JOIN response arrives")
     }
 
     let (stop, signal) = runtime_stop_channel();
@@ -276,7 +286,7 @@ async fn write_timeout_cleans_session_and_keeps_listener_available_for_rejoin() 
             .unwrap();
     let url = format!("ws://{}", stats.listen_addr());
     let (mut slow, _) = connect_async(&url).await.unwrap();
-    join(&mut slow).await;
+    let rejoin_token = join(&mut slow, None).await;
     let sender = stats.senders.lock().await.values().next().unwrap().clone();
     // Keep the client alive without polling reads. A single frame fills TCP
     // buffers while staying below the outbound queue's message count limit.
@@ -305,7 +315,7 @@ async fn write_timeout_cleans_session_and_keeps_listener_available_for_rejoin() 
         Err(SessionSendError::Closed)
     );
     let (mut replacement, _) = connect_async(&url).await.unwrap();
-    join(&mut replacement).await;
+    join(&mut replacement, Some(&rejoin_token)).await;
     assert_eq!(stats.client_count().await, 1);
     assert_eq!(stats.room_count().await, 1);
     stop.stop();
@@ -323,16 +333,24 @@ async fn write_timeout_cleans_session_and_keeps_listener_available_for_rejoin() 
 async fn oversized_payload_disconnects_only_its_session_before_frame_count_limit() {
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-    async fn join(client: &mut WebSocketStream<MaybeTlsStream<TcpStream>>, name: &str) {
+    async fn join(
+        client: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+        name: &str,
+        rejoin_token: Option<&str>,
+    ) -> String {
         let route = share_type_public::Routes::JOIN as i32;
+        let mut data = serde_json::json!({
+            "name": name, "password": "byte-overflow-room",
+            "game_id": GameId::LANDLORD as i32,
+        });
+        if let Some(rejoin_token) = rejoin_token {
+            data["rejoin_token"] = Value::String(rejoin_token.to_owned());
+        }
         client
             .send(Message::Text(
                 serde_json::json!({
                     "route": route,
-                    "data": {
-                        "name": name, "password": "byte-overflow-room",
-                        "game_id": GameId::LANDLORD as i32,
-                    },
+                    "data": data,
                 })
                 .to_string()
                 .into(),
@@ -345,13 +363,16 @@ async fn oversized_payload_disconnects_only_its_session_before_frame_count_limit
                     let response: Value = serde_json::from_str(&text).unwrap();
                     if response["route"] == route {
                         assert_eq!(response["code"], WsResponseCode::JOINED as i32);
-                        break;
+                        return response["data"]["rejoin_token"]
+                            .as_str()
+                            .expect("rejoin token")
+                            .to_owned();
                     }
                 }
             }
         })
         .await
-        .expect("JOIN response arrives");
+        .expect("JOIN response arrives")
     }
 
     let (stop, signal) = runtime_stop_channel();
@@ -373,7 +394,7 @@ async fn oversized_payload_disconnects_only_its_session_before_frame_count_limit
             .unwrap();
     let url = format!("ws://{}", stats.listen_addr());
     let (mut first, _) = connect_async(&url).await.unwrap();
-    join(&mut first, "owner").await;
+    let rejoin_token = join(&mut first, "owner", None).await;
     tokio::time::timeout(Duration::from_secs(1), async {
         while stats.client_count().await != 1 {
             tokio::task::yield_now().await;
@@ -383,7 +404,7 @@ async fn oversized_payload_disconnects_only_its_session_before_frame_count_limit
     .unwrap();
     let sender = stats.senders.lock().await.values().next().unwrap().clone();
     let (mut healthy, _) = connect_async(&url).await.unwrap();
-    join(&mut healthy, "peer").await;
+    join(&mut healthy, "peer", None).await;
     tokio::time::timeout(Duration::from_secs(1), async {
         while stats.client_count().await != 2 {
             tokio::task::yield_now().await;
@@ -424,7 +445,7 @@ async fn oversized_payload_disconnects_only_its_session_before_frame_count_limit
         Err(SessionSendError::Closed)
     );
     let (mut replacement, _) = connect_async(&url).await.unwrap();
-    join(&mut replacement, "owner").await;
+    join(&mut replacement, "owner", Some(&rejoin_token)).await;
     assert_eq!(stats.client_count().await, 2);
     assert_eq!(stats.room_count().await, 1);
     stop.stop();

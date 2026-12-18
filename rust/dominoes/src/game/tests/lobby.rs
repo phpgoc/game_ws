@@ -45,6 +45,22 @@ fn assert_response(dispatch: &Dispatch, route: Routes, code: WsResponseCode) {
     );
 }
 
+fn rejoin_token(dispatch: &Dispatch) -> String {
+    dispatch
+        .messages
+        .iter()
+        .find_map(|message| match &message.payload {
+            OutboundPayload::Response(RequestResponse::WithData(reply))
+                if reply.route == Routes::JOIN as i32
+                    && reply.code as i32 == WsResponseCode::JOINED as i32 =>
+            {
+                reply.data.get("rejoin_token")?.as_str().map(str::to_owned)
+            }
+            _ => None,
+        })
+        .expect("JOIN response rejoin token")
+}
+
 fn join(handler: &mut DominoesGameHandler, rooms: &mut RoomService, session: u64) -> Dispatch {
     rooms.connect(session);
     let dispatch = request(
@@ -152,6 +168,7 @@ fn final_result_survives_rejoin_and_settings_until_the_roster_changes() {
 fn reconnecting_with_a_new_session_preserves_the_completed_match() {
     let (mut handler, mut rooms) = finished_room();
     let previous = handler.state_for_room(&rooms, ROOM).unwrap();
+    let token = rejoin_token(&join(&mut handler, &mut rooms, 2));
     rooms.disconnect(2);
     rooms.connect(22);
     let game_id = handler.game_id() as i32;
@@ -163,6 +180,7 @@ fn reconnecting_with_a_new_session_preserves_the_completed_match() {
         json!({
             "name": "P2", "password": ROOM, "game_id": game_id,
             "session_id": "lobby-test-22",
+            "rejoin_token": token,
         }),
     );
     assert_response(&dispatch, Routes::JOIN, WsResponseCode::JOINED);
