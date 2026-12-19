@@ -223,6 +223,10 @@ async fn cancelling_stalled_writer_drops_sink_and_closes_its_queue() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    windows,
+    ignore = "Windows may accept the single 4 MiB frame into the TCP receive buffer"
+)]
 async fn write_timeout_cleans_session_and_keeps_listener_available_for_rejoin() {
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
