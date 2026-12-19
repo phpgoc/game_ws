@@ -12,6 +12,15 @@ pub(super) struct Claims {
 struct Away {
     connection: SessionId,
     reservation: Arc<Reservation>,
+    expiration_task: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for Away {
+    fn drop(&mut self) {
+        if let Some(task) = self.expiration_task.take() {
+            task.abort();
+        }
+    }
 }
 
 pub(super) struct Reservation {
@@ -86,7 +95,26 @@ impl Claims {
         if seats.iter().all(Option::is_none) {
             self.away.remove(key);
         }
-        Some(removed.reservation)
+        Some(Arc::clone(&removed.reservation))
+    }
+
+    fn expire_away(
+        &mut self,
+        key: &RoomKey,
+        position: usize,
+        connection: SessionId,
+    ) -> Option<Arc<Reservation>> {
+        let seats = self.away.get_mut(key)?;
+        if seats[position].as_ref()?.connection != connection {
+            return None;
+        }
+        let mut removed = seats[position].take()?;
+        let empty = seats.iter().all(Option::is_none);
+        if empty {
+            self.away.remove(key);
+        }
+        removed.expiration_task.take();
+        Some(Arc::clone(&removed.reservation))
     }
 
     pub(super) fn attach(
@@ -113,29 +141,32 @@ impl Claims {
         self.away.entry(key.clone()).or_default()[position] = Some(Away {
             connection: session,
             reservation,
+            expiration_task: None,
         });
         let state = Arc::downgrade(state);
+        let timer_key = key.clone();
         let deadline = tokio::time::Instant::now() + ROOM_RECONNECT_GRACE;
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             tokio::time::sleep_until(deadline).await;
             let Some(state) = state.upgrade() else { return };
             let expired = {
                 let mut state = state.lock().await;
-                let claims = &mut state.claims;
-                let connection = claims
-                    .away
-                    .get(&key)
-                    .and_then(|seats| seats[position].as_ref())
-                    .map(|away| away.connection);
-                if connection != Some(session) {
-                    return;
-                }
-                claims.remove_away(&key, position)
+                state.claims.expire_away(&timer_key, position, session)
             };
             if let Some(expired) = expired {
                 release(expired).await;
             }
         });
+        if let Some(away) = self
+            .away
+            .get_mut(&key)
+            .and_then(|seats| seats[position].as_mut())
+            .filter(|away| away.connection == session)
+        {
+            away.expiration_task = Some(task.abort_handle());
+        } else {
+            task.abort();
+        }
     }
 
     pub(super) fn take(&mut self, session: SessionId) -> Option<Arc<Reservation>> {
@@ -148,12 +179,16 @@ impl Claims {
             .into_values()
             .flatten()
             .flatten()
-            .map(|away| away.reservation);
+            .map(|away| Arc::clone(&away.reservation));
         for reservation in self.active.into_values().chain(disconnected) {
             release(reservation).await;
         }
     }
 }
+
+#[cfg(test)]
+#[path = "official_room/tests.rs"]
+mod tests;
 
 pub(super) async fn authorize(
     state: &Arc<Mutex<SignalingState>>,
