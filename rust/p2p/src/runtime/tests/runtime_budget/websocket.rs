@@ -3,7 +3,13 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::{net::TcpStream, sync::Notify};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    },
+};
 
 use super::super::MAX_RUNTIME_BYTES;
 use crate::runtime::*;
@@ -239,4 +245,146 @@ async fn outbound_runtime_overflow_releases_the_peer_seat_and_keeps_the_other_pe
     finish(stop, &stats, task).await;
     assert_eq!(budgets.inbound.available_permits(), MAX_RUNTIME_BYTES);
     assert_eq!(budgets.outbound.available_permits(), MAX_RUNTIME_BYTES);
+}
+
+#[tokio::test]
+async fn incomplete_websocket_message_holds_transport_budget_until_disconnect() {
+    let (stop, stats, url, task) = start(P2pRuntimeOptions::default()).await;
+    let budgets = Arc::clone(&stats.state.lock().await.queue_budgets);
+    let mut client = connect_async(&url).await.unwrap().0;
+    let mut fragment = b"{\"route\":5902,\"data\":{\"padding\":\"".to_vec();
+    fragment.extend(vec![b'x'; 512 * 1024]);
+
+    client
+        .send(Message::Frame(Frame::message(
+            fragment,
+            OpCode::Data(Data::Text),
+            false,
+        )))
+        .await
+        .unwrap();
+
+    client.send(Message::Ping(vec![1].into())).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while budgets.inbound_transport.available_permits() > MAX_RUNTIME_BYTES - 256 * 1024 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("incomplete message bytes must be charged before a full WebSocket message arrives");
+
+    client
+        .send(Message::Frame(Frame::message(
+            b"\"}}".to_vec(),
+            OpCode::Data(Data::Continue),
+            true,
+        )))
+        .await
+        .unwrap();
+    let response = receive(&mut client, |value| value["route"] == 5902).await;
+    assert_eq!(response["code"], WsResponseCode::NOT_IN_RANGE as i32);
+    budget_is(&budgets.inbound_transport, MAX_RUNTIME_BYTES).await;
+
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while budgets.inbound_transport.available_permits() != MAX_RUNTIME_BYTES
+            || stats.client_count() != 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("disconnect must release in-flight transport memory budget");
+
+    finish(stop, &stats, task).await;
+    assert_eq!(budgets.inbound.available_permits(), MAX_RUNTIME_BYTES);
+    assert_eq!(
+        budgets.inbound_transport.available_permits(),
+        MAX_RUNTIME_BYTES
+    );
+}
+
+#[tokio::test]
+async fn independent_control_frames_do_not_accumulate_transport_budget() {
+    let (stop, stats, url, task) = start(P2pRuntimeOptions::default()).await;
+    let budgets = Arc::clone(&stats.state.lock().await.queue_budgets);
+    let mut client = connect_async(&url).await.unwrap().0;
+
+    for sequence in 0..20_u8 {
+        client
+            .send(Message::Ping(vec![sequence].into()))
+            .await
+            .unwrap();
+        client
+            .send(Message::Text(
+                json!({"route": 5902, "data": {}}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let response = receive(&mut client, |value| value["route"] == 5902).await;
+        assert_eq!(response["code"], WsResponseCode::NOT_IN_RANGE as i32);
+        budget_is(&budgets.inbound_transport, MAX_RUNTIME_BYTES).await;
+    }
+    assert!(
+        budgets.inbound_transport.available_permits() > MAX_RUNTIME_BYTES - 4096,
+        "control frames without data must not retain the shared read budget"
+    );
+
+    drop(client);
+    finish(stop, &stats, task).await;
+    assert_eq!(
+        budgets.inbound_transport.available_permits(),
+        MAX_RUNTIME_BYTES
+    );
+}
+
+#[tokio::test]
+async fn concurrent_incomplete_messages_share_the_transport_budget() {
+    const AVAILABLE: usize = 64 * 1024;
+    let (stop, stats, url, task) = start(P2pRuntimeOptions::default()).await;
+    let budgets = Arc::clone(&stats.state.lock().await.queue_budgets);
+    let mut clients = Vec::new();
+
+    for _ in 0..2 {
+        let (client, _) = connect_async(&url).await.unwrap();
+        clients.push(client);
+    }
+    let reserved = Arc::clone(&budgets.inbound_transport)
+        .try_acquire_many_owned((MAX_RUNTIME_BYTES - AVAILABLE) as u32)
+        .unwrap();
+
+    for client in &mut clients {
+        client
+            .send(Message::Frame(Frame::message(
+                vec![b'x'; 512 * 1024],
+                OpCode::Data(Data::Text),
+                false,
+            )))
+            .await
+            .unwrap();
+    }
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while budgets.inbound_transport.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all connections must stop reading at the shared transport limit");
+
+    drop(clients);
+    drop(reserved);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while budgets.inbound_transport.available_permits() != MAX_RUNTIME_BYTES
+            || stats.client_count() != 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("blocked readers must recover and release permits after capacity returns");
+
+    finish(stop, &stats, task).await;
+    assert_eq!(budgets.inbound.available_permits(), MAX_RUNTIME_BYTES);
 }

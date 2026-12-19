@@ -7,6 +7,7 @@ const MAX_RUNTIME_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) struct RuntimeBudgets {
     pub(super) inbound: Arc<Semaphore>,
+    pub(super) inbound_transport: Arc<Semaphore>,
     pub(super) outbound: Arc<Semaphore>,
 }
 
@@ -14,6 +15,7 @@ impl Default for RuntimeBudgets {
     fn default() -> Self {
         Self {
             inbound: Arc::new(Semaphore::new(MAX_RUNTIME_BYTES)),
+            inbound_transport: Arc::new(Semaphore::new(MAX_RUNTIME_BYTES)),
             outbound: Arc::new(Semaphore::new(MAX_RUNTIME_BYTES)),
         }
     }
@@ -43,6 +45,7 @@ pub(super) struct QueuedMessage {
 pub(super) struct BytePermit {
     _connection: OwnedSemaphorePermit,
     _runtime: Option<OwnedSemaphorePermit>,
+    _transport: Vec<OwnedSemaphorePermit>,
 }
 
 impl Sender {
@@ -70,6 +73,14 @@ impl Sender {
     }
 
     pub(super) fn send(&self, message: Message) -> Result<(), SendError> {
+        self.send_with_transport_budget(message, Vec::new())
+    }
+
+    pub(super) fn send_with_transport_budget(
+        &self,
+        message: Message,
+        transport_budget: Vec<OwnedSemaphorePermit>,
+    ) -> Result<(), SendError> {
         if *self.disconnect.borrow() {
             return Err(SendError::Closed);
         }
@@ -94,6 +105,7 @@ impl Sender {
                 _budget: BytePermit {
                     _connection: budget,
                     _runtime: runtime_budget,
+                    _transport: transport_budget,
                 },
             })
             .map_err(|error| {

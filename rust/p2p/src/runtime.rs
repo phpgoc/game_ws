@@ -39,6 +39,7 @@ use tokio::sync::mpsc;
 
 mod accept_retry;
 mod authorization;
+mod budgeted_io;
 mod connection_tasks;
 mod diagnostics;
 mod dispatch;
@@ -459,6 +460,9 @@ async fn handle_connection(
     let mut websocket_config = WebSocketConfig::default();
     websocket_config.max_message_size = Some(MAX_SIGNALING_MESSAGE_BYTES);
     websocket_config.max_frame_size = Some(MAX_SIGNALING_MESSAGE_BYTES);
+    websocket_config.read_buffer_size = budgeted_io::READ_CHUNK_BYTES;
+    let (stream, read_budget) =
+        budgeted_io::BudgetedIo::new(stream, Arc::clone(&queue_budgets.inbound_transport));
     let socket = tokio::select! {
         biased;
         _ = wait_for_stop(&mut stop_signal) => return Ok(()),
@@ -484,6 +488,7 @@ async fn handle_connection(
     let writer_disconnect = disconnect.clone();
     let reader_disconnect = disconnect.clone();
     let heartbeat_disconnect = disconnect.clone();
+    let reader_read_budget = read_budget.clone();
     let (incoming_tx, mut incoming) =
         message_channel(INBOUND_QUEUE_CAPACITY, MAX_INBOUND_BYTES, disconnect);
     let incoming_tx = incoming_tx.with_runtime_budget(Arc::clone(&queue_budgets.inbound));
@@ -522,7 +527,10 @@ async fn handle_connection(
                     Message::Ping(_) | Message::Pong(_) => continue,
                     _ => {}
                 }
-                if incoming_tx.send(frame).is_err() {
+                if incoming_tx
+                    .send_with_transport_budget(frame, reader_read_budget.take())
+                    .is_err()
+                {
                     tracing::warn!(
                         target: "lan_game_security", session_id,
                         "p2p inbound request queue unavailable"
@@ -530,6 +538,7 @@ async fn handle_connection(
                     break;
                 }
             }
+            reader_read_budget.clear();
         },
         reader_disconnect,
     );
