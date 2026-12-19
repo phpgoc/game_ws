@@ -23,6 +23,7 @@ tractor = { path = "../tractor" }
 upgrade = { path = "../upgrade" }
 who_is_landlord = { path = "../who_is_landlord" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+runtime_common = { path = "../../../runtime_common" }
 ws_common = { path = "../common" }
 
 [dev-dependencies]
