@@ -31,10 +31,9 @@ fn connection_error_kind(error: &anyhow::Error) -> &'static str {
     }
 }
 
-#[cfg(feature = "official")]
 pub(super) fn read_failed(session_id: u64, peer: SocketAddr, error: &WebSocketError) {
     let transport_error = websocket_error_kind(error);
-    tracing::debug!(
+    tracing::warn!(
         session_id,
         peer = %peer,
         transport_error,
@@ -44,15 +43,12 @@ pub(super) fn read_failed(session_id: u64, peer: SocketAddr, error: &WebSocketEr
 
 pub(super) fn connection_failed(session_id: u64, peer: SocketAddr, error: &anyhow::Error) {
     let transport_error = connection_error_kind(error);
-    #[cfg(feature = "official")]
-    tracing::debug!(
+    tracing::warn!(
         session_id,
         peer = %peer,
         transport_error,
         "p2p connection ended with transport error"
     );
-    #[cfg(not(feature = "official"))]
-    eprintln!("p2p session {session_id} connection from {peer} failed ({transport_error})");
 }
 
 #[cfg(test)]

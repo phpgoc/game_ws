@@ -129,7 +129,6 @@ impl RequestDiagnostics {
 }
 
 fn report(counts: FailureCounts) {
-    #[cfg(feature = "official")]
     tracing::warn!(
         target: "lan_game_transport",
         timeouts = counts.timeouts,
@@ -139,16 +138,6 @@ fn report(counts: FailureCounts) {
         request_quota_rejections = counts.request_quota_rejections,
         udp_receive_resets = counts.udp_receive_resets,
         "embedded TURN request failures"
-    );
-    #[cfg(not(feature = "official"))]
-    eprintln!(
-        "embedded TURN request failures: timeouts={}, io_failures={}, write_failures={}, relay_capacity_failures={}, request_quota_rejections={}, udp_receive_resets={}",
-        counts.timeouts,
-        counts.io_failures,
-        counts.write_failures,
-        counts.relay_capacity_failures,
-        counts.request_quota_rejections,
-        counts.udp_receive_resets
     );
 }
 

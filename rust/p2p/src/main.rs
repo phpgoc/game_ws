@@ -3,6 +3,9 @@ use std::process;
 use p2p::server::{P2pServerListener, P2pShutdownSignal};
 use tokio::sync::watch;
 
+#[cfg(not(feature = "official"))]
+mod logging;
+
 #[tokio::main]
 async fn main() {
     #[cfg(feature = "official")]
@@ -15,15 +18,17 @@ async fn main() {
     };
     #[cfg(feature = "official")]
     let _logging_scope = logging.enter();
+    #[cfg(not(feature = "official"))]
+    if let Err(error) = logging::init() {
+        eprintln!("failed to initialize P2P server logging: {error}");
+        process::exit(2);
+    }
 
     let result = run_with_shutdown().await;
     #[cfg(feature = "official")]
     data::shutdown().await;
     if let Err(error) = result {
-        #[cfg(feature = "official")]
         tracing::error!(error = %error, "p2p server stopped with an error");
-        #[cfg(not(feature = "official"))]
-        eprintln!("{error:#}");
         process::exit(2);
     }
 }

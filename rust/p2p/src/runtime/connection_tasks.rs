@@ -75,10 +75,7 @@ fn report_failure(task_kind: &'static str, failure_kind: &'static str) {
     if failure_kind == "cancelled" && task_kind != "connection" {
         return;
     }
-    #[cfg(feature = "official")]
     tracing::error!(task_kind, failure_kind, "p2p connection task failed");
-    #[cfg(not(feature = "official"))]
-    eprintln!("p2p connection task failed ({task_kind}, {failure_kind})");
 }
 
 fn discard_panic(payload: Box<dyn Any + Send>) {

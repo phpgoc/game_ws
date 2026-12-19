@@ -6,7 +6,7 @@ license = "MIT"
 
 [features]
 default = []
-official = ["dep:data", "data/cache-redis", "dep:runtime_common", "dep:tracing"]
+official = ["dep:data", "data/cache-redis", "dep:runtime_common"]
 
 [dependencies]
 anyhow = "1"
@@ -24,7 +24,8 @@ share_type_public = { path = "../../share_type_public" }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = "0.29"
 runtime_common = { path = "../../../runtime_common", optional = true }
-tracing = { version = "0.1", optional = true }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 turn = "0.17.1"
 util = { package = "webrtc-util", version = "0.17.1", default-features = false, features = ["conn", "vnet"] }
 
@@ -33,4 +34,3 @@ ws_common = { path = "../common" }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

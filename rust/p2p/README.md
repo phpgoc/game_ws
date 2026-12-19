@@ -42,6 +42,7 @@ cargo run -p p2p -- --host 0.0.0.0 --port 9005
 可选环境变量：
 
 ```sh
+export RUST_LOG=warn
 export P2P_TURN_PUBLIC_IP='203.0.113.10'
 export P2P_TURN_BIND_IP='0.0.0.0'
 export P2P_TURN_RELAY_BIND_IP='0.0.0.0'
@@ -51,6 +52,10 @@ export P2P_TURN_RELAY_MAX_PORT=49200
 export P2P_TURN_REALM='lan-game-p2p'
 export P2P_TURN_TTL_SECONDS=3600
 ```
+
+服务端只输出 `ERROR` 和 `WARN`。默认 `RUST_LOG=error`，仅精确值 `error` 或 `warn`
+有效；其他值回退为 `error` 并记录一次配置错误。公开构建写入标准错误，建议由服务管理器
+收集；主项目中的官方 P2P 与 API、官方 WS 一样写入受容量限制的月日志。
 
 `P2P_TURN_PUBLIC_IP` 未设置时会自动选择默认路由的本机 IPv4，适合局域网开服。公网
 NAT 部署必须显式填写公网 IP，并将 UDP 3478 和 relay 端口范围全部映射到服务器。

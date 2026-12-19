@@ -500,20 +500,17 @@ async fn handle_connection(
                 let frame = match tokio::time::timeout(idle_timeout, source.next()).await {
                     Ok(Some(Ok(frame))) => frame,
                     Ok(Some(Err(_error))) => {
-                        #[cfg(feature = "official")]
                         transport_diagnostics::read_failed(session_id, _peer, &_error);
                         break;
                     }
                     Ok(None) => break,
                     Err(_) => {
-                        #[cfg(feature = "official")]
                         tracing::debug!(session_id, "p2p websocket idle timeout");
                         break;
                     }
                 };
                 // 控制消息也消耗额度，不能用 Ping/Pong 绕过应用队列限制。
                 if !rate_limiter.allow() {
-                    #[cfg(feature = "official")]
                     tracing::warn!(
                         target: "lan_game_security", session_id, peer = %_peer,
                         "p2p inbound message rate limit exceeded"
@@ -526,7 +523,6 @@ async fn handle_connection(
                     _ => {}
                 }
                 if incoming_tx.send(frame).is_err() {
-                    #[cfg(feature = "official")]
                     tracing::warn!(
                         target: "lan_game_security", session_id,
                         "p2p inbound request queue unavailable"
@@ -1282,16 +1278,10 @@ async fn run_p2p_listener_inner(
                     }
                     Err(error) => {
                         let retry_delay = accept_retry.failed();
-                        #[cfg(feature = "official")]
                         tracing::warn!(
                             %error,
                             retry_in_ms = retry_delay.as_millis() as u64,
                             "p2p listener accept failed; retrying"
-                        );
-                        #[cfg(not(feature = "official"))]
-                        eprintln!(
-                            "p2p listener accept failed ({error}); retrying in {} ms",
-                            retry_delay.as_millis()
                         );
                         continue;
                     }

@@ -102,23 +102,7 @@ impl P2pServerListener {
             ice,
             options,
         } = self;
-        let listen_addr = listener.local_addr()?;
         let turn_server = turn_listener.start().await?;
-        #[cfg(feature = "official")]
-        tracing::debug!(service = P2P_SERVICE_NAME, listen = %listen_addr, "p2p signaling server listening");
-        #[cfg(not(feature = "official"))]
-        println!("p2p signaling server listening on {listen_addr}");
-        #[cfg(feature = "official")]
-        tracing::debug!(
-            service = P2P_SERVICE_NAME,
-            listen = %turn_server.listen_addr(),
-            "p2p embedded STUN/TURN server listening"
-        );
-        #[cfg(not(feature = "official"))]
-        println!(
-            "p2p embedded STUN/TURN server listening on {}",
-            turn_server.listen_addr()
-        );
         supervision::run(listener, ice, options, signal, ready, turn_server).await
     }
 }

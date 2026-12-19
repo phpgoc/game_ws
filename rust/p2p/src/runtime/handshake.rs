@@ -47,16 +47,11 @@ impl HandshakeAdmission {
         if rejected_handshakes == 0 {
             return;
         }
-        #[cfg(feature = "official")]
         tracing::warn!(
             target: "lan_game_security",
             rejected_handshakes,
             max_handshakes = MAX_CONCURRENT_HANDSHAKES,
             "P2P handshake limit reached; excess connections closed"
-        );
-        #[cfg(not(feature = "official"))]
-        eprintln!(
-            "P2P handshake limit reached: rejected {rejected_handshakes} excess connections (max {MAX_CONCURRENT_HANDSHAKES})"
         );
     }
 }

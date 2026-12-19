@@ -46,16 +46,11 @@ impl ConnectionLimitDiagnostics {
 }
 
 pub(super) fn report_connection_limit(rejected_connections: u64, max_connections: usize) {
-    #[cfg(feature = "official")]
     tracing::warn!(
         target: "lan_game_security",
         rejected_connections,
         max_connections,
         "P2P connection limit reached; excess connections closed"
-    );
-    #[cfg(not(feature = "official"))]
-    eprintln!(
-        "P2P connection limit reached: rejected {rejected_connections} excess connections (max {max_connections})"
     );
 }
 
@@ -89,7 +84,6 @@ impl ConnectionFrameDiagnostics {
         if self.suppressed == 0 {
             return None;
         }
-        #[cfg(feature = "official")]
         tracing::warn!(
             target: "lan_game_security",
             session_id = self.session_id,
@@ -97,17 +91,11 @@ impl ConnectionFrameDiagnostics {
             suppressed = self.suppressed,
             "suppressed invalid P2P websocket frame diagnostics"
         );
-        #[cfg(not(feature = "official"))]
-        eprintln!(
-            "P2P session {} from {} suppressed {} invalid frame diagnostics",
-            self.session_id, self.peer, self.suppressed
-        );
         Some(self.suppressed)
     }
 }
 
 fn log_invalid_frame(session_id: u64, peer: SocketAddr, frame_error: &'static str) {
-    #[cfg(feature = "official")]
     tracing::warn!(
         target: "lan_game_security",
         session_id,
@@ -115,8 +103,6 @@ fn log_invalid_frame(session_id: u64, peer: SocketAddr, frame_error: &'static st
         frame_error,
         "invalid P2P websocket frame rejected"
     );
-    #[cfg(not(feature = "official"))]
-    eprintln!("invalid P2P websocket frame ({frame_error}) for session {session_id} from {peer}");
 }
 
 #[cfg(test)]
