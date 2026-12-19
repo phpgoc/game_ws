@@ -129,7 +129,12 @@ async fn unix_signals_stop_p2p_cleanly_with_live_websocket_handshake_and_turn_re
                 if let Message::Text(text) = frame {
                     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
                     if value["route"] == P2pRoutes::JOIN as i32 {
-                        assert_eq!(value["code"], WsResponseCode::JOINED as i32);
+                        let expected = if cfg!(feature = "official") {
+                            WsResponseCode::NO_PERMISSION
+                        } else {
+                            WsResponseCode::JOINED
+                        };
+                        assert_eq!(value["code"], expected as i32);
                         break;
                     }
                 }
