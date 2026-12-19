@@ -870,6 +870,7 @@ impl RoomService {
         &mut self,
         reservation: Arc<crate::runtime::UserRoomClaimReservation>,
     ) {
+        reservation.cancel_expiration_task();
         if let Some(entry) = self.rooms.get_mut(&reservation.claim.room_key) {
             entry.claims.insert(reservation.claim.user_id, reservation);
         }
@@ -907,10 +908,13 @@ impl RoomService {
         }
     }
 
-    pub(crate) fn session_claim(&self, session: SessionId) -> Option<crate::UserRoomClaim> {
+    pub(crate) fn session_claim_reservation(
+        &self,
+        session: SessionId,
+    ) -> Option<Arc<crate::runtime::UserRoomClaimReservation>> {
         let state = self.sessions.get(&session)?;
         let entry = self.rooms.get(state.room_key.as_ref()?)?;
-        Some(entry.claims.get(&state.official_user_id?)?.claim.clone())
+        entry.claims.get(&state.official_user_id?).cloned()
     }
 
     pub(crate) fn expire_claim(

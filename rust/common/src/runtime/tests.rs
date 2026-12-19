@@ -25,6 +25,8 @@ use super::{
 mod admission_diagnostics;
 #[path = "tests/authorization_capacity.rs"]
 mod authorization_capacity;
+#[path = "tests/claim_expiration.rs"]
+mod claim_expiration;
 #[path = "tests/cleanup.rs"]
 mod cleanup;
 #[path = "tests/configuration.rs"]

@@ -1,5 +1,10 @@
 use share_type_public::{GameId, WsOccupiedRoom};
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex as StdMutex},
+};
+use tokio::task::AbortHandle;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserRoomClaim {
@@ -33,6 +38,7 @@ pub(crate) struct UserRoomClaimReservation {
     cache: Arc<dyn UserRoomClaimCache>,
     pub(crate) claim: UserRoomClaim,
     released: bool,
+    expiration_task: StdMutex<Option<AbortHandle>>,
 }
 
 impl UserRoomClaimReservation {
@@ -41,10 +47,41 @@ impl UserRoomClaimReservation {
             cache,
             claim,
             released: false,
+            expiration_task: StdMutex::new(None),
         }
     }
 
+    pub(crate) fn replace_expiration_task(&self, task: AbortHandle) {
+        let previous = self
+            .expiration_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(task);
+        if let Some(previous) = previous {
+            previous.abort();
+        }
+    }
+
+    pub(crate) fn cancel_expiration_task(&self) {
+        let task = self
+            .expiration_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(task) = task {
+            task.abort();
+        }
+    }
+
+    pub(crate) fn finish_expiration_task(&self) {
+        self.expiration_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+    }
+
     pub(crate) async fn release(&mut self) {
+        self.cancel_expiration_task();
         match self.cache.release(self.claim.clone()).await {
             Ok(_) => self.released = true,
             Err(error) => tracing::warn!(%error, "failed to release official room claim"),
@@ -54,6 +91,7 @@ impl UserRoomClaimReservation {
 
 impl Drop for UserRoomClaimReservation {
     fn drop(&mut self) {
+        self.cancel_expiration_task();
         if self.released {
             return;
         }

@@ -700,23 +700,26 @@ where
     senders.lock().await.remove(&session_id);
     let cleanup_result = if let Some(slot) = connected_slot {
         let mut room = slot.room_service.lock().await;
-        let claim = room.session_claim(session_id);
+        let claim_reservation = room.session_claim_reservation(session_id);
         let deadline = tokio::time::Instant::now() + ROOM_RECONNECT_GRACE;
         let (disconnect_dispatch, cleanup) = room.disconnect_with_cleanup_grace(session_id);
-        if let Some(claim) = claim {
+        if let Some(claim_reservation) = claim_reservation {
+            let claim = claim_reservation.claim.clone();
             let service = Arc::downgrade(&slot.room_service);
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 tokio::time::sleep_until(deadline).await;
                 let Some(service) = service.upgrade() else {
                     return;
                 };
                 let expired = service.lock().await.expire_claim(&claim, session_id);
-                if let Some(reservation) = expired
-                    && let Ok(mut removed) = Arc::try_unwrap(reservation)
-                {
-                    removed.release().await;
+                if let Some(reservation) = expired {
+                    reservation.finish_expiration_task();
+                    if let Ok(mut removed) = Arc::try_unwrap(reservation) {
+                        removed.release().await;
+                    }
                 }
             });
+            claim_reservation.replace_expiration_task(task.abort_handle());
         }
         let result = deliver(disconnect_dispatch, &senders).await;
         drop(room);
