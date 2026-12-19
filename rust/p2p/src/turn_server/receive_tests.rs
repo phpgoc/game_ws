@@ -76,7 +76,7 @@ async fn other_receive_io_errors_still_fail_and_release_control_socket() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn udp_connection_reset_does_not_stop_turn_listener() {
     let (server, fail) = failure_fixture::start(&tests::embedded_config()).await;
     let address = server.listen_addr();
