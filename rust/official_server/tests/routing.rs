@@ -171,7 +171,7 @@ async fn official_entry_rejects_poker_and_p2p_then_accepts_a_valid_retry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unofficial_entry_only_accepts_all_four_poker_variants() {
+async fn unofficial_entry_only_accepts_all_poker_variants() {
     let server = Server::start(ws_server::game_registry().unwrap()).await;
     let mut client = server.connect().await;
     for game in OFFICIAL_GAMES.into_iter().chain([GameId::P2P, GameId::ALL]) {
@@ -194,6 +194,6 @@ async fn unofficial_entry_only_accepts_all_four_poker_variants() {
         );
         clients.push(client);
     }
-    assert_eq!(server.stats.room_count().await, 4);
+    assert_eq!(server.stats.room_count().await, 7);
     server.shutdown().await;
 }
