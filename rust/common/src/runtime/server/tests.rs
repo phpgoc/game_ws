@@ -1,11 +1,16 @@
 use super::*;
+use crate::GameSettings;
+use share_type_public::GameId;
 use std::{
+    collections::HashMap,
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
+use tokio_tungstenite::connect_async;
 
 struct RecursivePayload {
     dropped: Arc<AtomicUsize>,
@@ -51,6 +56,102 @@ fn contained<T>(result: std::thread::Result<T>) -> Option<T> {
             None
         }
     }
+}
+
+struct LeaseHealthCache(Arc<AtomicBool>);
+
+impl UserRoomClaimCache for LeaseHealthCache {
+    fn claim(
+        &self,
+        _: UserRoomClaim,
+        _: String,
+        _: Option<String>,
+    ) -> UserRoomClaimFuture<UserRoomClaimOutcome> {
+        Box::pin(async { Ok(UserRoomClaimOutcome::Inactive) })
+    }
+
+    fn release(&self, _: UserRoomClaim) -> UserRoomClaimFuture<bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn is_current_session(&self, _: i32, _: String) -> UserRoomClaimFuture<bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn verify_server_lease(&self) -> UserRoomClaimFuture<bool> {
+        let healthy = Arc::clone(&self.0);
+        Box::pin(async move { Ok(healthy.load(Ordering::Acquire)) })
+    }
+}
+
+struct LeaseHealthHandler;
+
+impl GameHandler for LeaseHealthHandler {
+    fn build_game_state(&self) -> Box<dyn crate::GameState> {
+        Box::new(crate::SharedGameState::new())
+    }
+
+    fn build_room_settings(&self) -> SettingsBuilderResult {
+        (GameSettings::new(1, 4), HashMap::new())
+    }
+
+    fn game_id(&self) -> GameId {
+        GameId::LANDLORD
+    }
+
+    fn handle_game_request(
+        &mut self,
+        _: &mut RoomService,
+        _: SessionId,
+        _: ClientRequest,
+    ) -> Dispatch {
+        Dispatch::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_official_room_lease_disconnects_existing_connections_and_drains() {
+    let healthy = Arc::new(AtomicBool::new(true));
+    let mut registry = GameRegistry::new();
+    registry.register(LeaseHealthHandler).unwrap();
+    let registry = registry.with_user_room_claim_cache(
+        "lease-test",
+        Arc::new(LeaseHealthCache(Arc::clone(&healthy))),
+    );
+    let (stop, signal) = runtime_stop_channel();
+    let (ready, listening) = std::sync::mpsc::sync_channel(1);
+    let runtime = tokio::spawn(run_multi_game_runtime_until_stopped_with_ready(
+        RuntimeConfig {
+            service_name: "lease-health-test",
+            listen_addr: "127.0.0.1:0".into(),
+            idle_timeout: Duration::from_secs(60),
+            heartbeat_interval: Duration::from_secs(30),
+        },
+        registry,
+        signal,
+        ready,
+    ));
+    let stats = tokio::task::spawn_blocking(move || {
+        listening.recv_timeout(Duration::from_secs(2)).unwrap()
+    })
+    .await
+    .unwrap();
+    let (_client, _) = connect_async(format!("ws://{}", stats.listen_addr()))
+        .await
+        .unwrap();
+    assert_eq!(stats.client_count().await, 1);
+
+    healthy.store(false, Ordering::Release);
+    tokio::time::advance(OFFICIAL_ROOM_LEASE_CHECK_INTERVAL).await;
+
+    let stopped = tokio::time::timeout(Duration::from_secs(2), runtime)
+        .await
+        .expect("lease loss must stop the runtime")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.client_count().await, 0);
+    assert!(TcpStream::connect(stopped.listen_addr()).await.is_err());
+    drop(stop);
 }
 
 #[tokio::test]

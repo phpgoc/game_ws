@@ -34,6 +34,10 @@ pub trait UserRoomClaimCache: Send + Sync + 'static {
     ) -> UserRoomClaimFuture<UserRoomClaimOutcome>;
     fn release(&self, claim: UserRoomClaim) -> UserRoomClaimFuture<bool>;
     fn is_current_session(&self, user_id: i32, session_id: String) -> UserRoomClaimFuture<bool>;
+
+    fn verify_server_lease(&self) -> UserRoomClaimFuture<bool> {
+        Box::pin(async { Ok(true) })
+    }
 }
 
 #[derive(Default)]

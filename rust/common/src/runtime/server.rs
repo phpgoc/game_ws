@@ -8,6 +8,8 @@ use super::{
 use crate::callback::{catch_callback, discard_callback_panic};
 use anyhow::Context;
 
+const OFFICIAL_ROOM_LEASE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+
 /// 解析通用命令行地址参数，并启动注册了多个游戏的 WebSocket 服务。
 pub async fn run_game_registry_server_with_cli(
     service_name: &'static str,
@@ -112,6 +114,7 @@ pub(super) async fn run_game_registry_runtime_until_stopped_inner(
     listener: Option<TcpListener>,
 ) -> anyhow::Result<RuntimeStats> {
     let (stop, signal) = runtime_stop_channel();
+    let signal = signal.with_internal_stop(stop.clone());
     let startup_stop = stop_signal.clone();
     lifecycle::run_owned_runtime(
         run_game_registry_runtime(config, registry, signal, startup_stop, ready, listener),
@@ -210,20 +213,33 @@ pub(super) async fn run_game_registry_runtime(
     let mut handshake_limit_diagnostics = diagnostics::ConnectionLimitDiagnostics::new();
     let mut connections = JoinSet::new();
     let mut events = ListenerEvents::new();
+    let lease_check_enabled = registry.user_room_claim_cache.is_some();
+    let mut lease_check_tick = tokio::time::interval(OFFICIAL_ROOM_LEASE_CHECK_INTERVAL);
+    lease_check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    lease_check_tick.tick().await;
 
     enum AcceptEvent {
         Accepted(std::io::Result<(tokio::net::TcpStream, SocketAddr)>),
         RetryElapsed,
+        VerifyOfficialRoomLease,
     }
     loop {
         let event = match events
             .next(
                 async {
-                    if accept_retry.is_waiting() {
-                        accept_retry.wait().await;
-                        AcceptEvent::RetryElapsed
-                    } else {
-                        AcceptEvent::Accepted(listener.accept().await)
+                    tokio::select! {
+                        biased;
+                        _ = lease_check_tick.tick(), if lease_check_enabled => {
+                            AcceptEvent::VerifyOfficialRoomLease
+                        }
+                        event = async {
+                            if accept_retry.is_waiting() {
+                                accept_retry.wait().await;
+                                AcceptEvent::RetryElapsed
+                            } else {
+                                AcceptEvent::Accepted(listener.accept().await)
+                            }
+                        } => event,
                     }
                 },
                 &mut connections,
@@ -242,6 +258,30 @@ pub(super) async fn run_game_registry_runtime(
             AcceptEvent::RetryElapsed => {
                 accept_retry.retry();
                 continue;
+            }
+            AcceptEvent::VerifyOfficialRoomLease => {
+                let cache = registry
+                    .user_room_claim_cache
+                    .as_ref()
+                    .expect("lease checks are enabled only with a claim cache");
+                match tokio::time::timeout(AUTHORIZATION_TIMEOUT, cache.verify_server_lease()).await
+                {
+                    Ok(Ok(true)) => continue,
+                    Ok(Ok(false)) => {
+                        error!(
+                            service = config.service_name,
+                            "official room server lease was lost; stopping service"
+                        );
+                    }
+                    Ok(Err(error)) => {
+                        error!(service = config.service_name, %error, "official room server lease check failed; stopping service");
+                    }
+                    Err(error) => {
+                        error!(service = config.service_name, %error, "official room server lease check timed out; stopping service");
+                    }
+                }
+                stop_signal.request_stop();
+                break;
             }
             AcceptEvent::Accepted(Ok(connection)) => {
                 accept_retry.reset();

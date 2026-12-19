@@ -156,6 +156,7 @@ pub struct RuntimeStats {
     handshake_slots: Arc<Semaphore>,
 }
 
+#[derive(Clone)]
 pub struct RuntimeStopHandle {
     tx: watch::Sender<bool>,
 }
@@ -258,9 +259,18 @@ fn runtime_session_sender_channel_with_budget(
 
 pub type SessionSenders = Arc<Mutex<HashMap<SessionId, SessionSender>>>;
 
-#[derive(Clone)]
 pub struct StopSignal {
     rx: watch::Receiver<bool>,
+    internal_stop: Option<RuntimeStopHandle>,
+}
+
+impl Clone for StopSignal {
+    fn clone(&self) -> Self {
+        Self {
+            rx: self.rx.clone(),
+            internal_stop: None,
+        }
+    }
 }
 
 fn cleanup_abandoned_room_after(
@@ -363,7 +373,21 @@ impl StopSignal {
     }
 
     fn new(rx: watch::Receiver<bool>) -> Self {
-        Self { rx }
+        Self {
+            rx,
+            internal_stop: None,
+        }
+    }
+
+    fn with_internal_stop(mut self, stop: RuntimeStopHandle) -> Self {
+        self.internal_stop = Some(stop);
+        self
+    }
+
+    pub(super) fn request_stop(&self) {
+        if let Some(stop) = &self.internal_stop {
+            stop.stop();
+        }
     }
 
     /// 等待 true 或控制端关闭；忽略 false 更新，若已停止则立即返回。

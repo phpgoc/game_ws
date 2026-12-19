@@ -30,3 +30,19 @@ async fn dropping_controller_after_false_updates_completes_all_waiters() {
     assert!(first.stopped().now_or_never().is_some());
     assert!(second.stopped().now_or_never().is_some());
 }
+
+#[tokio::test]
+async fn internal_stop_request_reaches_connection_signal_clones() {
+    let (stop, signal) = crate::runtime::runtime_stop_channel();
+    let signal = signal.with_internal_stop(stop);
+    let mut connection_signal = signal.clone();
+
+    signal.request_stop();
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        connection_signal.stopped(),
+    )
+    .await
+    .expect("internal stop reaches existing connection tasks");
+}

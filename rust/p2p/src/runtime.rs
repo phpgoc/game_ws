@@ -87,6 +87,8 @@ const MAX_SDP_BYTES: usize = 256 * 1024;
 const MAX_SIGNALING_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(feature = "official")]
+const OFFICIAL_ROOM_LEASE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_TURN_PERMISSION_CHECKS: usize = 64;
 const INBOUND_QUEUE_CAPACITY: usize = 32;
 const MAX_INBOUND_BYTES: usize = 4 * 1024 * 1024;
@@ -1185,7 +1187,7 @@ async fn run_p2p_listener_inner(
     ice_config: IceServiceConfig,
     idle_timeout: Duration,
     heartbeat_interval: Duration,
-    mut stop_signal: watch::Receiver<bool>,
+    stop_signal: watch::Receiver<bool>,
     ready: Option<SyncSender<P2pRuntimeStats>>,
     options: P2pRuntimeOptions,
 ) -> anyhow::Result<P2pRuntimeStats> {
@@ -1245,6 +1247,17 @@ async fn run_p2p_listener_inner(
         })?;
     }
 
+    let (runtime_stop, mut runtime_stop_signal) = watch::channel(false);
+    #[cfg(feature = "official")]
+    let official_rooms = options.official_rooms;
+    #[cfg(not(feature = "official"))]
+    let official_rooms = false;
+    let shutdown_monitor = tokio::spawn(forward_shutdown_signal(
+        stop_signal,
+        runtime_stop,
+        wait_for_official_room_lease_loss(official_rooms),
+    ));
+
     enum AcceptEvent {
         Accepted(std::io::Result<(TcpStream, SocketAddr)>),
         RetryElapsed,
@@ -1267,7 +1280,7 @@ async fn run_p2p_listener_inner(
                     }
                 },
                 &mut connections,
-                wait_for_stop(&mut stop_signal),
+                wait_for_stop(&mut runtime_stop_signal),
             )
             .await
         {
@@ -1315,7 +1328,7 @@ async fn run_p2p_listener_inner(
                 let ice_config = Arc::clone(&ice_config);
                 let options = Arc::clone(&options);
                 let queue_budgets = Arc::clone(&queue_budgets);
-                let connection_stop = stop_signal.clone();
+                let connection_stop = runtime_stop_signal.clone();
                 connections.spawn(async move {
                     let _count_guard = count_guard;
                     connection_tasks::supervise(
@@ -1358,6 +1371,9 @@ async fn run_p2p_listener_inner(
     while let Some(result) = connections.join_next().await {
         connection_tasks::finish(result, "connection");
     }
+    shutdown_monitor
+        .await
+        .context("P2P shutdown monitor task failed")?;
     #[cfg(feature = "official")]
     {
         let claims = std::mem::take(&mut stats.state.lock().await.claims);
@@ -1458,6 +1474,46 @@ pub(crate) async fn wait_for_stop(stop_signal: &mut watch::Receiver<bool>) {
             return;
         }
     }
+}
+
+async fn forward_shutdown_signal(
+    mut external_stop: watch::Receiver<bool>,
+    runtime_stop: watch::Sender<bool>,
+    lease_loss: impl Future<Output = anyhow::Result<()>>,
+) {
+    tokio::select! {
+        biased;
+        _ = wait_for_stop(&mut external_stop) => {}
+        result = lease_loss => {
+            if let Err(error) = result {
+                tracing::error!(%error, "official P2P room server lease check failed; stopping service");
+            }
+        }
+    }
+    runtime_stop.send_replace(true);
+}
+
+async fn wait_for_official_room_lease_loss(official_rooms: bool) -> anyhow::Result<()> {
+    #[cfg(feature = "official")]
+    if official_rooms {
+        let mut interval = tokio::time::interval(OFFICIAL_ROOM_LEASE_CHECK_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let current = tokio::time::timeout(
+                AUTHORIZATION_TIMEOUT,
+                data::service::game_room::verify_user_room_server_lease(),
+            )
+            .await
+            .context("official P2P room server lease check timed out")??;
+            anyhow::ensure!(current, "official P2P room server lease was lost");
+        }
+    }
+
+    #[cfg(not(feature = "official"))]
+    let _ = official_rooms;
+    std::future::pending::<anyhow::Result<()>>().await
 }
 
 impl ClientCountGuard {

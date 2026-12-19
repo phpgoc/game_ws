@@ -88,6 +88,14 @@ impl UserRoomClaimCache for DataUserRoomClaimCache {
         })
     }
 
+    fn verify_server_lease(&self) -> UserRoomClaimFuture<bool> {
+        Box::pin(async {
+            official_game_ai::data::service::game_room::verify_user_room_server_lease()
+                .await
+                .map_err(Into::into)
+        })
+    }
+
     fn release(&self, claim: UserRoomClaim) -> UserRoomClaimFuture<bool> {
         Box::pin(async move {
             official_game_ai::data::service::game_room::release_user_room(

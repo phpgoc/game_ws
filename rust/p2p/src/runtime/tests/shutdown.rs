@@ -15,6 +15,8 @@ mod configuration;
 mod handshake_capacity;
 #[path = "ordering.rs"]
 mod ordering;
+#[path = "preflight.rs"]
+mod preflight;
 #[path = "stop_signal.rs"]
 mod stop_signal;
 
@@ -300,6 +302,22 @@ async fn dropping_stop_controller_drains_existing_connections() {
     assert_eq!(stopped.client_count(), 0);
     assert_eq!(stopped.room_count().await, 0);
     closed(&mut client).await;
+}
+
+#[tokio::test]
+async fn lease_health_failure_forwards_shutdown_to_runtime_connections() {
+    let (_external_stop, external_signal) = watch::channel(false);
+    let (runtime_stop, mut runtime_signal) = watch::channel(false);
+    let monitor = tokio::spawn(forward_shutdown_signal(
+        external_signal,
+        runtime_stop,
+        async { anyhow::bail!("lease lost") },
+    ));
+
+    tokio::time::timeout(Duration::from_secs(1), wait_for_stop(&mut runtime_signal))
+        .await
+        .expect("lease loss must stop the runtime and its connection tasks");
+    monitor.await.unwrap();
 }
 
 #[tokio::test]
