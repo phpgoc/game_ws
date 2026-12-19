@@ -95,10 +95,10 @@ pub use server::{
     run_multi_game_runtime_until_stopped_with_ready, run_room_runtime,
     run_room_runtime_until_stopped, run_room_runtime_until_stopped_with_ready,
 };
-pub(crate) use user_room_claim::UserRoomClaimReservation;
 pub use user_room_claim::{
     UserRoomClaim, UserRoomClaimCache, UserRoomClaimFuture, UserRoomClaimOutcome,
 };
+pub(crate) use user_room_claim::{UserRoomClaimReservation, UserRoomClaimTasks};
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {

@@ -18,6 +18,7 @@ pub struct GameRegistry {
     pub(super) authorization_slots: Arc<Semaphore>,
     pub(super) user_room_claim_cache: Option<Arc<dyn UserRoomClaimCache>>,
     pub(super) user_room_server_id: Option<String>,
+    pub(super) user_room_claim_tasks: Arc<UserRoomClaimTasks>,
 }
 
 impl Default for GameRegistry {
@@ -31,6 +32,7 @@ impl Default for GameRegistry {
             authorization_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_AUTHORIZATIONS)),
             user_room_claim_cache: None,
             user_room_server_id: None,
+            user_room_claim_tasks: Arc::new(UserRoomClaimTasks::default()),
         }
     }
 }

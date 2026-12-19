@@ -2,9 +2,12 @@ use share_type_public::{GameId, WsOccupiedRoom};
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
-use tokio::task::AbortHandle;
+use tokio::{sync::Notify, task::AbortHandle};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserRoomClaim {
@@ -33,18 +36,70 @@ pub trait UserRoomClaimCache: Send + Sync + 'static {
     fn is_current_session(&self, user_id: i32, session_id: String) -> UserRoomClaimFuture<bool>;
 }
 
+#[derive(Default)]
+pub(crate) struct UserRoomClaimTasks {
+    pending: AtomicUsize,
+    finished: Notify,
+}
+
+struct TaskCompletion(Arc<UserRoomClaimTasks>);
+
+impl Drop for TaskCompletion {
+    fn drop(&mut self) {
+        if self.0.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.finished.notify_one();
+        }
+    }
+}
+
+impl UserRoomClaimTasks {
+    pub(crate) fn spawn(
+        self: &Arc<Self>,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) -> Option<AbortHandle> {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::error!("cannot schedule official room claim work without a Tokio runtime");
+            return None;
+        };
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        // Capture the guard before the task is first polled so immediate cancellation is counted.
+        let completion = TaskCompletion(Arc::clone(self));
+        let task = runtime.spawn(async move {
+            let _completion = completion;
+            work.await;
+        });
+        Some(task.abort_handle())
+    }
+
+    pub(crate) async fn drain(&self) {
+        loop {
+            let finished = self.finished.notified();
+            if self.pending.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            finished.await;
+        }
+    }
+}
+
 /// 同一对象由 JOIN 暂存，成功后移交房间。替换座位、异常退房和解散都经过 Drop。
 pub(crate) struct UserRoomClaimReservation {
     cache: Arc<dyn UserRoomClaimCache>,
+    tasks: Arc<UserRoomClaimTasks>,
     pub(crate) claim: UserRoomClaim,
     released: bool,
     expiration_task: StdMutex<Option<AbortHandle>>,
 }
 
 impl UserRoomClaimReservation {
-    pub(crate) fn new(cache: Arc<dyn UserRoomClaimCache>, claim: UserRoomClaim) -> Self {
+    pub(crate) fn new(
+        cache: Arc<dyn UserRoomClaimCache>,
+        tasks: Arc<UserRoomClaimTasks>,
+        claim: UserRoomClaim,
+    ) -> Self {
         Self {
             cache,
+            tasks,
             claim,
             released: false,
             expiration_task: StdMutex::new(None),
@@ -96,13 +151,12 @@ impl Drop for UserRoomClaimReservation {
             return;
         }
         let cache = Arc::clone(&self.cache);
+        let tasks = Arc::clone(&self.tasks);
         let claim = self.claim.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                if let Err(error) = cache.release(claim).await {
-                    tracing::warn!(%error, "failed to release official room claim");
-                }
-            });
-        }
+        tasks.spawn(async move {
+            if let Err(error) = cache.release(claim).await {
+                tracing::warn!(%error, "failed to release official room claim");
+            }
+        });
     }
 }

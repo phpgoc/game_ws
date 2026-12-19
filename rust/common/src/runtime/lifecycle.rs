@@ -162,6 +162,7 @@ pub(super) async fn close_games(registry: &GameRegistry) -> anyhow::Result<()> {
     if failed_tasks != 0 {
         failures.push(format!("{failed_tasks} official background task(s) failed"));
     }
+    registry.user_room_claim_tasks.drain().await;
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
     Ok(())
 }

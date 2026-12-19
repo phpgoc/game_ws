@@ -706,7 +706,7 @@ where
         if let Some(claim_reservation) = claim_reservation {
             let claim = claim_reservation.claim.clone();
             let service = Arc::downgrade(&slot.room_service);
-            let task = tokio::spawn(async move {
+            let task = registry.user_room_claim_tasks.spawn(async move {
                 tokio::time::sleep_until(deadline).await;
                 let Some(service) = service.upgrade() else {
                     return;
@@ -719,7 +719,9 @@ where
                     }
                 }
             });
-            claim_reservation.replace_expiration_task(task.abort_handle());
+            if let Some(task) = task {
+                claim_reservation.replace_expiration_task(task);
+            }
         }
         let result = deliver(disconnect_dispatch, &senders).await;
         drop(room);
@@ -820,7 +822,11 @@ async fn claim_authorized_room(
             room_key: join.password.clone(),
             owner: format!("{server_id}-{session_id}-{seq}"),
         };
-        Arc::new(UserRoomClaimReservation::new(Arc::clone(cache), claim))
+        Arc::new(UserRoomClaimReservation::new(
+            Arc::clone(cache),
+            Arc::clone(&registry.user_room_claim_tasks),
+            claim,
+        ))
     });
     let outcome = cache
         .claim(
