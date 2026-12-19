@@ -13,6 +13,7 @@ fn test_reservation() -> Arc<Reservation> {
         user: 7,
         owner: "test-owner".to_owned(),
         released: true,
+        release_tasks: Arc::new(ClaimReleaseTasks::default()),
     })
 }
 
@@ -92,4 +93,28 @@ async fn expiration_after_reconnect_grace_removes_the_away_seat() {
 
     assert!(timer.is_finished());
     assert!(state.lock().await.claims.away.is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_detached_claim_release_work() {
+    let claims = Claims::default();
+    let started = Arc::new(Notify::new());
+    let finish = Arc::new(Notify::new());
+    let task_started = Arc::clone(&started);
+    let task_finish = Arc::clone(&finish);
+    claims
+        .release_tasks
+        .spawn(async move {
+            task_started.notify_one();
+            task_finish.notified().await;
+        })
+        .expect("a Tokio runtime is active");
+    started.notified().await;
+
+    let shutdown = tokio::spawn(claims.shutdown());
+    tokio::task::yield_now().await;
+    assert!(!shutdown.is_finished());
+
+    finish.notify_one();
+    shutdown.await.expect("claim shutdown task");
 }

@@ -1,4 +1,7 @@
 //! 官方 P2P 与牌桌共用账号占房。掉线保留原位置，明确离开立即释放。
+use std::future::Future;
+use tokio::sync::Notify;
+
 use super::*;
 use data::service::game_room::{self, UserRoomClaimResult};
 use share_type_public::{GameId, WsOccupiedRoom, r#const::ROOM_RECONNECT_GRACE};
@@ -7,6 +10,52 @@ use share_type_public::{GameId, WsOccupiedRoom, r#const::ROOM_RECONNECT_GRACE};
 pub(super) struct Claims {
     active: HashMap<SessionId, Arc<Reservation>>,
     away: HashMap<RoomKey, [Option<Away>; 2]>,
+    release_tasks: Arc<ClaimReleaseTasks>,
+}
+
+#[derive(Default)]
+struct ClaimReleaseTasks {
+    pending: AtomicUsize,
+    finished: Notify,
+}
+
+struct ClaimReleaseCompletion(Arc<ClaimReleaseTasks>);
+
+impl Drop for ClaimReleaseCompletion {
+    fn drop(&mut self) {
+        if self.0.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.finished.notify_one();
+        }
+    }
+}
+
+impl ClaimReleaseTasks {
+    fn spawn(
+        self: &Arc<Self>,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) -> Option<tokio::task::AbortHandle> {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::error!("cannot schedule P2P room claim work without a Tokio runtime");
+            return None;
+        };
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        let completion = ClaimReleaseCompletion(Arc::clone(self));
+        let task = runtime.spawn(async move {
+            let _completion = completion;
+            work.await;
+        });
+        Some(task.abort_handle())
+    }
+
+    async fn drain(&self) {
+        loop {
+            let finished = self.finished.notified();
+            if self.pending.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            finished.await;
+        }
+    }
 }
 
 struct Away {
@@ -27,6 +76,7 @@ pub(super) struct Reservation {
     user: i32,
     owner: String,
     released: bool,
+    release_tasks: Arc<ClaimReleaseTasks>,
 }
 
 impl Drop for Reservation {
@@ -36,13 +86,11 @@ impl Drop for Reservation {
         }
         let user = self.user;
         let owner = self.owner.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                if let Err(error) = game_room::release_user_room(user, &owner).await {
-                    tracing::warn!(%error, user, "failed to release P2P room");
-                }
-            });
-        }
+        let _ = self.release_tasks.spawn(async move {
+            if let Err(error) = game_room::release_user_room(user, &owner).await {
+                tracing::warn!(%error, user, "failed to release P2P room");
+            }
+        });
     }
 }
 
@@ -146,7 +194,7 @@ impl Claims {
         let state = Arc::downgrade(state);
         let timer_key = key.clone();
         let deadline = tokio::time::Instant::now() + ROOM_RECONNECT_GRACE;
-        let task = tokio::spawn(async move {
+        let task = self.release_tasks.spawn(async move {
             tokio::time::sleep_until(deadline).await;
             let Some(state) = state.upgrade() else { return };
             let expired = {
@@ -157,15 +205,17 @@ impl Claims {
                 release(expired).await;
             }
         });
-        if let Some(away) = self
-            .away
-            .get_mut(&key)
-            .and_then(|seats| seats[position].as_mut())
-            .filter(|away| away.connection == session)
-        {
-            away.expiration_task = Some(task.abort_handle());
-        } else {
-            task.abort();
+        if let Some(task) = task {
+            if let Some(away) = self
+                .away
+                .get_mut(&key)
+                .and_then(|seats| seats[position].as_mut())
+                .filter(|away| away.connection == session)
+            {
+                away.expiration_task = Some(task);
+            } else {
+                task.abort();
+            }
         }
     }
 
@@ -174,6 +224,7 @@ impl Claims {
     }
 
     pub(super) async fn shutdown(self) {
+        let release_tasks = Arc::clone(&self.release_tasks);
         let disconnected = self
             .away
             .into_values()
@@ -183,6 +234,7 @@ impl Claims {
         for reservation in self.active.into_values().chain(disconnected) {
             release(reservation).await;
         }
+        release_tasks.drain().await;
     }
 }
 
@@ -215,13 +267,20 @@ pub(super) async fn authorize(
             .await
             .map_err(|_| deny())?;
         let user = auth.user_id;
-        let previous = state.lock().await.claims.previous(key, user);
+        let (previous, release_tasks) = {
+            let state = state.lock().await;
+            (
+                state.claims.previous(key, user),
+                Arc::clone(&state.claims.release_tasks),
+            )
+        };
         let prior_owner = previous.as_ref().map(|held| held.owner.clone());
         let reservation = previous.unwrap_or_else(|| {
             Arc::new(Reservation {
                 user,
                 owner: format!("p2p-{:032x}", rand::random::<u128>()),
                 released: false,
+                release_tasks,
             })
         });
         match game_room::claim_user_room(
