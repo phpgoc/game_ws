@@ -5,11 +5,10 @@ const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[cfg(feature = "official")]
 use official_game_ai::{data, landlord, runtime_common};
-#[cfg(not(feature = "official"))]
-use runtime_common;
 
 #[tokio::main]
 pub async fn main() {
+    #[cfg(feature = "official")]
     let logging = match runtime_common::init_server_logging(SERVICE_NAME, env!("CARGO_PKG_NAME")) {
         Ok(logging) => logging,
         Err(error) => {
@@ -17,7 +16,13 @@ pub async fn main() {
             process::exit(2);
         }
     };
+    #[cfg(feature = "official")]
     let _logging_scope = logging.enter();
+    #[cfg(not(feature = "official"))]
+    if let Err(error) = ws_common::init_server_logging(SERVICE_NAME) {
+        eprintln!("failed to initialize server logging: {error}");
+        process::exit(2);
+    }
 
     let result = run_with_shutdown().await;
     #[cfg(feature = "official")]
