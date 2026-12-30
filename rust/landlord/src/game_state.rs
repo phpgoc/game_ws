@@ -43,6 +43,7 @@ pub struct LandlordLoopState {
     pub base: Arc<Mutex<CommonGameState>>,
     pub phase: LandlordPhase,
     pub settlement_round: i32,
+    pub(crate) consecutive_all_passes: u8,
     /// The position that starts the call-landlord phase each deal.
     /// Rotates by 1 on redeal so a different player calls first.
     pub call_position: usize,
@@ -221,6 +222,7 @@ impl LandlordLoopState {
             base,
             phase: LandlordPhase::Start,
             settlement_round: 0,
+            consecutive_all_passes: 0,
             call_position,
             current_position: call_position,
             hands: HashMap::new(),
@@ -250,6 +252,7 @@ impl LandlordLoopState {
                 self.current_position = self.call_position;
             }
             LandlordPhase::Play => {
+                self.consecutive_all_passes = 0;
                 if let Some(pos) = self.landlord_position {
                     self.current_position = pos;
                 }
@@ -269,6 +272,12 @@ impl LandlordLoopState {
     /// Reset for a new deal — called after settlement or all-pass.
     /// Rotates the starting caller so a different player calls first next deal.
     pub fn redeal(&mut self) {
+        self.consecutive_all_passes =
+            if self.phase == LandlordPhase::CallLandlord && self.score == 0 {
+                self.consecutive_all_passes.saturating_add(1)
+            } else {
+                0
+            };
         self.call_position = (self.call_position + 1) % 3;
         self.current_position = self.call_position;
         self.phase = LandlordPhase::Start;

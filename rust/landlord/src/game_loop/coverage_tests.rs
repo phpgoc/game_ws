@@ -208,6 +208,72 @@ async fn sleep_helper_reports_stops_before_waiting() {
 }
 
 #[tokio::test]
+async fn three_basic_seats_reach_settlement_after_two_passed_deals() {
+    let (service, state, registry) = loop_room();
+    let senders = SessionSenders::default();
+    let identity = LoopIdentity::new("room", &state, &registry);
+    let positions = [0, 1, 2];
+    let configs = HashMap::new();
+    for deal in 0..3 {
+        handle_start_phase(
+            "room", &state, &positions, &service, &senders, &configs, &identity,
+        )
+        .await;
+        for caller in 0..3 {
+            {
+                let mut game = state.lock().unwrap();
+                assert_eq!(game.phase, LandlordPhase::CallLandlord);
+                let (_, event) = handle_automatic_action(&mut game, AutoActionReason::Timeout);
+                let Some(super::AutoBroadcastEvent::Call(call)) = event else {
+                    panic!("expected a bid");
+                };
+                assert_eq!(call.score, u8::from(deal == 2 && caller == 2));
+            }
+            handle_call_landlord_phase(
+                "room", &state, &positions, &configs, &service, &senders, &identity,
+            )
+            .await;
+        }
+    }
+    {
+        let game = state.lock().unwrap();
+        assert_eq!(game.phase, LandlordPhase::Play);
+        assert_eq!(game.score, 1);
+        assert_eq!(game.hands[&game.landlord_position.unwrap()].len(), 20);
+        assert_eq!(game.consecutive_all_passes, 0);
+    }
+    for _ in 0..60 {
+        handle_automatic_action(&mut state.lock().unwrap(), AutoActionReason::Timeout);
+        if handle_play_phase(
+            &state, &positions, &configs, "room", &service, &senders, &identity,
+        )
+        .await
+        {
+            break;
+        }
+    }
+    assert_eq!(state.lock().unwrap().phase, LandlordPhase::Settlement);
+}
+
+#[test]
+fn basic_bid_never_overrides_an_existing_bid_or_an_ai_decision() {
+    let (_, state, _) = loop_room();
+    let mut game = state.lock().unwrap();
+    game.phase = LandlordPhase::CallLandlord;
+    game.consecutive_all_passes = 2;
+    game.current_position = 2;
+    game.score = 2;
+    game.call_history = vec![(0, 2), (1, 0)];
+    handle_automatic_action(&mut game, AutoActionReason::Timeout);
+    assert_eq!(game.call_history.last(), Some(&(2, 0)));
+    assert_eq!(game.score, 2);
+    game.score = 0;
+    game.call_history = vec![(0, 0), (1, 0)];
+    super::handle_automatic_action_with_plan(&mut game, AutoActionReason::Ai, None, Some(0));
+    assert_eq!(game.call_history.last(), Some(&(2, 0)));
+}
+
+#[tokio::test]
 async fn call_landlord_phase_redeals_advances_and_assigns_the_highest_bidder() {
     let (room_service, state, _loop_states) = loop_room();
     let senders: SessionSenders = Arc::new(AsyncMutex::new(HashMap::new()));

@@ -700,7 +700,12 @@ fn handle_automatic_action_with_plan(
             let score = if reason != AutoActionReason::Timeout {
                 planned_bid.unwrap_or_else(|| choose_bid(state, pos))
             } else {
-                0
+                // 连续两次流局后，最后一位普通托管在无人叫分时兜底。
+                u8::from(
+                    state.consecutive_all_passes >= 2
+                        && state.call_history.len() == 2
+                        && state.score == 0,
+                )
             };
             let name = state.player_name(pos);
             if score > 0 {
