@@ -6,6 +6,7 @@ use crate::runtime::{
     UserRoomClaim, UserRoomClaimCache, UserRoomClaimFuture, UserRoomClaimOutcome,
     UserRoomClaimReservation, UserRoomClaimTasks,
 };
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::{Notify, Semaphore, mpsc};
 
 #[path = "claim_expiration/shutdown.rs"]
@@ -35,6 +36,77 @@ impl UserRoomClaimCache for NoopClaimCache {
 struct DelayedReleaseCache {
     started: Arc<Notify>,
     finish: Arc<Notify>,
+}
+
+#[derive(Default)]
+struct InterruptedReleaseCache {
+    offline: AtomicBool,
+    attempts: AtomicUsize,
+    released: AtomicBool,
+}
+
+impl UserRoomClaimCache for InterruptedReleaseCache {
+    fn claim(
+        &self,
+        _: UserRoomClaim,
+        _: String,
+        _: Option<String>,
+    ) -> UserRoomClaimFuture<UserRoomClaimOutcome> {
+        unreachable!()
+    }
+    fn is_current_session(&self, _: i32, _: String) -> UserRoomClaimFuture<bool> {
+        unreachable!()
+    }
+    fn release(&self, claim: UserRoomClaim) -> UserRoomClaimFuture<bool> {
+        assert_eq!(claim.owner, "original");
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.offline.load(Ordering::SeqCst) {
+            Box::pin(async { anyhow::bail!("outage") })
+        } else {
+            self.released.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok(true) })
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_release_is_recovered_after_the_request_deadline_without_extending_shutdown() {
+    for stop in [false, true] {
+        let tasks = Arc::new(UserRoomClaimTasks::with_capacity(1));
+        let cache = Arc::new(InterruptedReleaseCache::default());
+        cache.offline.store(true, Ordering::SeqCst);
+        let mut seat = UserRoomClaimReservation::try_new(
+            cache.clone(),
+            tasks.clone(),
+            UserRoomClaim {
+                user_id: 7,
+                game_id: GameId::DOMINOES,
+                room_key: "old".into(),
+                owner: "original".into(),
+            },
+        )
+        .unwrap();
+        let started = tokio::time::Instant::now();
+        seat.release().await;
+        drop(seat);
+        assert!(started.elapsed() <= std::time::Duration::from_millis(10001));
+        assert!(
+            tasks.reserve().is_none(),
+            "timed-out release lost its cleanup slot"
+        );
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        if stop {
+            tasks.begin_shutdown();
+        } else {
+            cache.offline.store(false, Ordering::SeqCst);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), tasks.drain())
+            .await
+            .unwrap();
+        assert_eq!(cache.released.load(Ordering::SeqCst), !stop);
+        assert!(cache.attempts.load(Ordering::SeqCst) <= 12);
+        assert!(tasks.reserve().is_some());
+    }
 }
 
 impl UserRoomClaimCache for DelayedReleaseCache {

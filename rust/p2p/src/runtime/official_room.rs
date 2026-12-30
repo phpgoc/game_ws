@@ -46,10 +46,7 @@ impl Drop for Reservation {
         let context = self.context.clone();
         let tasks = self.release_tasks.clone();
         self.release_tasks.spawn(async move {
-            let _slot = slot;
-            tasks
-                .release(|| run(&context, game_room::release_user_room(user, &owner)))
-                .await;
+            release_owner(&tasks, &mut Some(slot), context, user, owner).await;
         });
     }
 }
@@ -74,17 +71,31 @@ pub(super) async fn release(reservation: Arc<Reservation>) {
 
 async fn release_claim(reservation: Arc<Reservation>) {
     if let Ok(mut reservation) = Arc::try_unwrap(reservation) {
-        reservation
-            .release_tasks
-            .release(|| {
-                run(
-                    &reservation.context,
-                    game_room::release_user_room(reservation.user, &reservation.owner),
-                )
-            })
-            .await;
-        reservation.slot = None;
+        release_owner(
+            &reservation.release_tasks,
+            &mut reservation.slot,
+            reservation.context.clone(),
+            reservation.user,
+            reservation.owner.clone(),
+        )
+        .await;
     }
+}
+
+async fn release_owner(
+    tasks: &Arc<ClaimReleaseTasks>,
+    slot: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    context: DataContext,
+    user: i32,
+    owner: String,
+) {
+    tasks
+        .release_tracked(slot, move || {
+            let context = context.clone();
+            let owner = owner.clone();
+            async move { run(&context, game_room::release_user_room(user, &owner)).await }
+        })
+        .await;
 }
 
 impl Claims {

@@ -28,6 +28,49 @@ async fn transient_cache_outage_does_not_strand_a_departed_player() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn shutdown_wakes_background_recovery_and_shares_the_remaining_deadline() {
+    let tasks = Arc::new(ClaimTasks::with_capacity(1));
+    let stopping = Arc::new(AtomicBool::new(false));
+    let (started, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let mut slot = tasks.reserve();
+    let signal = stopping.clone();
+    tasks
+        .release_tracked(&mut slot, move || {
+            let stopping = signal.load(Ordering::Relaxed);
+            started.send(Instant::now()).unwrap();
+            async move {
+                if stopping {
+                    std::future::pending::<()>().await;
+                }
+                Err::<bool, _>(())
+            }
+        })
+        .await;
+    assert!(slot.is_none());
+    while attempts.try_recv().is_ok() {}
+    let mut previous = Instant::now();
+    for delay in [2, 4, 8, 16, 30, 30] {
+        let now = attempts.recv().await.unwrap();
+        assert_eq!(now - previous, Duration::from_secs(delay));
+        previous = now;
+    }
+    assert!(tasks.reserve().is_none());
+    stopping.store(true, Ordering::Relaxed);
+    let stop = Instant::now();
+    tasks.begin_shutdown();
+    tokio::time::timeout(RELEASE_TIMEOUT + Duration::from_millis(2), tasks.drain())
+        .await
+        .unwrap();
+    assert_eq!(
+        attempts.try_recv().unwrap(),
+        stop,
+        "shutdown must interrupt the 30s sleep"
+    );
+    assert!(attempts.try_recv().is_err());
+    assert!(tasks.reserve().is_some());
+}
+
+#[tokio::test(start_paused = true)]
 async fn persistent_failure_keeps_one_deadline_and_stops_on_shutdown() {
     let tasks = ClaimTasks::default();
     for shutdown in [false, true] {

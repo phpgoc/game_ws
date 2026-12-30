@@ -19,6 +19,7 @@ const MAX_TRACKED_CLAIMS: usize = 8_192;
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(2);
+const MAX_RECOVERY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(crate) struct ClaimTasks {
@@ -27,6 +28,7 @@ pub(crate) struct ClaimTasks {
     slots: OnceLock<Semaphore>,
     reservations: OnceLock<Arc<Semaphore>>,
     shutdown_deadline: OnceLock<Instant>,
+    stopping: Notify,
     failed: AtomicUsize,
 }
 
@@ -78,36 +80,97 @@ impl ClaimTasks {
     pub(crate) fn begin_shutdown(&self) {
         self.shutdown_deadline
             .get_or_init(|| Instant::now() + RELEASE_TIMEOUT);
+        self.stopping.notify_waiters();
+    }
+
+    // 请求结束后只保留清理所需的缓存句柄、原 owner 和原名额；不保留连接和房间。
+    pub(crate) async fn release_tracked<E, F>(
+        self: &Arc<Self>,
+        slot: &mut Option<OwnedSemaphorePermit>,
+        work: impl Fn() -> F + Send + Sync + 'static,
+    ) where
+        F: Future<Output = Result<bool, E>> + Send + 'static,
+    {
+        if slot.is_none() {
+            return;
+        }
+        if self.release(&work).await {
+            *slot = None;
+            return;
+        }
+        let Some(slot) = slot.take() else { return };
+        if self.shutdown_deadline.get().is_some() {
+            self.record_failure();
+            return;
+        }
+        let tasks = Arc::clone(self);
+        self.spawn(async move {
+            let _slot = slot;
+            let mut delay = MAX_RETRY;
+            loop {
+                // 先注册监听再检查状态，避免停服恰好发生在进入等待时。
+                let stopping = tasks.stopping.notified();
+                if tasks.shutdown_deadline.get().is_none() {
+                    tokio::select! {
+                        _ = stopping => {}
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                let deadline = tasks
+                    .shutdown_deadline
+                    .get()
+                    .copied()
+                    .unwrap_or_else(|| Instant::now() + RELEASE_TIMEOUT);
+                if matches!(
+                    tokio::time::timeout_at(deadline, tasks.attempt(deadline, &work)).await,
+                    Ok(true)
+                ) {
+                    break;
+                }
+                if tasks.shutdown_deadline.get().is_some() {
+                    tasks.record_failure();
+                    break;
+                }
+                delay = (delay * 2).min(MAX_RECOVERY_DELAY);
+            }
+        });
+    }
+
+    async fn attempt<E, F: Future<Output = Result<bool, E>>>(
+        &self,
+        deadline: Instant,
+        work: &impl Fn() -> F,
+    ) -> bool {
+        let slots = self.slots.get_or_init(|| Semaphore::new(MAX_RELEASES));
+        let _permit = slots
+            .acquire()
+            .await
+            .expect("claim release slots never close");
+        // timeout_at 在截止时仍可能先轮询 work，不能再向缓存发起请求。
+        // Ok(false) 是占用已变化或已释放，不应继续重试。
+        Instant::now() < deadline && work().await.is_ok()
     }
 
     // 排队也计时；停服后新开始的释放和异常退房的兜底任务都不能续期。
     pub(crate) async fn release<E, F: Future<Output = Result<bool, E>>>(
         &self,
         work: impl Fn() -> F,
-    ) {
+    ) -> bool {
         let deadline = self
             .shutdown_deadline
             .get()
             .copied()
             .unwrap_or_else(|| Instant::now() + RELEASE_TIMEOUT);
         let result = tokio::time::timeout_at(deadline, async {
-            let slots = self.slots.get_or_init(|| Semaphore::new(MAX_RELEASES));
             let mut delay = FIRST_RETRY;
             let mut retried = false;
             loop {
-                let permit = slots
-                    .acquire()
-                    .await
-                    .expect("claim release slots never close");
-                // timeout_at 在截止时仍可能先轮询 work，不能再向缓存发起请求。
+                if self.attempt(deadline, &work).await {
+                    return true;
+                }
                 if Instant::now() >= deadline {
                     return false;
                 }
-                // Ok(false) 是占用已变化或已释放，不应继续重试。
-                if work().await.is_ok() {
-                    return true;
-                }
-                drop(permit);
                 if self.shutdown_deadline.get().is_some() {
                     // 停服时仍只立即重试一次，给同批其他房间留出清理时间。
                     if retried {
@@ -122,9 +185,7 @@ impl ClaimTasks {
             }
         })
         .await;
-        if !matches!(result, Ok(true)) {
-            self.record_failure();
-        }
+        matches!(result, Ok(true))
     }
 
     pub(crate) fn record_failure(&self) {

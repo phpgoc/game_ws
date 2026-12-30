@@ -4,6 +4,8 @@ use tokio::sync::Notify;
 
 #[path = "tests/admission.rs"]
 mod admission;
+#[path = "tests/recovery.rs"]
+mod recovery;
 
 fn test_key() -> RoomKey {
     RoomKey {

@@ -101,7 +101,13 @@ impl UserRoomClaimReservation {
 
     pub(crate) async fn release(&mut self) {
         self.cancel_expiration_task();
-        release_claim(&self.tasks, self.cache.as_ref(), &self.claim).await;
+        release_claim(
+            &self.tasks,
+            &mut self.slot,
+            self.cache.clone(),
+            self.claim.clone(),
+        )
+        .await;
         self.slot = None;
     }
 }
@@ -114,19 +120,19 @@ impl Drop for UserRoomClaimReservation {
         let tasks = Arc::clone(&self.tasks);
         let claim = self.claim.clone();
         self.tasks.spawn(async move {
-            let _slot = slot;
-            release_claim(&tasks, cache.as_ref(), &claim).await;
+            release_claim(&tasks, &mut Some(slot), cache, claim).await;
         });
     }
 }
 
 async fn release_claim(
-    tasks: &UserRoomClaimTasks,
-    cache: &dyn UserRoomClaimCache,
-    claim: &UserRoomClaim,
+    tasks: &Arc<UserRoomClaimTasks>,
+    slot: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    cache: Arc<dyn UserRoomClaimCache>,
+    claim: UserRoomClaim,
 ) {
     // 自定义缓存回调在构造或轮询时抛错，都不能跳过其他房间和已受理的结算。
-    let release = tasks.release(|| cache.release(claim.clone()));
+    let release = tasks.release_tracked(slot, move || cache.release(claim.clone()));
     if let Err(payload) = std::panic::AssertUnwindSafe(release).catch_unwind().await {
         crate::callback::discard_callback_panic(payload);
         tasks.record_failure();
