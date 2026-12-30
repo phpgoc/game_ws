@@ -103,6 +103,44 @@ async fn one_read_does_not_give_the_first_message_the_next_messages_budget() {
 }
 
 #[tokio::test]
+async fn a_short_tail_can_finish_with_less_than_a_full_read_chunk_free() {
+    for wait_for_capacity in [false, true] {
+        let budget = Arc::new(Semaphore::new(super::READ_CHUNK_BYTES));
+        let (server, mut client) = duplex(32);
+        let (mut server, charges) = BudgetedIo::new(server, budget.clone());
+        charges.assume_websocket_frames();
+        client.write_all(&[0x81, 3, b'a', b'b']).await.unwrap();
+        let mut buf = [0; super::READ_CHUNK_BYTES];
+        assert_eq!(server.read(&mut buf).await.unwrap(), 4);
+        let mut held = budget
+            .clone()
+            .try_acquire_many_owned(budget.available_permits() as u32)
+            .unwrap();
+        client.write_all(b"c").await.unwrap();
+        if wait_for_capacity {
+            let mut pending = Box::pin(server.read(&mut buf));
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            drop(pending);
+        }
+        drop(held.split(1));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), server.read(&mut buf))
+                .await
+                .expect("the final byte fits, even if the reader was queued")
+                .unwrap(),
+            1
+        );
+        assert_eq!(buf[0], b'c');
+        let message = charges.take().unwrap();
+        assert_eq!(message.num_permits(), 5);
+        assert_eq!(budget.available_permits(), 0);
+        drop(message);
+        drop(held);
+        assert_eq!(budget.available_permits(), super::READ_CHUNK_BYTES);
+    }
+}
+
+#[tokio::test]
 async fn pending_reads_do_not_reserve_memory() {
     let budget = Arc::new(Semaphore::new(16 * 1024));
     let (server, _client) = duplex(16);

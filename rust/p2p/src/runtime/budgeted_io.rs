@@ -214,12 +214,12 @@ impl<S> BudgetedIo<S> {
                 .map(|result| result.map_err(|error| io::Error::other(error.to_string())));
         }
 
-        let permit_count = bytes as u32;
+        let permit_count = bytes.min(self.budget.available_permits()).max(1) as u32;
         match Arc::clone(&self.budget).try_acquire_many_owned(permit_count) {
             Ok(permit) => Poll::Ready(Ok(permit)),
             Err(_) => {
-                let mut future: PermitFuture =
-                    Box::pin(Arc::clone(&self.budget).acquire_many_owned(permit_count));
+                // 只排队等一个字节，避免帧尾本可读完却和其他读取器互等整块额度。
+                let mut future: PermitFuture = Box::pin(Arc::clone(&self.budget).acquire_owned());
                 match future.as_mut().poll(cx) {
                     Poll::Ready(Ok(permit)) => Poll::Ready(Ok(permit)),
                     Poll::Ready(Err(error)) => {
@@ -246,7 +246,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for BudgetedIo<S> {
             return Poll::Ready(Ok(()));
         }
 
-        let permit = std::task::ready!(self.poll_read_permit(cx, requested))?;
+        let mut permit = std::task::ready!(self.poll_read_permit(cx, requested))?;
+        // 唤醒时尽量补满本轮读取，但不能扣着已有额度等待更多额度。
+        if permit.num_permits() < requested {
+            let extra = (requested - permit.num_permits()).min(self.budget.available_permits());
+            if extra != 0
+                && let Ok(additional) = self.budget.clone().try_acquire_many_owned(extra as u32)
+            {
+                permit.merge(additional);
+            }
+        }
         let capacity = requested.min(permit.num_permits());
         // 子 ReadBuf 不会更新外层已初始化长度；先在外层初始化本次可读的部分。
         let mut limited = ReadBuf::new(buf.initialize_unfilled_to(capacity));
