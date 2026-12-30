@@ -560,6 +560,7 @@ async fn handle_connection(
         heartbeat,
     };
     let mut frame_diagnostics = ConnectionFrameDiagnostics::new(session_id, _peer);
+    let mut needs_leave = false;
     let request_loop = async {
         while let Some(QueuedMessage { message, queued_at, _budget }) = incoming.recv().await {
             let deadline = request_deadline::RequestDeadline::from_enqueue(queued_at);
@@ -615,6 +616,11 @@ async fn handle_connection(
                 break;
             };
             // 已提交的房间变更必须连同通知一起完成，不再经过可取消的等待。
+            if (request_route == P2pRoutes::JOIN as i32 || request_route == P2pRoutes::LEAVE as i32)
+                && let Some(registered) = deliveries.membership(session_id)
+            {
+                needs_leave = registered;
+            }
             annotate_request_id(&mut deliveries, request_route, request_id.as_deref());
             deliver(deliveries);
             if deadline.expired() {
@@ -639,7 +645,10 @@ async fn handle_connection(
     tasks.shutdown().await;
     // 读取任务已结束，先释放已取消的排队请求及共享预算，再等待退房锁。
     drop(incoming);
-    deliver(leave_room(&state, session_id).await);
+    // 未登记的连接不排队等锁退房。若提交时发生 panic，仍按原路径检查可能已写入的席位。
+    if needs_leave || outcome.is_err() {
+        deliver(leave_room(&state, session_id).await);
+    }
     frame_diagnostics.finish();
     #[cfg(feature = "official")]
     tracing::debug!(session_id, peer = %_peer, "p2p websocket disconnected");

@@ -1,5 +1,25 @@
 use super::*;
 
+#[tokio::test]
+async fn unregistered_close_returns_connection_slot_before_room_unlocks() {
+    let (stop, stats, url, task) = start(P2pRuntimeOptions {
+        max_connections: 1,
+        ..Default::default()
+    })
+    .await;
+    let locked = stats.state.lock().await;
+    let (mut client, _) = connect_async(&url).await.unwrap();
+    let bytes = send_join(&mut client, "first").await;
+    budget_is(&locked.queue_budgets.inbound, MAX_RUNTIME_BYTES - bytes).await;
+    client.close(None).await.unwrap();
+    budget_is(&locked.queue_budgets.inbound, MAX_RUNTIME_BYTES).await;
+    clients_are(&stats, 0).await;
+    let (mut next, _) = connect_async(&url).await.unwrap();
+    drop(locked);
+    join(&mut next, "replacement").await;
+    finish(stop, &stats, task).await;
+}
+
 #[derive(Clone, Copy)]
 enum Disconnect {
     Close,
@@ -8,6 +28,22 @@ enum Disconnect {
     InboundOverflow,
     RequestDeadline,
     Stop,
+}
+
+#[tokio::test]
+async fn rejected_repeat_join_still_leaves_the_original_room_on_disconnect() {
+    let (stop, stats, url, task) = start(P2pRuntimeOptions::default()).await;
+    let (mut client, _) = connect_async(&url).await.unwrap();
+    let (mut peer, _) = connect_async(&url).await.unwrap();
+    join(&mut client, "owner").await;
+    join(&mut peer, "peer").await;
+    send_join(&mut client, "duplicate").await;
+    let result = receive(&mut client, |value| value["route"] == P2pRoutes::JOIN as i32).await;
+    assert_eq!(result["code"], WsResponseCode::NO_PERMISSION as i32);
+    client.close(None).await.unwrap();
+    receive(&mut peer, |value| value["code"] == P2pWsCode::PEER_LEFT as i32).await;
+    assert_eq!(stats.state.lock().await.memberships.len(), 1);
+    finish(stop, &stats, task).await;
 }
 
 #[tokio::test]

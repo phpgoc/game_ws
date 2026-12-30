@@ -12,12 +12,13 @@ mod completion;
 
 struct LockHandler {
     normalized: Arc<Notify>,
+    notify_route: i32,
     handled: Arc<AtomicUsize>,
 }
 
 impl GameHandler for LockHandler {
     fn normalize_common_request(&self, request: &mut ClientRequest) {
-        if request.route == 5901 {
+        if request.route == self.notify_route {
             self.normalized.notify_one();
         }
     }
@@ -52,6 +53,78 @@ enum EndConnection {
     InboundOverflow,
     Stop,
     Complete,
+}
+
+#[tokio::test]
+async fn unregistered_close_returns_connection_slot_before_room_unlocks() {
+    use crate::runtime::{
+        GameRegistry, MAX_CONNECTIONS, run_multi_game_runtime_until_stopped_with_ready,
+    };
+    let notified = Arc::new(Notify::new());
+    let mut registry = GameRegistry::new();
+    let join = share_type_public::Routes::JOIN as i32;
+    registry
+        .register(LockHandler {
+            normalized: notified.clone(),
+            notify_route: join,
+            handled: Arc::new(AtomicUsize::new(0)),
+        })
+        .unwrap();
+    let room = registry.first_slot().unwrap().room_service.clone();
+    let (stop, signal) = runtime_stop_channel();
+    let (ready, listening) = std::sync::mpsc::sync_channel(1);
+    let task = tokio::spawn(run_multi_game_runtime_until_stopped_with_ready(
+        RuntimeConfig {
+            service_name: "unregistered-close",
+            listen_addr: "127.0.0.1:0".into(),
+            idle_timeout: Duration::from_secs(60),
+            heartbeat_interval: Duration::from_secs(20),
+        },
+        registry,
+        signal,
+        ready,
+    ));
+    let stats = tokio::task::spawn_blocking(move || {
+        listening.recv_timeout(Duration::from_secs(2)).unwrap()
+    })
+    .await
+    .unwrap();
+    let _reserved = stats
+        .connection_slots
+        .try_acquire_many((MAX_CONNECTIONS - 1) as u32)
+        .unwrap();
+    let locked = room.lock().await;
+    let url = format!("ws://{}", stats.listen_addr());
+    let (mut client, _) = connect_async(&url).await.unwrap();
+    client
+        .send(Message::Text(
+            serde_json::json!({
+                "route": join,
+                "data": {"name": "first", "password": "locked", "game_id": GameId::LANDLORD as i32},
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), notified.notified())
+        .await
+        .unwrap();
+    client.close(None).await.unwrap();
+    let slot = tokio::time::timeout(Duration::from_secs(2), stats.connection_slots.acquire())
+        .await
+        .expect("a cancelled JOIN has no registered session to clean up")
+        .unwrap();
+    drop(slot);
+    let (mut next, _) = connect_async(&url).await.unwrap();
+    next.close(None).await.unwrap();
+    drop(locked);
+    stop.stop();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -132,6 +205,7 @@ async fn check_waiting_request(end: EndConnection) {
     registry
         .register(LockHandler {
             normalized: Arc::clone(&normalized),
+            notify_route: 5901,
             handled: Arc::clone(&handled),
         })
         .unwrap();

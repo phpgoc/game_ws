@@ -2,7 +2,7 @@ use std::ops::{Deref, DerefMut};
 
 use tokio::sync::MutexGuard;
 
-use super::{Delivery, SignalingState};
+use super::{Delivery, SessionId, SignalingState};
 
 /// 状态变更及基于它选出的接收方，必须持锁到消息全部写入有界队列。
 /// 这里不等待网络；权限查询也必须在取得此锁之前完成。
@@ -18,6 +18,13 @@ impl<'a> PendingDispatch<'a> {
             messages,
             _state: Some(state),
         }
+    }
+
+    /// 仅在持有提交锁时读取登记结果；拒绝的重复 JOIN 不影响原席位。
+    pub(super) fn membership(&self, session_id: SessionId) -> Option<bool> {
+        self._state
+            .as_ref()
+            .map(|state| state.memberships.contains_key(&session_id))
     }
 
     pub(super) fn deliver(self) {

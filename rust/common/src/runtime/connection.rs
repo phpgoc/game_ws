@@ -185,7 +185,6 @@ where
             let slot = registry
                 .first_slot()
                 .expect("game registry must contain at least one handler");
-            connected_slot = Some(Arc::clone(&slot));
             let registration = RequestDeadline::from_enqueue(tokio::time::Instant::now());
             let Some(mut room) = registration
                 .while_connected(
@@ -197,6 +196,7 @@ where
             else {
                 return Ok(());
             };
+            connected_slot = Some(Arc::clone(&slot));
             room.connect(session_id);
             drop(room);
             Some(slot)
@@ -483,7 +483,6 @@ where
             let provisional_slot = if request.route == share_type_public::Routes::JOIN as i32
                 && bound_slot.is_none()
             {
-                connected_slot = Some(Arc::clone(&slot));
                 let Some(mut room) = deadline
                     .while_connected(
                         slot.room_service.lock(),
@@ -494,6 +493,8 @@ where
                 else {
                     break;
                 };
+                // 尚未登记时取消，无需在清理出口再次等待这把锁。
+                connected_slot = Some(Arc::clone(&slot));
                 room.connect(session_id);
                 drop(room);
                 Some(Arc::clone(&slot))
