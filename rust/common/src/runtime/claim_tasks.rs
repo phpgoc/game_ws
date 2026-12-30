@@ -15,6 +15,8 @@ use tokio::{
 
 pub(crate) const MAX_RELEASES: usize = 16;
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+const FIRST_RETRY: Duration = Duration::from_millis(100);
+const MAX_RETRY: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(crate) struct ClaimTasks {
@@ -71,16 +73,34 @@ impl ClaimTasks {
             .unwrap_or_else(|| Instant::now() + RELEASE_TIMEOUT);
         let result = tokio::time::timeout_at(deadline, async {
             let slots = self.slots.get_or_init(|| Semaphore::new(MAX_RELEASES));
-            let _permit = slots
-                .acquire()
-                .await
-                .expect("claim release slots never close");
-            // timeout_at 在截止时仍可能先轮询 work，不能再向缓存发起请求。
-            if Instant::now() >= deadline {
-                return false;
+            let mut delay = FIRST_RETRY;
+            let mut retried = false;
+            loop {
+                let permit = slots
+                    .acquire()
+                    .await
+                    .expect("claim release slots never close");
+                // timeout_at 在截止时仍可能先轮询 work，不能再向缓存发起请求。
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                // Ok(false) 是占用已变化或已释放，不应继续重试。
+                if work().await.is_ok() {
+                    return true;
+                }
+                drop(permit);
+                if self.shutdown_deadline.get().is_some() {
+                    // 停服时仍只立即重试一次，给同批其他房间留出清理时间。
+                    if retried {
+                        return false;
+                    }
+                } else {
+                    // 故障期间错开同一笔清理的请求，等待时让其他账号也能退房。
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(MAX_RETRY);
+                }
+                retried = true;
             }
-            // 释放按 owner 比较，重复执行不会误删新房。一次短暂失败可在原期限内重试。
-            work().await.is_ok() || (Instant::now() < deadline && work().await.is_ok())
         })
         .await;
         if !matches!(result, Ok(true)) {
@@ -110,3 +130,7 @@ impl ClaimTasks {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/claim_tasks.rs"]
+mod tests;
