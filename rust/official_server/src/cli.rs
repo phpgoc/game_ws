@@ -25,8 +25,6 @@ pub async fn main() {
     }
 
     let result = run_with_shutdown().await;
-    #[cfg(feature = "official")]
-    data::shutdown().await;
     if let Err(error) = result {
         ws_common::tracing::error!(error = %error, "official server stopped with an error");
         eprintln!("{error:#}");
@@ -45,16 +43,31 @@ async fn run_with_shutdown() -> anyhow::Result<()> {
 async fn run(signal: ws_common::StopSignal) -> anyhow::Result<()> {
     let listener =
         ws_common::GameRegistryListener::bind_with_cli(SERVICE_NAME, IDLE_TIMEOUT).await?;
-    #[cfg(feature = "official")]
-    {
-        data::init().await?;
-        data::service::game_match::recovery::start(runtime_common::runtime_dir()?).await?;
-        // 模型加载失败时由各游戏沿用自己的 fallback，不能阻止统一服务启动。
-        let _ = landlord::ai::initialize_play_model();
-        let _ = landlord::ai::initialize_bid_model();
-    }
-    listener
+    #[cfg(not(feature = "official"))]
+    return listener
         .run_until_stopped(crate::game_registry()?, signal)
         .await
-        .map(|_| ())
+        .map(|_| ());
+
+    #[cfg(feature = "official")]
+    {
+        let context = data::DataContext::connect(&data::config::DataConfig::from_env()?).await?;
+        let result = async {
+            context
+                .scope(Box::pin(data::service::game_match::recovery::start(
+                    runtime_common::runtime_dir()?,
+                )))
+                .await??;
+            // 模型加载失败时由各游戏沿用自己的 fallback，不能阻止统一服务启动。
+            let _ = landlord::ai::initialize_play_model();
+            let _ = landlord::ai::initialize_bid_model();
+            listener
+                .run_until_stopped(crate::game_registry(context.clone())?, signal)
+                .await
+                .map(|_| ())
+        }
+        .await;
+        context.close().await;
+        result
+    }
 }

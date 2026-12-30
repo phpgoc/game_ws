@@ -159,8 +159,16 @@ impl std::fmt::Debug for RoomEntry {
 impl RoomService {
     /// 创建房间服务，并指定是否允许房主在房间中添加 AI 玩家。
     pub fn with_ai_players_enabled(ai_players_enabled: bool) -> Self {
+        Self::for_handler(ai_players_enabled, None)
+    }
+
+    pub(crate) fn for_handler(
+        ai_players_enabled: bool,
+        scope: Option<Arc<dyn crate::OfficialTaskScope>>,
+    ) -> Self {
         Self {
             ai_players_enabled,
+            official_tasks: crate::official::OfficialTasks::new(scope),
             ..Self::default()
         }
     }

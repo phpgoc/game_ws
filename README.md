@@ -101,6 +101,10 @@ cargo run -p ws_official_server --features official --bin official_server -- --h
 
 `official` 只引入可选的 `ai/server` 私有依赖；公开构建不包含该模块。主项目的
 `official/server` 是兼容已有命令和私有集成测试的薄入口，转调同一个 crate。
+启用 `official` 时，每个监听实例用自己的 `DataContext` 调用 `game_registry(context.clone())`。
+启动时先取得本实例的恢复目录锁并完成恢复，再接收玩家。入房和开局复查、占房租约、
+建档与结算使用同一实例；停服先排空房间和后台任务再关闭数据。公共版仍调用 `game_registry()`。
+两种构建的可执行文件都叫 `official_server`，同时测试时应分开产物目录。
 
 `p2p` 会在同一 Rust 进程内监听 UDP 3478 提供 STUN/TURN，并使用 UDP
 49160-49200 作为 relay 端口；不依赖外部 coturn。局域网运行可以省略

@@ -359,7 +359,8 @@ where
                                 let handler = slot.handler.lock().await;
                                 handler.authorize_join(join)
                             };
-                            let authorization = authorization_future.await;
+                            let authorization =
+                                registry.bind_authorization(authorization_future).await;
                             claim_authorized_room(
                                 &registry,
                                 &slot.room_service,
@@ -399,7 +400,7 @@ where
                                     .lock()
                                     .await
                                     .refresh_start_membership(identity.clone());
-                                authorization.await
+                                registry.bind_authorization(authorization).await
                             },
                         )
                         .await?;

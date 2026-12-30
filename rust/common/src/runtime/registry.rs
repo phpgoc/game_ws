@@ -10,6 +10,7 @@ pub(super) struct GameSlot {
 
 /// 按 JOIN 中的 GameId 将连接分发到各自游戏运行时的注册表。
 pub struct GameRegistry {
+    official_scope: Option<Arc<dyn crate::OfficialTaskScope>>,
     pub(super) slots_by_game_id: HashMap<i32, Arc<GameSlot>>,
     pub(super) slots: Vec<Arc<GameSlot>>,
     pub(super) allow_unbound_single_game_requests: bool,
@@ -24,6 +25,7 @@ pub struct GameRegistry {
 impl Default for GameRegistry {
     fn default() -> Self {
         Self {
+            official_scope: None,
             slots_by_game_id: HashMap::new(),
             slots: Vec::new(),
             allow_unbound_single_game_requests: false,
@@ -41,6 +43,24 @@ impl GameRegistry {
     /// 创建空注册表。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 先固定实例，再注册所有游戏，避免不同房间继承不同的任务作用域。
+    pub fn new_with_official_scope(scope: Arc<dyn crate::OfficialTaskScope>) -> Self {
+        Self {
+            official_scope: Some(scope),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn bind_authorization(
+        &self,
+        work: JoinAuthorizationFuture,
+    ) -> JoinAuthorizationFuture {
+        match &self.official_scope {
+            Some(scope) => scope.authorize(work),
+            None => work,
+        }
     }
 
     /// 配置官方用户跨服务器房间占用缓存。
@@ -77,8 +97,9 @@ impl GameRegistry {
             );
         }
 
-        let room_service = Arc::new(Mutex::new(RoomService::with_ai_players_enabled(
+        let room_service = Arc::new(Mutex::new(RoomService::for_handler(
             handler.supports_ai_players(),
+            self.official_scope.clone(),
         )));
         let handler: Arc<Mutex<Box<dyn GameHandler>>> = Arc::new(Mutex::new(Box::new(handler)));
         let slot = Arc::new(GameSlot {

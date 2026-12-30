@@ -44,7 +44,7 @@ pub use game_state::{CommonGameState, GameState, SharedGameState};
 pub use logging::init_server_logging;
 pub use official::{
     OfficialCreationOutput, OfficialFinalizerOutput, OfficialMatchHandle, OfficialMatchInfo,
-    OfficialPlayerSession,
+    OfficialPlayerSession, OfficialTaskFuture, OfficialTaskScope,
 };
 pub use room::{
     ClientRequest, Delivery, Dispatch, GameLoopGuard, GameLoopRegistration, OfficialStartIdentity,

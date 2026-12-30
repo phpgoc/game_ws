@@ -8,11 +8,20 @@ use tokio::sync::watch;
 
 use crate::callback::{catch_callback, discard_callback_panic};
 
+pub type OfficialTaskFuture = futures_util::future::BoxFuture<'static, anyhow::Result<()>>;
+
+/// 由宿主绑定授权和后台任务的数据依赖。公共运行时不依赖私有数据库。
+pub trait OfficialTaskScope: Send + Sync + std::fmt::Debug + 'static {
+    fn authorize(&self, work: crate::JoinAuthorizationFuture) -> crate::JoinAuthorizationFuture;
+    fn background(&self, work: OfficialTaskFuture) -> OfficialTaskFuture;
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OfficialTasks(Arc<std::sync::Mutex<OfficialTaskState>>);
 
 #[derive(Debug, Default)]
 struct OfficialTaskState {
+    scope: Option<Arc<dyn OfficialTaskScope>>,
     closed: bool,
     tasks: tokio::task::JoinSet<anyhow::Result<()>>,
     failed_tasks: usize,
@@ -26,6 +35,13 @@ pub(crate) struct OfficialTaskDrain {
 }
 
 impl OfficialTasks {
+    pub(crate) fn new(scope: Option<Arc<dyn OfficialTaskScope>>) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(OfficialTaskState {
+            scope,
+            ..Default::default()
+        })))
+    }
+
     pub(crate) fn spawn(
         &self,
         runtime: &tokio::runtime::Handle,
@@ -40,7 +56,15 @@ impl OfficialTasks {
                 return false;
             }
             let Some(result) = state.tasks.try_join_next() else {
-                state.tasks.spawn_on(future, runtime);
+                if let Some(scope) = state.scope.clone() {
+                    // 在已登记的任务中调用宿主，不能持锁执行外部回调。
+                    let work = Box::pin(future);
+                    state
+                        .tasks
+                        .spawn_on(async move { scope.background(work).await }, runtime);
+                } else {
+                    state.tasks.spawn_on(future, runtime);
+                }
                 return true;
             };
             count_task_failure(&result, &mut state.failed_tasks);
