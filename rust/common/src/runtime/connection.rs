@@ -566,9 +566,10 @@ where
                             && room.room_key_of(session_id).as_deref()
                                 == Some(join.password.as_str())
                         {
-                            room.set_session_active_membership(
+                            room.refresh_session_membership(
                                 session_id,
                                 authorization.has_active_membership,
+                                &mut dispatch,
                             );
                         }
                         handler.after_common_request(

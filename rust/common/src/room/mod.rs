@@ -772,6 +772,16 @@ impl RoomService {
 
     /// 更新已入房人类座位的官方会员标记；AI 座位和无效会话不会被更新。
     pub fn set_session_active_membership(&mut self, session_id: SessionId, enabled: bool) -> bool {
+        self.refresh_session_membership(session_id, enabled, &mut Dispatch::default())
+    }
+
+    /// JOIN 或 START 复核时，已在托管的真人可能失去资格，旁观的客户端也需更新。
+    pub(crate) fn refresh_session_membership(
+        &mut self,
+        session_id: SessionId,
+        enabled: bool,
+        dispatch: &mut Dispatch,
+    ) -> bool {
         let Some(session) = self.sessions.get(&session_id) else {
             return false;
         };
@@ -784,8 +794,20 @@ impl RoomService {
         if entry.state.is_ai_position(position) {
             return false;
         }
+        let stop_takeover = !enabled && entry.state.is_ai_takeover_position(position);
         entry.state.set_member_position(position, enabled);
         entry.membership_checked_positions.insert(position);
+        if stop_takeover {
+            self.broadcast_connected(
+                &room_key,
+                WsCode::AWAY as i32,
+                WsPositionEvent {
+                    position: position as i32,
+                    is_ai_takeover: false,
+                },
+                dispatch,
+            );
+        }
         true
     }
 

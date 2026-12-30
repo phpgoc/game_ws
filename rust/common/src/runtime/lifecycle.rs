@@ -51,6 +51,7 @@ pub(super) fn handle_game_request(
 ) -> Result<Dispatch, GameRequestFailure> {
     let token = room.game_request_failure_token(session_id);
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut updates = Dispatch::default();
         if let Some(refresh_result) = refresh_start_membership {
             let Some((identity, authorization)) =
                 refresh_result.as_ref().filter(|(identity, authorization)| {
@@ -72,14 +73,19 @@ pub(super) fn handle_game_request(
                 );
             }
             // 建房开关只放宽房主的开局权限，不能作为 AI 托管的会员凭证。
-            if !room.set_session_active_membership(session_id, authorization.has_active_membership)
-                || !authorization.can_create_room
+            if !room.refresh_session_membership(
+                session_id,
+                authorization.has_active_membership,
+                &mut updates,
+            ) || !authorization.can_create_room
             {
-                return room.error_response(
+                let denied = room.error_response(
                     session_id,
                     request.route,
                     share_type_public::WsResponseCode::NO_PERMISSION,
                 );
+                updates.messages.extend(denied.messages);
+                return updates;
             }
         } else if room
             .room_key_of(session_id)
@@ -92,7 +98,12 @@ pub(super) fn handle_game_request(
                 share_type_public::WsResponseCode::NO_PERMISSION,
             );
         }
-        handler.handle_game_request(room, session_id, request)
+        let dispatch = handler.handle_game_request(room, session_id, request);
+        if updates.messages.is_empty() {
+            return dispatch;
+        }
+        updates.messages.extend(dispatch.messages);
+        updates
     }))
     .map_err(|panic| GameRequestFailure::new(token, panic))
 }

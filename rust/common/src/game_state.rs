@@ -26,10 +26,7 @@ pub struct CommonGameState {
     pub disconnected_positions: HashSet<usize>,
     /// 由服务器托管的虚拟玩家位置。AI 是房间成员，但不是 WebSocket session。
     pub ai_positions: HashSet<usize>,
-    /// Human positions with active official membership at their latest JOIN.
-    ///
-    /// This capability is cached for the room lifetime so AWAY, disconnect,
-    /// and turn-timeout handling never need to query the data service again.
+    /// 真人最近一次 JOIN 或房主 START 复核的会员资格。离开、断线、超时只读快照。
     pub member_positions: HashSet<usize>,
     /// Human seats temporarily controlled by game AI on the official server.
     ///
@@ -318,7 +315,7 @@ impl CommonGameState {
     pub fn is_ai_takeover_position(&self, pos: usize) -> bool {
         self.ai_takeover_positions.contains(&pos)
     }
-    /// 判断指定座位在最近一次加入时是否拥有有效官方会员资格。
+    /// 判断指定座位在最近一次授权时是否拥有有效官方会员资格。
     pub fn is_member_position(&self, pos: usize) -> bool {
         self.member_positions.contains(&pos)
     }
@@ -345,7 +342,9 @@ impl CommonGameState {
         let changed = if enabled {
             self.member_positions.insert(pos)
         } else {
-            self.member_positions.remove(&pos)
+            // 资格失效时立即停止会员托管，但保留离开和断线状态。
+            let takeover = self.ai_takeover_positions.remove(&pos);
+            self.member_positions.remove(&pos) || takeover
         };
         self.record_seat_control_change(pos, changed)
     }

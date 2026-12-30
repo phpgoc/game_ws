@@ -304,6 +304,50 @@ async fn join_and_start_share_authorization_capacity_across_games() {
 }
 
 #[tokio::test]
+async fn delayed_authorization_does_not_start_a_recreated_room_with_the_same_owner() {
+    let mut server = Server::start().await;
+    let mut owner = server.client().await;
+    join(&mut owner, GameId::LANDLORD, "owner").await;
+    response(&mut owner, Routes::JOIN, WsResponseCode::JOINED).await;
+    send(&mut owner, Routes::START, serde_json::json!({})).await;
+    server.began((GameId::LANDLORD, "START")).await;
+
+    let key = "room-owner";
+    {
+        let mut room = server.games[0].room_service.lock().await;
+        let session = room.connected_session_ids(key)[0];
+        let old = room.room_identity(key).unwrap();
+        room.retire_room(key, false, None).unwrap();
+        room.handle_common_request_with_game_identity(
+            session,
+            &ClientRequest {
+                route: Routes::JOIN as i32,
+                data: serde_json::json!({
+                    "game_id": GameId::LANDLORD, "name": "owner",
+                    "password": key, "session_id": "test-session-token"
+                }),
+            },
+            |game| game == GameId::LANDLORD,
+            Some(1),
+            || (GameSettings::new(1, 4), HashMap::new()),
+        )
+        .unwrap();
+        assert_ne!(room.room_identity(key).unwrap(), old);
+        assert_eq!(room.official_start_identity(session).unwrap().user_id, 1);
+    }
+    server.probe.release.add_permits(1);
+    response(&mut owner, Routes::START, WsResponseCode::NO_PERMISSION).await;
+    assert!(
+        !server.games[0]
+            .room_service
+            .lock()
+            .await
+            .room_position_has_active_membership(key, 0)
+    );
+    server.finish().await;
+}
+
+#[tokio::test]
 async fn disconnect_cancels_queued_query_before_its_constructor_runs() {
     let mut server = Server::start().await;
     let mut first = server.client().await;
