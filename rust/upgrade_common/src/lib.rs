@@ -13,7 +13,7 @@ mod trump;
 
 pub use card::{Card, CardDecodeError, Rank, Suit, largest_identity_group_size};
 pub use level::{STANDARD_LEVEL_RANKS, level_rank_path, next_level_rank};
-pub use round_cards::{Bounds, RoundCards, RoundView, SeatInventory};
+pub use round_cards::{Bounds, FollowStructure, RoundCards, RoundView, SeatInventory};
 pub use score::{
     ScoreLevelError, ScoreOutcome, ScoreProgression, ScoreSide, next_four_player_dealer,
 };

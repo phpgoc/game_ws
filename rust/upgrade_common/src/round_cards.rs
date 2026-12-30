@@ -45,6 +45,13 @@ struct FollowEvidence {
     count: u8,
 }
 
+/// 裁判要求跟牌者尽量满足的同门结构。只使用实际领出的牌型。
+#[derive(Debug, Clone, Copy)]
+pub enum FollowStructure {
+    LargestGroup(usize),
+    Pairs(usize),
+}
+
 /// 一局一份公开牌账。只接收规则牌堆与裁判已经接受的出牌、公开的甩牌结果。
 /// 副本 ID 用于确认哪张亮牌已经打出；同牌面计数则在座位视角里计算。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +104,21 @@ impl RoundCards {
         lead: Option<(Option<Suit>, usize, bool)>,
         group_of: impl Fn(i32) -> Option<Suit>,
     ) {
+        let lead = lead.map(|(group, width, atomic)| {
+            let required = if atomic { width } else { 1 };
+            (group, width, FollowStructure::LargestGroup(required))
+        });
+        self.record_play_with_structure(seat, cards, failed_throw, lead, group_of);
+    }
+
+    pub fn record_play_with_structure(
+        &mut self,
+        seat: usize,
+        cards: &[i32],
+        failed_throw: Option<&[i32]>,
+        lead: Option<(Option<Suit>, usize, FollowStructure)>,
+        group_of: impl Fn(i32) -> Option<Suit>,
+    ) {
         let Some(exposed) = self.exposed.get_mut(seat) else {
             return;
         };
@@ -111,7 +133,12 @@ impl RoundCards {
             exposed.set(id, false);
         }
         let caps = &mut self.copy_caps[seat];
-        if let Some((group, width, true)) = lead {
+        if let Some((group, _, requirement)) = lead
+            && !matches!(
+                requirement,
+                FollowStructure::LargestGroup(0 | 1) | FollowStructure::Pairs(0)
+            )
+        {
             let mut matched = [0_u8; IDENTITIES];
             for &id in cards {
                 if group_of(id) == group
@@ -120,15 +147,7 @@ impl RoundCards {
                     matched[card.identity() as usize] += 1;
                 }
             }
-            let largest = matched.into_iter().max().unwrap_or(0);
-            // 领同身份组，裁判要求尽量跟相同重数。跟不出时给同门各牌面加上界。
-            if usize::from(largest) < width {
-                for id in 1..IDENTITIES {
-                    if group_of(id as i32) == group {
-                        caps[id] = caps[id].min(largest);
-                    }
-                }
-            }
+            requirement.limit_copies(caps, &matched, group, &group_of);
         }
         for &id in cards {
             if let Ok(card) = Card::try_from(id) {
@@ -230,6 +249,38 @@ impl RoundCards {
 
     pub fn showed_trump_on_short_follow(&self, seat: usize) -> bool {
         self.showed_trump_on_short_follow[seat]
+    }
+}
+
+impl FollowStructure {
+    fn limit_copies(
+        self,
+        caps: &mut [u8; IDENTITIES],
+        matched: &[u8; IDENTITIES],
+        group: Option<Suit>,
+        group_of: impl Fn(i32) -> Option<Suit>,
+    ) {
+        // 这里算出牌前的上界，随后 record_play_with_structure 会扣掉本次实出的副本。
+        let largest = matched.iter().copied().max().unwrap_or(0);
+        match self {
+            Self::LargestGroup(required) if usize::from(largest) >= required => return,
+            Self::Pairs(required)
+                if matched.iter().map(|&n| usize::from(n / 2)).sum::<usize>() >= required =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        for id in 1..IDENTITIES {
+            if group_of(id as i32) == group {
+                let limit = match self {
+                    Self::LargestGroup(_) => largest,
+                    // 对数不足时所有对子都已跟出。跟一对仍能留第三张，跟一张则不能再有同牌。
+                    Self::Pairs(_) => matched[id] / 2 * 2 + 1,
+                };
+                caps[id] = caps[id].min(limit);
+            }
+        }
     }
 }
 

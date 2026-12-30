@@ -69,6 +69,31 @@ fn public_round_ledger_bounds_follow_obligations_and_fixed_copies() {
 }
 
 #[test]
+fn a_short_pair_follow_can_leave_the_third_copy_but_no_more_pairs() {
+    let deck = (0..3).flat_map(|copy| (1..=54).map(move |id| id + copy * 100));
+    let mut round = RoundCards::new(deck, [Some(39); 4]);
+    let spade = Some(Suit::Spade);
+    for (seat, cards) in [(1, [3, 103, 4, 5]), (2, [6, 106, 7, 107])] {
+        round.record_play_with_structure(
+            seat,
+            &cards,
+            None,
+            Some((spade, 4, FollowStructure::Pairs(2))),
+            id_group,
+        );
+    }
+    let own = (14..=52).collect::<Vec<_>>();
+    let view = round.view(0, &own, None, 6).unwrap();
+    let card = |id| Card::try_from(id).unwrap();
+    let short = view.seat(1, group).unwrap();
+    assert_eq!(short.copies(card(3)).max, 1);
+    assert_eq!(short.copies(card(4)).max, 0);
+    assert_eq!(short.copies(card(8)).max, 1);
+    assert_eq!(short.copies(card(1)).max, 3);
+    assert_eq!(view.seat(2, group).unwrap().copies(card(8)).max, 3);
+}
+
+#[test]
 fn public_round_ledger_uses_constant_memory_and_keeps_old_snapshot() {
     let mut round = std::sync::Arc::new(RoundCards::new([4, 104], [Some(1), Some(1), None, None]));
     let old = round.clone();

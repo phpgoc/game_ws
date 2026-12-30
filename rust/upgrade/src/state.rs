@@ -12,8 +12,8 @@ use share_type_public::{
     WsUpgradeTrumpDeclaration,
 };
 use upgrade_common::{
-    Card, Rank, RoundCards, ScoreOutcome, ScoreProgression, ScoreSide, Suit, level_rank_path,
-    next_four_player_dealer, next_level_rank,
+    Card, FollowStructure, Rank, RoundCards, ScoreOutcome, ScoreProgression, ScoreSide, Suit,
+    level_rank_path, next_four_player_dealer, next_level_rank,
 };
 use ws_common::{CommonGameState, GameState};
 
@@ -635,7 +635,7 @@ impl UpgradeGameState {
         let mut played_cards = cards;
         let mut failed_throw = None;
         let decoded = Self::cards_from_ids(&played_cards)?;
-        if self.current_trick.is_empty() {
+        let lead = if self.current_trick.is_empty() {
             let Some(lead_combo) = combo::classify(&decoded, rules) else {
                 return Err("invalid play shape");
             };
@@ -668,6 +668,7 @@ impl UpgradeGameState {
                 });
                 played_cards = fallback_ids;
             }
+            None
         } else {
             let lead_cards = Self::cards_from_ids(&self.current_trick[0].cards)?;
             let Some(lead_combo) = combo::classify(&lead_cards, rules) else {
@@ -681,7 +682,13 @@ impl UpgradeGameState {
             ) {
                 return Err("illegal follow");
             }
-        }
+            // 跟牌评分按从大到小的同身份组件逐项比较，第一项必须尽量跟足。
+            Some((
+                lead_combo.group,
+                lead_cards.len(),
+                FollowStructure::LargestGroup(lead_combo.multiplicities[0]),
+            ))
+        };
         remove_cards(
             self.hands.get_mut(&position).ok_or("hand missing")?,
             &played_cards,
@@ -706,19 +713,7 @@ impl UpgradeGameState {
                     .ok()
                     .and_then(|card| combo::card_group(card, rules))
             };
-            let lead = self.current_trick.first().and_then(|lead| {
-                lead.cards.first().map(|&first| {
-                    let atomic = lead.cards.len() > 1
-                        && Card::try_from(first).is_ok_and(|first| {
-                            lead.cards.iter().all(|&id| {
-                                Card::try_from(id)
-                                    .is_ok_and(|card| card.identity() == first.identity())
-                            })
-                        });
-                    (group_of(first), lead.cards.len(), atomic)
-                })
-            });
-            Arc::make_mut(memory).record_play(
+            Arc::make_mut(memory).record_play_with_structure(
                 position,
                 &played.cards,
                 failed_throw.as_ref().map(|_| attempted_cards.as_slice()),

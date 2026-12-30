@@ -11,7 +11,7 @@ use share_type_public::{
     WsTractorPlayerHandCount, WsTractorTableSnapshotEvent, WsTractorTrumpDeclaration,
 };
 use upgrade_common::{
-    Card, Rank, RoundCards, ScoreOutcome, ScoreProgression, Suit, card_is_trump,
+    Card, FollowStructure, Rank, RoundCards, ScoreOutcome, ScoreProgression, Suit, card_is_trump,
     compact_plain_rank_position, next_four_player_dealer, next_level_rank, trump_order_position,
 };
 use ws_common::{CommonGameState, GameState};
@@ -1024,7 +1024,8 @@ impl TractorGameState {
         }
         let attempted_cards = cards.clone();
         let mut failed_throw = false;
-        match self.lead_combo() {
+        let lead_combo = self.lead_combo();
+        match lead_combo {
             None => {
                 // Leading: singles, pairs, tractors and same-group throws are
                 // accepted. A challenged throw is reduced by the referee to its
@@ -1057,17 +1058,17 @@ impl TractorGameState {
                     .then(|| decoded_card(id).suit())
                     .flatten()
             };
-            let lead = self.current_trick.first().and_then(|lead| {
-                lead.cards.first().map(|&first| {
-                    let atomic = lead.cards.len() > 1
-                        && lead
-                            .cards
-                            .iter()
-                            .all(|&id| base_card(id) == base_card(first));
-                    (group_of(first), lead.cards.len(), atomic)
-                })
+            let lead = lead_combo.map(|lead| {
+                let structure = match lead.kind {
+                    combo::ComboKind::Triple => FollowStructure::LargestGroup(3),
+                    // 连三缺组时有连对优先级，不能从跟出连对反推没有三张。
+                    combo::ComboKind::Titanic(_) => FollowStructure::LargestGroup(2),
+                    kind => FollowStructure::Pairs(kind.required_pairs()),
+                };
+                let group = group_of(self.current_trick[0].cards[0]);
+                (group, lead.kind.card_count(), structure)
             });
-            Arc::make_mut(memory).record_play(
+            Arc::make_mut(memory).record_play_with_structure(
                 position,
                 &played.cards,
                 failed_throw.then_some(attempted_cards.as_slice()),

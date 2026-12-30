@@ -817,14 +817,7 @@ pub fn follow_is_legal(hand: &[i32], cards: &[i32], lead: &Combo, rules: &Tracto
     }
 
     // Pair preservation: when the lead needs pairs, honour available group pairs.
-    let required_pairs = match lead.kind {
-        ComboKind::Single => 0,
-        ComboKind::Pair => 1,
-        ComboKind::Triple => 1,
-        ComboKind::Tractor(n) => n,
-        ComboKind::Titanic(_) => 0,
-        ComboKind::Throw { pairs, .. } => pairs,
-    };
+    let required_pairs = lead.kind.required_pairs();
     if required_pairs > 0 {
         let pairs_in_hand = count_group_pairs(hand, lead_suit, rules);
         let must_use_pairs = required_pairs.min(pairs_in_hand);
@@ -1441,6 +1434,14 @@ pub fn trick_winner(trick: &[WsTractorPlayedCards], rules: &TractorRules) -> Opt
 }
 
 impl ComboKind {
+    pub(crate) fn required_pairs(self) -> usize {
+        match self {
+            Self::Single | Self::Titanic(_) => 0,
+            Self::Pair | Self::Triple => 1,
+            Self::Tractor(pairs) | Self::Throw { pairs, .. } => pairs,
+        }
+    }
+
     pub fn card_count(self) -> usize {
         match self {
             ComboKind::Single => 1,
