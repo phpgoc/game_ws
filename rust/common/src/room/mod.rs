@@ -45,6 +45,7 @@ pub use model::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OfficialStartIdentity {
+    room: RoomIdentity,
     pub room_key: String,
     pub session_id: String,
     pub user_id: i32,
@@ -814,22 +815,12 @@ impl RoomService {
         let entry = self.rooms.get(room_key)?;
         (entry.official_user_ids_by_position.get(&0) == Some(&user_id)).then(|| {
             OfficialStartIdentity {
+                room: RoomIdentity(Arc::downgrade(&entry.identity)),
                 room_key: room_key.clone(),
                 session_id: session_token.clone(),
                 user_id,
             }
         })
-    }
-
-    /// 确认异步开局授权期间，发起者仍是同一房间的同一官方房主。
-    pub fn is_same_official_start_identity(
-        &self,
-        session_id: SessionId,
-        room_key: &str,
-        user_id: i32,
-    ) -> bool {
-        self.official_start_identity(session_id)
-            .is_some_and(|identity| identity.room_key == room_key && identity.user_id == user_id)
     }
 
     /// 判断房间中指定座位是否处于 AI 临时接管状态。

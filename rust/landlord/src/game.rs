@@ -133,16 +133,6 @@ impl LandlordGameHandler {
                 WsResponseCode::NOT_IN_RANGE,
             );
         }
-        if cfg!(feature = "official")
-            && room_service.room_position_has_membership_record(&room_key, 0)
-            && !room_service.room_position_has_active_membership(&room_key, 0)
-        {
-            return room_service.error_response(
-                session_id,
-                Routes::START as i32,
-                WsResponseCode::NO_PERMISSION,
-            );
-        }
 
         let Some(mut shared_common_state) = room_service.room_common_state(&room_key) else {
             return room_service.error_response(
@@ -487,11 +477,8 @@ impl GameHandler for LandlordGameHandler {
     }
 
     #[cfg(feature = "official")]
-    fn authorize_join(
-        &self,
-        join: &share_type_public::WsJoinRequest,
-    ) -> ws_common::JoinAuthorizationFuture {
-        Box::pin(crate::official::authorize_join(join.session_id.clone()))
+    fn official_authorizer(&self) -> Option<fn(String) -> ws_common::JoinAuthorizationFuture> {
+        Some(|session| Box::pin(crate::official::authorize_join(session)))
     }
 
     fn after_common_request(

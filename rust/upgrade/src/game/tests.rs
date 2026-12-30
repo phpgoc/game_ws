@@ -71,7 +71,7 @@ fn room_join_accepts_upgrade_and_rejects_tractor() {
 
 #[cfg(feature = "official")]
 #[test]
-fn official_nonmember_owner_cannot_start_a_full_room() {
+fn official_start_checks_owner_without_requiring_member_takeover() {
     let handler = UpgradeGameHandler::default();
     let mut room = RoomService::with_ai_players_enabled(false);
     for session_id in 1..=4 {
@@ -82,18 +82,19 @@ fn official_nonmember_owner_cannot_start_a_full_room() {
         });
         assert!(room.set_session_active_membership(session_id, false));
     }
-    let denied = handler.handle_start(&mut room, 1);
+    assert!(room.set_session_active_membership(2, true));
+    let denied = handler.handle_start(&mut room, 2);
     assert_eq!(
         response_code(&denied),
         Some(WsResponseCode::NO_PERMISSION as i32)
     );
     assert!(handler.state("upgrade-room").is_none());
 
-    // 只有房主需要会员，更新该座位的资格后可以直接在原房间开局。
-    assert!(room.set_session_active_membership(1, true));
+    // 公共运行时已复核房主开局权限，游戏不再用托管资格代替开局权限。
     let started = handler.handle_start(&mut room, 1);
     assert_eq!(response_code(&started), Some(WsResponseCode::OK as i32));
     assert!(handler.state("upgrade-room").is_some());
+    assert!(!room.room_position_has_active_membership("upgrade-room", 0));
 }
 
 #[test]

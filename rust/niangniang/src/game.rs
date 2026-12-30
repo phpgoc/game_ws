@@ -184,12 +184,6 @@ impl NiangniangHandler {
                 return service.error_response(session, route, WsResponseCode::NOT_IN_RANGE);
             }
         }
-        if cfg!(feature = "official")
-            && service.room_position_has_membership_record(&key, 0)
-            && !service.room_position_has_active_membership(&key, 0)
-        {
-            return service.error_response(session, route, WsResponseCode::NO_PERMISSION);
-        }
         // 连续局沿用同一场比赛、双方级数与下一局贡牌。
         if let Some(round) = self.state(&key) {
             let mut round = round.lock().unwrap();
@@ -297,19 +291,9 @@ impl GameHandler for NiangniangHandler {
             ]),
         )
     }
-    fn authorize_join(
-        &self,
-        join: &share_type_public::WsJoinRequest,
-    ) -> ws_common::JoinAuthorizationFuture {
-        #[cfg(feature = "official")]
-        {
-            Box::pin(crate::official::authorize_join(join.session_id.clone()))
-        }
-        #[cfg(not(feature = "official"))]
-        {
-            let _ = join;
-            Box::pin(async { ws_common::JoinAuthorization::ALLOW_NONMEMBER })
-        }
+    #[cfg(feature = "official")]
+    fn official_authorizer(&self) -> Option<fn(String) -> ws_common::JoinAuthorizationFuture> {
+        Some(|session| Box::pin(crate::official::authorize_join(session)))
     }
     fn set_context(&mut self, senders: SessionSenders, service: Arc<AsyncMutex<RoomService>>) {
         self.senders = Some(senders);

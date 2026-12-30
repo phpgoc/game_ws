@@ -44,9 +44,15 @@ impl GameHandler for PartialMutationHandler {
     }
     fn refresh_start_membership(
         &self,
-        _: crate::OfficialStartIdentity,
+        identity: crate::OfficialStartIdentity,
     ) -> crate::StartAuthorizationFuture {
-        Box::pin(async { true })
+        Box::pin(async move {
+            crate::JoinAuthorization {
+                user_id: Some(identity.user_id),
+                has_active_membership: true,
+                ..crate::JoinAuthorization::ALLOW_NONMEMBER
+            }
+        })
     }
     fn game_id(&self) -> GameId {
         GameId::LANDLORD

@@ -255,7 +255,16 @@ impl GameHandler for StartMembershipRuntimeHandler {
         identity: OfficialStartIdentity,
     ) -> StartAuthorizationFuture {
         let current_membership = Arc::clone(&self.current_membership);
-        Box::pin(async move { identity.user_id == 7 && current_membership.load(Ordering::SeqCst) })
+        Box::pin(async move {
+            assert_eq!(identity.user_id, 7);
+            let active = current_membership.load(Ordering::SeqCst);
+            JoinAuthorization {
+                user_id: Some(7),
+                can_create_room: active,
+                has_active_membership: active,
+                ..JoinAuthorization::ALLOW_NONMEMBER
+            }
+        })
     }
 
     fn build_game_state(&self) -> Box<dyn ws_common::GameState> {

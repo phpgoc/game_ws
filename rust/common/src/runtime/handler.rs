@@ -22,7 +22,7 @@ impl JoinAuthorization {
 pub type JoinAuthorizationFuture =
     Pin<Box<dyn Future<Output = JoinAuthorization> + Send + 'static>>;
 
-pub type StartAuthorizationFuture = Pin<Box<dyn Future<Output = bool> + Send + 'static>>;
+pub type StartAuthorizationFuture = JoinAuthorizationFuture;
 
 pub trait GameHandler: Send + 'static {
     /// 注册到当前服务的全部游戏编号；同一处理器的多个玩法共享房间服务。
@@ -49,19 +49,37 @@ pub trait GameHandler: Send + 'static {
         // without breaking older clients that still send it.
     }
 
-    fn authorize_join(&self, _join: &share_type_public::WsJoinRequest) -> JoinAuthorizationFuture {
-        Box::pin(async { JoinAuthorization::ALLOW_NONMEMBER })
+    /// 官方服用同一份会话授权决定建房和开局，自建服不依赖官方账号。
+    fn official_authorizer(&self) -> Option<fn(String) -> JoinAuthorizationFuture> {
+        None
+    }
+
+    fn authorize_join(&self, join: &share_type_public::WsJoinRequest) -> JoinAuthorizationFuture {
+        match self.official_authorizer() {
+            Some(authorize) => authorize(join.session_id.clone()),
+            None => Box::pin(async { JoinAuthorization::ALLOW_NONMEMBER }),
+        }
     }
 
     fn requires_start_membership_refresh(&self) -> bool {
-        false
+        self.official_authorizer().is_some()
     }
 
     fn refresh_start_membership(
         &self,
-        _identity: OfficialStartIdentity,
+        identity: OfficialStartIdentity,
     ) -> StartAuthorizationFuture {
-        Box::pin(async { false })
+        match self.official_authorizer() {
+            Some(authorize) => authorize(identity.session_id),
+            None => Box::pin(async {
+                JoinAuthorization {
+                    can_create_room: false,
+                    can_join_existing_room: false,
+                    has_active_membership: false,
+                    user_id: None,
+                }
+            }),
+        }
     }
 
     fn supports_ai_players(&self) -> bool {

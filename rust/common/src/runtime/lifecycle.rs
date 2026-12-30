@@ -47,18 +47,15 @@ pub(super) fn handle_game_request(
     handler: &mut dyn GameHandler,
     session_id: SessionId,
     request: ClientRequest,
-    refresh_start_membership: Option<&Option<(OfficialStartIdentity, bool)>>,
+    refresh_start_membership: Option<&Option<(OfficialStartIdentity, super::JoinAuthorization)>>,
 ) -> Result<Dispatch, GameRequestFailure> {
     let token = room.game_request_failure_token(session_id);
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Some(refresh_result) = refresh_start_membership {
-            let Some((identity, has_active_membership)) =
-                refresh_result.as_ref().filter(|(identity, _)| {
-                    room.is_same_official_start_identity(
-                        session_id,
-                        &identity.room_key,
-                        identity.user_id,
-                    )
+            let Some((identity, authorization)) =
+                refresh_result.as_ref().filter(|(identity, authorization)| {
+                    authorization.user_id == Some(identity.user_id)
+                        && room.official_start_identity(session_id).as_ref() == Some(identity)
                 })
             else {
                 return room.error_response(
@@ -74,8 +71,10 @@ pub(super) fn handle_game_request(
                     share_type_public::WsResponseCode::NO_PERMISSION,
                 );
             }
-            room.set_session_active_membership(session_id, *has_active_membership);
-            if !*has_active_membership {
+            // 建房开关只放宽房主的开局权限，不能作为 AI 托管的会员凭证。
+            if !room.set_session_active_membership(session_id, authorization.has_active_membership)
+                || !authorization.can_create_room
+            {
                 return room.error_response(
                     session_id,
                     request.route,

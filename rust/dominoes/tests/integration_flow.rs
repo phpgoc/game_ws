@@ -81,11 +81,17 @@ impl GameHandler for TestAiDominoesHandler {
     ) -> ws_common::StartAuthorizationFuture {
         let active_membership = Arc::clone(&self.active_membership);
         Box::pin(async move {
-            !identity.session_id.is_empty()
+            let active = !identity.session_id.is_empty()
                 && active_membership
                     .lock()
                     .expect("test membership lock")
-                    .contains(&identity.user_id)
+                    .contains(&identity.user_id);
+            JoinAuthorization {
+                user_id: Some(identity.user_id),
+                can_create_room: active,
+                has_active_membership: active,
+                ..JoinAuthorization::ALLOW_NONMEMBER
+            }
         })
     }
 

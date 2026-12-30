@@ -164,12 +164,6 @@ impl WhoIsLandlordHandler {
                 return service.error_response(session, route, WsResponseCode::NOT_IN_RANGE);
             }
         }
-        if cfg!(feature = "official")
-            && service.room_position_has_membership_record(&key, 0)
-            && !service.room_position_has_active_membership(&key, 0)
-        {
-            return service.error_response(session, route, WsResponseCode::NO_PERMISSION);
-        }
         service.clear_room_game_state(&key);
         // A fresh common handle prevents delayed work from a previous round touching this one.
         let common = service
@@ -235,19 +229,9 @@ impl GameHandler for WhoIsLandlordHandler {
     fn build_room_settings(&self) -> ws_common::SettingsBuilderResult {
         (GameSettings::new(3, 3), HashMap::new())
     }
-    fn authorize_join(
-        &self,
-        join: &share_type_public::WsJoinRequest,
-    ) -> ws_common::JoinAuthorizationFuture {
-        #[cfg(feature = "official")]
-        {
-            Box::pin(crate::official::authorize_join(join.session_id.clone()))
-        }
-        #[cfg(not(feature = "official"))]
-        {
-            let _ = join;
-            Box::pin(async { ws_common::JoinAuthorization::ALLOW_NONMEMBER })
-        }
+    #[cfg(feature = "official")]
+    fn official_authorizer(&self) -> Option<fn(String) -> ws_common::JoinAuthorizationFuture> {
+        Some(|session| Box::pin(crate::official::authorize_join(session)))
     }
     fn set_context(&mut self, senders: SessionSenders, service: Arc<AsyncMutex<RoomService>>) {
         self.senders = Some(senders);

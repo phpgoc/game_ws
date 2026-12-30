@@ -95,8 +95,19 @@ impl GameHandler for Handler {
         true
     }
 
-    fn refresh_start_membership(&self, _: OfficialStartIdentity) -> StartAuthorizationFuture {
-        self.probe.query(self.game, "START", true)
+    fn refresh_start_membership(
+        &self,
+        identity: OfficialStartIdentity,
+    ) -> StartAuthorizationFuture {
+        self.probe.query(
+            self.game,
+            "START",
+            JoinAuthorization {
+                user_id: Some(identity.user_id),
+                has_active_membership: true,
+                ..JoinAuthorization::ALLOW_NONMEMBER
+            },
+        )
     }
 
     fn handle_game_request(

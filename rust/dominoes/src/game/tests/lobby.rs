@@ -280,7 +280,7 @@ fn terminal_swap_and_quit_clear_results_but_an_invalid_swap_keeps_them() {
 
 #[cfg(feature = "official")]
 #[test]
-fn official_start_requires_active_membership_in_owner_seat() {
+fn official_start_checks_owner_without_requiring_member_takeover() {
     let mut handler = DominoesGameHandler::default();
     let mut rooms = RoomService::with_ai_players_enabled(true);
     for session in 1..=3 {
@@ -288,13 +288,14 @@ fn official_start_requires_active_membership_in_owner_seat() {
     }
 
     assert!(rooms.set_session_active_membership(1, false));
-    let denied = request(&mut handler, &mut rooms, 1, Routes::START, json!({}));
+    assert!(rooms.set_session_active_membership(2, true));
+    let denied = request(&mut handler, &mut rooms, 2, Routes::START, json!({}));
     assert_response(&denied, Routes::START, WsResponseCode::NO_PERMISSION);
     assert!(handler.state_for_room(&rooms, ROOM).is_none());
 
-    assert!(rooms.set_session_active_membership(1, true));
     let started = request(&mut handler, &mut rooms, 1, Routes::START, json!({}));
     assert_response(&started, Routes::START, WsResponseCode::OK);
+    assert!(!rooms.room_position_has_active_membership(ROOM, 0));
 }
 
 #[test]

@@ -165,9 +165,15 @@ impl GameHandler for Handler {
     }
     fn refresh_start_membership(
         &self,
-        _: crate::OfficialStartIdentity,
+        identity: crate::OfficialStartIdentity,
     ) -> crate::StartAuthorizationFuture {
-        Box::pin(async { true })
+        Box::pin(async move {
+            crate::JoinAuthorization {
+                user_id: Some(identity.user_id),
+                has_active_membership: true,
+                ..crate::JoinAuthorization::ALLOW_NONMEMBER
+            }
+        })
     }
     fn set_context(&mut self, senders: SessionSenders, _: Arc<Mutex<RoomService>>) {
         self.context.take().unwrap().send(senders).ok().unwrap();

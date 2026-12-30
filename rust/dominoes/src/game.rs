@@ -210,12 +210,6 @@ impl DominoesGameHandler {
         if !room_service.room_is_ready_to_start(&room_key) {
             return room_service.error_response(session_id, route, WsResponseCode::NOT_IN_RANGE);
         }
-        if cfg!(feature = "official")
-            && room_service.room_position_has_membership_record(&room_key, 0)
-            && !room_service.room_position_has_active_membership(&room_key, 0)
-        {
-            return room_service.error_response(session_id, route, WsResponseCode::NO_PERMISSION);
-        }
         // 复用其他游戏的重开流程，保留成员/托管信息，让旧循环继续持有原停止状态。
         let Some(common) = room_service.reset_room_common_state_for_new_game(&room_key) else {
             return room_service.error_response(session_id, route, WsResponseCode::NOT_IN_RANGE);
@@ -517,38 +511,9 @@ impl GameHandler for DominoesGameHandler {
         cfg!(feature = "official")
     }
 
-    fn authorize_join(
-        &self,
-        join: &share_type_public::WsJoinRequest,
-    ) -> ws_common::JoinAuthorizationFuture {
-        #[cfg(feature = "official")]
-        {
-            Box::pin(crate::official::authorize_join(join.session_id.clone()))
-        }
-        #[cfg(not(feature = "official"))]
-        {
-            let _ = join;
-            Box::pin(async { ws_common::JoinAuthorization::ALLOW_NONMEMBER })
-        }
-    }
-
-    fn requires_start_membership_refresh(&self) -> bool {
-        cfg!(feature = "official")
-    }
-
-    fn refresh_start_membership(
-        &self,
-        identity: ws_common::OfficialStartIdentity,
-    ) -> ws_common::StartAuthorizationFuture {
-        #[cfg(feature = "official")]
-        {
-            Box::pin(crate::official::authorize_start(identity))
-        }
-        #[cfg(not(feature = "official"))]
-        {
-            let _ = identity;
-            Box::pin(async { false })
-        }
+    #[cfg(feature = "official")]
+    fn official_authorizer(&self) -> Option<fn(String) -> ws_common::JoinAuthorizationFuture> {
+        Some(|session| Box::pin(crate::official::authorize_join(session)))
     }
 
     fn after_common_request(
