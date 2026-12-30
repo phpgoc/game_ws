@@ -67,6 +67,28 @@ async fn check_disconnect(end: Disconnect) {
         .unwrap();
     budget_is(&budgets.inbound, 0).await;
 
+    // 通过后续 Ping 的回包确认半条消息已经读入，避免断连先于分片到达。
+    const FRAGMENT: usize = 16 * 1024;
+    client
+        .send(Message::Frame(Frame::message(
+            vec![b'x'; FRAGMENT],
+            OpCode::Data(Data::Text),
+            false,
+        )))
+        .await
+        .unwrap();
+    client.send(Message::Ping(vec![42].into())).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(client.next().await.unwrap().unwrap(), Message::Pong(data) if data[..] == [42]) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("reader must process the fragment before cancellation");
+    assert!(budgets.inbound_transport.available_permits() <= MAX_RUNTIME_BYTES - FRAGMENT);
+
     let mut client = Some(client);
     match end {
         Disconnect::Close => client.as_mut().unwrap().close(None).await.unwrap(),
@@ -81,7 +103,11 @@ async fn check_disconnect(end: Disconnect) {
         Disconnect::InboundOverflow => client
             .as_mut()
             .unwrap()
-            .send(Message::Text("overflow".into()))
+            .send(Message::Frame(Frame::message(
+                b"overflow".to_vec(),
+                OpCode::Data(Data::Continue),
+                true,
+            )))
             .await
             .unwrap(),
         Disconnect::Stop => {
@@ -102,12 +128,15 @@ async fn check_disconnect(end: Disconnect) {
         true
     };
     let released = tokio::time::timeout(Duration::from_millis(500), async {
-        while budgets.inbound.available_permits() != AVAILABLE {
+        while budgets.inbound.available_permits() != AVAILABLE
+            || budgets.inbound_transport.available_permits() != MAX_RUNTIME_BYTES
+        {
             tokio::task::yield_now().await;
         }
     })
     .await
     .is_ok();
+    let remaining = MAX_RUNTIME_BYTES - budgets.inbound_transport.available_permits();
     assert_eq!(
         locked.memberships.len(),
         2,
@@ -144,6 +173,6 @@ async fn check_disconnect(end: Disconnect) {
     );
     assert!(
         released,
-        "cancelled frames must release their budget before room cleanup can lock"
+        "queued and partial frames must release their budget before room cleanup; {remaining} transport bytes still held"
     );
 }

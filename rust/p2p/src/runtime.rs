@@ -491,7 +491,6 @@ async fn handle_connection(
     let writer_disconnect = disconnect.clone();
     let reader_disconnect = disconnect.clone();
     let heartbeat_disconnect = disconnect.clone();
-    let reader_read_budget = read_budget.clone();
     let (incoming_tx, mut incoming) =
         message_channel(INBOUND_QUEUE_CAPACITY, MAX_INBOUND_BYTES, disconnect);
     let incoming_tx = incoming_tx.with_runtime_budget(Arc::clone(&queue_budgets.inbound));
@@ -505,7 +504,7 @@ async fn handle_connection(
         async move {
             let mut rate_limiter = MessageRateLimiter::new();
             loop {
-                let frame = match reader_read_budget
+                let frame = match read_budget
                     .read_with_timeout(idle_timeout, source.next())
                     .await
                 {
@@ -534,7 +533,7 @@ async fn handle_connection(
                     _ => {}
                 }
                 if incoming_tx
-                    .send_with_transport_budget(frame, reader_read_budget.take())
+                    .send_with_transport_budget(frame, read_budget.take())
                     .is_err()
                 {
                     tracing::warn!(
@@ -544,7 +543,7 @@ async fn handle_connection(
                     break;
                 }
             }
-            reader_read_budget.clear();
+            read_budget.clear();
         },
         reader_disconnect,
     );
