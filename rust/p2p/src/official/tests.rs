@@ -46,9 +46,13 @@ fn permission_lookup_logs_class_without_error_contents_and_fails_closed() {
     assert!(!permission_lookup_failure(data::error::DataError::Cache(
         private.repeat(128)
     )));
+    assert!(!permission_lookup_failure(
+        data::error::DataError::InvalidInput(private)
+    ));
 
     let output = logs.output();
     assert!(output.contains("error_kind=\"cache\""), "{output}");
+    assert!(output.contains("error_kind=\"invalid_input\""), "{output}");
     assert!(
         output.contains("P2P TURN permission lookup failed"),
         "{output}"

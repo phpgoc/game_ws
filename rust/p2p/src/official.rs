@@ -11,6 +11,8 @@ fn permission_lookup_failure(error: data::error::DataError) -> bool {
         data::error::DataError::Cache(_) => "cache",
         data::error::DataError::Json(_) => "data_format",
         data::error::DataError::SelfDefined(_) => "internal",
+        data::error::DataError::InvalidInput(_) => "invalid_input",
+        data::error::DataError::CommitUnconfirmed(_) => "commit_unconfirmed",
         data::error::DataError::Conflict(_) => "conflict",
         data::error::DataError::NotFound(_) => "not_found",
         data::error::DataError::NotInitialized => "not_initialized",
