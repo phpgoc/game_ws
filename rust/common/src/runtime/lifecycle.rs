@@ -149,11 +149,8 @@ pub(super) async fn close_games(registry: &GameRegistry) -> anyhow::Result<()> {
         official_tasks.push(tasks);
         failed_room_count = failed_room_count.saturating_add(room_failures);
     }
-    for claim in claims {
-        if let Ok(mut reservation) = std::sync::Arc::try_unwrap(claim) {
-            reservation.release().await;
-        }
-    }
+    registry.user_room_claim_tasks.begin_shutdown();
+    super::user_room_claim::release_all(claims).await;
     let failed_tasks = futures_util::future::join_all(
         official_tasks
             .into_iter()

@@ -6,7 +6,10 @@ use crate::runtime::{
     UserRoomClaim, UserRoomClaimCache, UserRoomClaimFuture, UserRoomClaimOutcome,
     UserRoomClaimReservation, UserRoomClaimTasks,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore, mpsc};
+
+#[path = "claim_expiration/shutdown.rs"]
+mod shutdown;
 
 struct NoopClaimCache;
 

@@ -1,13 +1,15 @@
+use futures_util::{FutureExt, StreamExt};
 use share_type_public::{GameId, WsOccupiedRoom};
 use std::{
     future::Future,
     pin::Pin,
-    sync::{
-        Arc, Mutex as StdMutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex as StdMutex},
 };
-use tokio::{sync::Notify, task::AbortHandle};
+use tokio::task::AbortHandle;
+
+#[path = "claim_tasks.rs"]
+mod claim_tasks;
+pub(crate) use claim_tasks::ClaimTasks as UserRoomClaimTasks;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserRoomClaim {
@@ -37,52 +39,6 @@ pub trait UserRoomClaimCache: Send + Sync + 'static {
 
     fn verify_server_lease(&self) -> UserRoomClaimFuture<bool> {
         Box::pin(async { Ok(true) })
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct UserRoomClaimTasks {
-    pending: AtomicUsize,
-    finished: Notify,
-}
-
-struct TaskCompletion(Arc<UserRoomClaimTasks>);
-
-impl Drop for TaskCompletion {
-    fn drop(&mut self) {
-        if self.0.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0.finished.notify_one();
-        }
-    }
-}
-
-impl UserRoomClaimTasks {
-    pub(crate) fn spawn(
-        self: &Arc<Self>,
-        work: impl Future<Output = ()> + Send + 'static,
-    ) -> Option<AbortHandle> {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::error!("cannot schedule official room claim work without a Tokio runtime");
-            return None;
-        };
-        self.pending.fetch_add(1, Ordering::AcqRel);
-        // Capture the guard before the task is first polled so immediate cancellation is counted.
-        let completion = TaskCompletion(Arc::clone(self));
-        let task = runtime.spawn(async move {
-            let _completion = completion;
-            work.await;
-        });
-        Some(task.abort_handle())
-    }
-
-    pub(crate) async fn drain(&self) {
-        loop {
-            let finished = self.finished.notified();
-            if self.pending.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            finished.await;
-        }
     }
 }
 
@@ -141,10 +97,8 @@ impl UserRoomClaimReservation {
 
     pub(crate) async fn release(&mut self) {
         self.cancel_expiration_task();
-        match self.cache.release(self.claim.clone()).await {
-            Ok(_) => self.released = true,
-            Err(error) => tracing::warn!(%error, "failed to release official room claim"),
-        }
+        release_claim(&self.tasks, self.cache.as_ref(), &self.claim).await;
+        self.released = true;
     }
 }
 
@@ -157,10 +111,31 @@ impl Drop for UserRoomClaimReservation {
         let cache = Arc::clone(&self.cache);
         let tasks = Arc::clone(&self.tasks);
         let claim = self.claim.clone();
-        tasks.spawn(async move {
-            if let Err(error) = cache.release(claim).await {
-                tracing::warn!(%error, "failed to release official room claim");
-            }
+        self.tasks.spawn(async move {
+            release_claim(&tasks, cache.as_ref(), &claim).await;
         });
     }
+}
+
+async fn release_claim(
+    tasks: &UserRoomClaimTasks,
+    cache: &dyn UserRoomClaimCache,
+    claim: &UserRoomClaim,
+) {
+    // 自定义缓存回调在构造或轮询时抛错，都不能跳过其他房间和已受理的结算。
+    let release = tasks.release(|| cache.release(claim.clone()));
+    if let Err(payload) = std::panic::AssertUnwindSafe(release).catch_unwind().await {
+        crate::callback::discard_callback_panic(payload);
+        tasks.record_failure();
+    }
+}
+
+pub(super) async fn release_all(claims: impl IntoIterator<Item = Arc<UserRoomClaimReservation>>) {
+    futures_util::stream::iter(claims)
+        .for_each_concurrent(claim_tasks::MAX_RELEASES, |claim| async move {
+            if let Ok(mut reservation) = Arc::try_unwrap(claim) {
+                reservation.release().await;
+            }
+        })
+        .await;
 }

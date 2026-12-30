@@ -3,22 +3,7 @@ use super::*;
 #[tokio::test]
 async fn session_recheck_shares_join_capacity_and_expires_without_holding_the_room() {
     let context = test_context().await;
-    let session = context
-        .scope(async {
-            let user = data::service::user::create(data::input::UserCreateInput {
-                name: "owner".into(),
-                account: "admission-test".into(),
-                email: None,
-                third_platform: 2,
-                avatar_url: "https://example.com/owner.png".into(),
-                share_id: 0,
-            })
-            .await
-            .unwrap();
-            data::service::cache::set_session(user.id).await.unwrap()
-        })
-        .await
-        .unwrap();
+    let (_, session) = test_session(&context, "admission-test").await;
     let slots = Arc::new(Semaphore::new(1));
     let state = Arc::new(Mutex::new(SignalingState {
         turn_permission_slots: slots.clone(),

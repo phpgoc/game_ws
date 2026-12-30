@@ -1,6 +1,7 @@
 //! 官方 P2P 与牌桌共用账号占房。掉线保留原位置，明确离开立即释放。
-use std::future::Future;
-use tokio::sync::Notify;
+#[path = "../../../common/src/runtime/claim_tasks.rs"]
+mod claim_tasks;
+use claim_tasks::ClaimTasks as ClaimReleaseTasks;
 
 use super::*;
 use crate::official::run;
@@ -13,51 +14,6 @@ pub(super) struct Claims {
     active: HashMap<SessionId, Arc<Reservation>>,
     away: HashMap<RoomKey, [Option<Away>; 2]>,
     release_tasks: Arc<ClaimReleaseTasks>,
-}
-
-#[derive(Default)]
-struct ClaimReleaseTasks {
-    pending: AtomicUsize,
-    finished: Notify,
-}
-
-struct ClaimReleaseCompletion(Arc<ClaimReleaseTasks>);
-
-impl Drop for ClaimReleaseCompletion {
-    fn drop(&mut self) {
-        if self.0.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0.finished.notify_one();
-        }
-    }
-}
-
-impl ClaimReleaseTasks {
-    fn spawn(
-        self: &Arc<Self>,
-        work: impl Future<Output = ()> + Send + 'static,
-    ) -> Option<tokio::task::AbortHandle> {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::error!("cannot schedule P2P room claim work without a Tokio runtime");
-            return None;
-        };
-        self.pending.fetch_add(1, Ordering::AcqRel);
-        let completion = ClaimReleaseCompletion(Arc::clone(self));
-        let task = runtime.spawn(async move {
-            let _completion = completion;
-            work.await;
-        });
-        Some(task.abort_handle())
-    }
-
-    async fn drain(&self) {
-        loop {
-            let finished = self.finished.notified();
-            if self.pending.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            finished.await;
-        }
-    }
 }
 
 struct Away {
@@ -90,22 +46,27 @@ impl Drop for Reservation {
         let user = self.user;
         let owner = self.owner.clone();
         let context = self.context.clone();
-        let _ = self.release_tasks.spawn(async move {
-            if let Err(error) = run(&context, game_room::release_user_room(user, &owner)).await {
-                tracing::warn!(%error, user, "failed to release P2P room");
-            }
+        let tasks = self.release_tasks.clone();
+        self.release_tasks.spawn(async move {
+            tasks
+                .release(|| run(&context, game_room::release_user_room(user, &owner)))
+                .await;
         });
     }
 }
 
 pub(super) async fn release(reservation: Arc<Reservation>) {
     if let Ok(mut reservation) = Arc::try_unwrap(reservation) {
-        reservation.released = run(
-            &reservation.context,
-            game_room::release_user_room(reservation.user, &reservation.owner),
-        )
-        .await
-        .is_ok();
+        reservation
+            .release_tasks
+            .release(|| {
+                run(
+                    &reservation.context,
+                    game_room::release_user_room(reservation.user, &reservation.owner),
+                )
+            })
+            .await;
+        reservation.released = true;
     }
 }
 
@@ -232,15 +193,19 @@ impl Claims {
 
     pub(super) async fn shutdown(self) {
         let release_tasks = Arc::clone(&self.release_tasks);
-        let disconnected = self
-            .away
-            .into_values()
-            .flatten()
-            .flatten()
-            .map(|away| Arc::clone(&away.reservation));
-        for reservation in self.active.into_values().chain(disconnected) {
-            release(reservation).await;
-        }
+        // 先丢弃所有 Away，取消重连定时器，再等待第一批缓存请求。
+        let mut reservations: Vec<_> = self.active.into_values().collect();
+        reservations.extend(
+            self.away
+                .into_values()
+                .flatten()
+                .flatten()
+                .map(|away| Arc::clone(&away.reservation)),
+        );
+        release_tasks.begin_shutdown();
+        futures_util::stream::iter(reservations)
+            .for_each_concurrent(claim_tasks::MAX_RELEASES, release)
+            .await;
         release_tasks.drain().await;
     }
 }

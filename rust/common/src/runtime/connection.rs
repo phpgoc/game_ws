@@ -671,11 +671,10 @@ where
                     .partition(|item| item.recipient == session_id);
                 deliver(Dispatch { messages: others }, &senders).await?;
                 drop(room);
-                for reservation in departure_claims.into_iter().chain(join_claim_reservation) {
-                    if let Ok(mut removed) = Arc::try_unwrap(reservation) {
-                        removed.release().await;
-                    }
-                }
+                super::user_room_claim::release_all(
+                    departure_claims.into_iter().chain(join_claim_reservation),
+                )
+                .await;
                 deliver(Dispatch { messages: private }, &senders).await?;
             }
 

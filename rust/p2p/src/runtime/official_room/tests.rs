@@ -1,5 +1,6 @@
 use super::*;
 use share_type_public::r#const::ROOM_RECONNECT_GRACE;
+use tokio::sync::Notify;
 
 #[path = "tests/admission.rs"]
 mod admission;
@@ -19,6 +20,28 @@ async fn test_context() -> DataContext {
     })
     .await
     .unwrap()
+}
+
+async fn test_session(context: &DataContext, account: &str) -> (i32, String) {
+    context
+        .scope(async {
+            let user = data::service::user::create(data::input::UserCreateInput {
+                name: "owner".into(),
+                account: account.into(),
+                email: None,
+                third_platform: 2,
+                avatar_url: "https://example.com/owner.png".into(),
+                share_id: 0,
+            })
+            .await
+            .unwrap();
+            (
+                user.id,
+                data::service::cache::set_session(user.id).await.unwrap(),
+            )
+        })
+        .await
+        .unwrap()
 }
 
 async fn test_reservation() -> Arc<Reservation> {
@@ -110,6 +133,101 @@ async fn expiration_after_reconnect_grace_removes_the_away_seat() {
         .expect("the reservation must expire at the grace deadline");
     assert!(timer.is_finished());
     assert!(state.lock().await.claims.away.is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_releases_online_and_away_seats_after_other_releases_finish() {
+    let context = test_context().await;
+    let key = test_key();
+    let state = Arc::new(Mutex::new(SignalingState::default()));
+    let mut claims = Claims::default();
+    let tasks = claims.release_tasks.clone();
+    let mut users = Vec::new();
+    for position in 0..2 {
+        let (user, session) = test_session(&context, &format!("peer-{position}")).await;
+        users.push(user);
+        let owner = format!("owner-{user}");
+        let room = WsOccupiedRoom {
+            game: key.game.clone(),
+            room: key.room.clone(),
+        };
+        assert_eq!(
+            run(
+                &context,
+                game_room::claim_user_room(user, &session, &room, &owner, None)
+            )
+            .await
+            .unwrap(),
+            UserRoomClaimResult::Claimed
+        );
+        claims.attach(
+            &key,
+            position,
+            position as u64 + 1,
+            Arc::new(Reservation {
+                context: context.clone(),
+                user,
+                owner,
+                released: false,
+                release_tasks: tasks.clone(),
+            }),
+        );
+    }
+    claims.disconnect(
+        &state,
+        2,
+        &Membership {
+            key: key.clone(),
+            position: 1,
+        },
+    );
+    let timer = claims.away[&key][1]
+        .as_ref()
+        .unwrap()
+        .expiration_task
+        .clone()
+        .unwrap();
+    // 用已经在途的释放占满名额，停服不能绕过它们，也不能保留重连定时器。
+    let gate = Arc::new(Semaphore::new(0));
+    let mut occupied = Box::pin(futures_util::future::join_all(
+        (0..claim_tasks::MAX_RELEASES).map(|_| {
+            tasks.release(|| async {
+                gate.acquire().await.unwrap().forget();
+                Ok::<_, ()>(true)
+            })
+        }),
+    ));
+    assert!(futures_util::poll!(&mut occupied).is_pending());
+    let mut shutdown = Box::pin(claims.shutdown());
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    tokio::task::yield_now().await;
+    assert!(timer.is_finished());
+    for &user in &users {
+        assert!(
+            run(
+                &context,
+                game_room::owns_user_room(user, &format!("owner-{user}"))
+            )
+            .await
+            .unwrap()
+        );
+    }
+    gate.add_permits(claim_tasks::MAX_RELEASES);
+    occupied.await;
+    tokio::time::timeout(Duration::from_secs(1), shutdown)
+        .await
+        .unwrap();
+    for &user in &users {
+        assert!(
+            !run(
+                &context,
+                game_room::owns_user_room(user, &format!("owner-{user}"))
+            )
+            .await
+            .unwrap()
+        );
+    }
+    context.close().await;
 }
 
 #[tokio::test]
