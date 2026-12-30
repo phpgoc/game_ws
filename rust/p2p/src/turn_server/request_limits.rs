@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use turn::{
     allocation::{allocation_manager::Manager, five_tuple::FiveTuple},
     auth::AuthHandler,
-    proto::{PROTO_UDP, channum::ChannelNumber, peeraddr::PeerAddress},
+    proto::{channum::ChannelNumber, peeraddr::PeerAddress},
 };
 use util::Conn;
 
@@ -80,25 +80,19 @@ impl AllocationRequestLimits {
     pub(super) async fn check_and_record(
         &mut self,
         manager: &Manager,
-        server_addr: SocketAddr,
-        source: SocketAddr,
+        tuple: FiveTuple,
         packet: &[u8],
         realm: &str,
         auth: &(dyn AuthHandler + Send + Sync),
         nonces: &Mutex<HashMap<String, Instant>>,
     ) -> Option<QuotaRejection> {
         let (message, mutation) = mutation(packet)?;
-        let tuple = FiveTuple {
-            src_addr: source,
-            dst_addr: server_addr,
-            protocol: PROTO_UDP,
-        };
         let info = manager
             .get_allocations_info(Some(vec![tuple]))
             .await
             .remove(&tuple)?;
         let (username, integrity_key) =
-            authenticated_identity(&message, source, realm, auth, nonces).await?;
+            authenticated_identity(&message, tuple.src_addr, realm, auth, nonces).await?;
         if info.username != username {
             return None;
         }

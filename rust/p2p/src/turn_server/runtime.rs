@@ -7,9 +7,12 @@ use tokio::{
     time::{Instant, MissedTickBehavior},
 };
 use turn::{
-    allocation::allocation_manager::{Manager, ManagerConfig},
+    allocation::{
+        allocation_manager::{Manager, ManagerConfig},
+        five_tuple::FiveTuple,
+    },
     auth::AuthHandler,
-    proto::lifetime::DEFAULT_LIFETIME,
+    proto::{PROTO_UDP, lifetime::DEFAULT_LIFETIME},
     relay::RelayAddressGenerator,
     server::request::Request,
 };
@@ -153,8 +156,11 @@ async fn run(
             if let Some(rejection) = request_limits
                 .check_and_record(
                     &allocations,
-                    server_addr,
-                    source,
+                    FiveTuple {
+                        src_addr: source,
+                        dst_addr: server_addr,
+                        protocol: PROTO_UDP,
+                    },
                     &buffer[..size],
                     &realm,
                     auth.as_ref(),
