@@ -55,6 +55,34 @@ async fn test_reservation() -> Arc<Reservation> {
 }
 
 #[tokio::test]
+async fn delayed_first_wakeup_checks_the_lost_lease_without_waiting_an_extra_period() {
+    let context = test_context().await;
+    let options = Arc::new(crate::official::runtime_options(context.clone()));
+    context.close().await;
+    tokio::time::pause();
+    for late in [true, false] {
+        let mut monitor = Box::pin(wait_for_official_room_lease_loss(options.clone()));
+        assert!(futures_util::poll!(&mut monitor).is_pending());
+        if late {
+            tokio::time::advance(OFFICIAL_ROOM_LEASE_CHECK_INTERVAL * 2 + Duration::from_secs(1))
+                .await;
+        } else {
+            tokio::time::advance(OFFICIAL_ROOM_LEASE_CHECK_INTERVAL - Duration::from_millis(1))
+                .await;
+            assert!(
+                futures_util::poll!(&mut monitor).is_pending(),
+                "first check ran early"
+            );
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        let result = tokio::time::timeout(Duration::from_millis(2), monitor)
+            .await
+            .expect("a due lease check must not be discarded on the first wakeup");
+        assert!(result.is_err(), "a closed context can no longer own a room");
+    }
+}
+
+#[tokio::test]
 async fn repeated_reconnects_cancel_each_previous_expiration_task() {
     let state = Arc::new(Mutex::new(SignalingState::default()));
     let key = test_key();

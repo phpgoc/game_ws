@@ -1494,9 +1494,12 @@ async fn forward_shutdown_signal(
 async fn wait_for_official_room_lease_loss(options: Arc<P2pRuntimeOptions>) -> anyhow::Result<()> {
     #[cfg(feature = "official")]
     if let Some(context) = &options.official_data {
-        let mut interval = tokio::time::interval(OFFICIAL_ROOM_LEASE_CHECK_INTERVAL);
+        // 首次唤醒可能已经晚于检查周期，不能把到期的检查当成启动 tick 丢弃。
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + OFFICIAL_ROOM_LEASE_CHECK_INTERVAL,
+            OFFICIAL_ROOM_LEASE_CHECK_INTERVAL,
+        );
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
         loop {
             interval.tick().await;
             let current = tokio::time::timeout(
