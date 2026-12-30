@@ -827,7 +827,8 @@ async fn claim_authorized_room(
         .claim_for_rejoin(&join.password, user_id, session_id);
     let prior_owner = previous.as_ref().map(|r| r.claim.owner.clone());
     // 重连暂时借用原占房。只有房间和所有在途 JOIN 都放弃该对象才释放它。
-    let reservation = previous.unwrap_or_else(|| {
+    let fresh = previous.is_none();
+    let mut reservation = previous.unwrap_or_else(|| {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let claim = UserRoomClaim {
@@ -849,6 +850,17 @@ async fn claim_authorized_room(
             prior_owner,
         )
         .await;
+    // 只有新申请且明确未写入时才免除清理。重连借用的旧席位可能在等待中刚被移除，
+    // 即使此时只剩最后一个引用，也必须保留它原来的释放责任。
+    if fresh
+        && matches!(
+            outcome,
+            Ok(UserRoomClaimOutcome::Inactive | UserRoomClaimOutcome::Conflict(_))
+        )
+        && let Some(candidate) = Arc::get_mut(&mut reservation)
+    {
+        candidate.mark_unclaimed();
+    }
     let occupied = match outcome {
         Ok(UserRoomClaimOutcome::Claimed) => return (authorization, Some(reservation), None),
         Ok(UserRoomClaimOutcome::Conflict(location)) => Some(location),

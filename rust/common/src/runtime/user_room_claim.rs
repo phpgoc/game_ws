@@ -95,6 +95,10 @@ impl UserRoomClaimReservation {
             .take();
     }
 
+    pub(super) fn mark_unclaimed(&mut self) {
+        self.released = true;
+    }
+
     pub(crate) async fn release(&mut self) {
         self.cancel_expiration_task();
         release_claim(&self.tasks, self.cache.as_ref(), &self.claim).await;

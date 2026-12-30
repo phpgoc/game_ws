@@ -247,7 +247,7 @@ pub(super) async fn authorize(
             )
         };
         let prior_owner = previous.as_ref().map(|held| held.owner.clone());
-        let reservation = previous.unwrap_or_else(|| {
+        let mut reservation = previous.unwrap_or_else(|| {
             Arc::new(Reservation {
                 context: context.clone(),
                 user,
@@ -256,7 +256,7 @@ pub(super) async fn authorize(
                 release_tasks,
             })
         });
-        match run(
+        let outcome = run(
             context,
             game_room::claim_user_room(
                 user,
@@ -266,8 +266,18 @@ pub(super) async fn authorize(
                 prior_owner.as_deref(),
             ),
         )
-        .await
+        .await;
+        // 新申请明确被拒时没有需要释放的占房；重连借用旧席位或写入结果未知时仍需兜底。
+        if prior_owner.is_none()
+            && matches!(
+                outcome,
+                Ok(UserRoomClaimResult::Inactive | UserRoomClaimResult::Conflict(_))
+            )
+            && let Some(candidate) = Arc::get_mut(&mut reservation)
         {
+            candidate.released = true;
+        }
+        match outcome {
             Ok(UserRoomClaimResult::Claimed) => Ok((auth.has_active_membership, reservation)),
             Ok(UserRoomClaimResult::Conflict(data)) => Err(serialized_delivery(
                 sender.clone(),

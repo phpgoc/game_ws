@@ -8,14 +8,29 @@ pub(super) struct Cache(pub(super) Arc<Probe>);
 impl UserRoomClaimCache for Cache {
     fn claim(
         &self,
-        _: UserRoomClaim,
+        claim: UserRoomClaim,
         _: String,
         _: Option<String>,
     ) -> UserRoomClaimFuture<UserRoomClaimOutcome> {
-        Box::pin(async { Ok(UserRoomClaimOutcome::Claimed) })
+        match claim.room_key.as_str() {
+            "room-conflict" => Box::pin(async {
+                Ok(UserRoomClaimOutcome::Conflict(crate::WsOccupiedRoom {
+                    game: "dominoes".into(),
+                    room: "elsewhere".into(),
+                }))
+            }),
+            "room-inactive" => Box::pin(async { Ok(UserRoomClaimOutcome::Inactive) }),
+            "room-unknown" => Box::pin(async { anyhow::bail!("response lost") }),
+            "room-pending" => {
+                self.0
+                    .query(claim.game_id, "CLAIM", Ok(UserRoomClaimOutcome::Claimed))
+            }
+            _ => Box::pin(async { Ok(UserRoomClaimOutcome::Claimed) }),
+        }
     }
 
-    fn release(&self, _: UserRoomClaim) -> UserRoomClaimFuture<bool> {
+    fn release(&self, claim: UserRoomClaim) -> UserRoomClaimFuture<bool> {
+        self.0.released_rooms.lock().unwrap().push(claim.room_key);
         Box::pin(async { Ok(true) })
     }
 
@@ -42,6 +57,29 @@ async fn wait_until(test: impl Fn() -> bool) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn only_uncertain_or_successful_joins_schedule_a_claim_release() {
+    let mut server = Server::start_with_session_checks(true).await;
+    let probe = server.probe.clone();
+    let mut client = server.client().await;
+    for (name, code) in [
+        ("conflict", WsResponseCode::ROOM_OCCUPIED),
+        ("inactive", WsResponseCode::NO_PERMISSION),
+        ("unknown", WsResponseCode::NO_PERMISSION),
+    ] {
+        join(&mut client, GameId::LANDLORD, name).await;
+        response(&mut client, Routes::JOIN, code).await;
+    }
+    let _owner = joined(&mut server).await;
+    join(&mut client, GameId::LANDLORD, "pending").await;
+    server.began((GameId::LANDLORD, "CLAIM")).await;
+    client.close(None).await.unwrap();
+    server.finish().await;
+    let mut released = probe.released_rooms.lock().unwrap().clone();
+    released.sort();
+    assert_eq!(released, ["room-owner", "room-pending", "room-unknown"]);
 }
 
 #[tokio::test]
