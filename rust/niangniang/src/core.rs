@@ -12,7 +12,14 @@ struct Player {
     away: bool,
     automated: bool,
     intelligent: bool,
-    prefer_ai: bool,
+    member: bool,
+    prefer_ai: Option<bool>,
+}
+
+impl Player {
+    fn prefers_ai(&self) -> bool {
+        self.prefer_ai.unwrap_or(self.member)
+    }
 }
 #[derive(Debug)]
 pub(crate) struct Room {
@@ -129,7 +136,8 @@ impl Room {
                 away: false,
                 automated: false,
                 intelligent: false,
-                prefer_ai: false,
+                member: false,
+                prefer_ai: None,
             })
             .collect();
         assert!(valid_player_count(players.len()));
@@ -224,11 +232,14 @@ impl Room {
         for (p, player) in self.players.iter_mut().enumerate() {
             let connected = common.players.contains_key(&p) && !common.is_disconnected(p);
             let away = common.is_away(p) || !connected;
+            let member = cfg!(feature = "official") && common.is_member_position(p);
+            changed |= player.member != member;
+            player.member = member;
             let automated = cfg!(feature = "official")
                 && (common.is_ai_position(p) || common.is_ai_takeover_position(p));
             let intelligent = cfg!(feature = "official")
                 && (common.is_ai_position(p)
-                    || (common.is_ai_takeover_position(p) && player.prefer_ai));
+                    || (common.is_ai_takeover_position(p) && player.prefers_ai()));
             changed |= (
                 player.connected,
                 player.away,
@@ -250,8 +261,8 @@ impl Room {
             if p >= self.player_count() || !cfg!(feature = "official") {
                 return false;
             }
-            if self.players[p].prefer_ai != intelligent {
-                self.players[p].prefer_ai = intelligent;
+            if self.players[p].prefer_ai != Some(intelligent) {
+                self.players[p].prefer_ai = Some(intelligent);
                 self.invalidate_automatic_turn();
             }
             return true;
@@ -399,7 +410,7 @@ impl Room {
                     away: player.away,
                 })
                 .collect(),
-            auto_intelligent: self.players[p].prefer_ai,
+            auto_intelligent: self.players[p].prefers_ai(),
             hand: self.players[p].hand.clone(),
             last_play_position: self.last.as_ref().map(|(p, _)| *p as i32),
             last_play_cards: self

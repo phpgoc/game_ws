@@ -122,9 +122,16 @@ struct PlayerSlot {
     away: bool,
     automated: bool,
     intelligent: bool,
-    prefer_ai: bool,
+    member: bool,
+    prefer_ai: Option<bool>,
     hand: Vec<i32>,
     score: i32,
+}
+
+impl PlayerSlot {
+    fn prefers_ai(&self) -> bool {
+        self.prefer_ai.unwrap_or(self.member)
+    }
 }
 
 #[derive(Debug)]
@@ -158,7 +165,8 @@ impl Room {
                 away: false,
                 automated: false,
                 intelligent: false,
-                prefer_ai: false,
+                member: false,
+                prefer_ai: None,
                 hand,
                 score: 0,
             }
@@ -184,11 +192,14 @@ impl Room {
             let connected =
                 common.players.contains_key(&position) && !common.is_disconnected(position);
             let away = common.is_away(position) || !connected;
+            let member = cfg!(feature = "official") && common.is_member_position(position);
+            changed |= player.member != member;
+            player.member = member;
             let automated = cfg!(feature = "official")
                 && (common.is_ai_position(position) || common.is_ai_takeover_position(position));
             let intelligent = cfg!(feature = "official")
                 && (common.is_ai_position(position)
-                    || (common.is_ai_takeover_position(position) && player.prefer_ai));
+                    || (common.is_ai_takeover_position(position) && player.prefers_ai()));
             changed |= (
                 player.connected,
                 player.away,
@@ -213,8 +224,8 @@ impl Room {
             if !cfg!(feature = "official") {
                 return false;
             }
-            if self.players[position].prefer_ai != intelligent {
-                self.players[position].prefer_ai = intelligent;
+            if self.players[position].prefer_ai != Some(intelligent) {
+                self.players[position].prefer_ai = Some(intelligent);
                 self.invalidate_automatic_turn();
             }
             return true;
@@ -450,7 +461,7 @@ impl Room {
             bomb_count: self.bomb_count,
             round_score: BASE_SCORE.saturating_mul(1_i32 << self.bomb_count.min(20)),
             scores: self.scores.to_vec(),
-            auto_intelligent: self.players[viewer_position].prefer_ai,
+            auto_intelligent: self.players[viewer_position].prefers_ai(),
         }
     }
 

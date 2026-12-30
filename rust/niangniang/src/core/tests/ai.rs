@@ -222,6 +222,42 @@ fn automatic_dispatch_keeps_normal_covering_and_uses_intelligent_policy() {
 }
 
 #[test]
+fn member_takeover_uses_ai_by_default_and_respects_an_explicit_opt_out() {
+    let mut room = room(2);
+    let p = room.current;
+    let mut common = ws_common::CommonGameState::new();
+    for seat in 0..room.player_count() {
+        common
+            .players
+            .insert(seat, (seat as u64 + 1, format!("p{seat}")));
+    }
+    common.set_member_position(p, true);
+    room.sync_presence(&common);
+    assert!(room.state_for(p).auto_intelligent);
+    assert!(!room.state_for((p + 1) % 4).auto_intelligent);
+    assert!(room.prepare_automatic_turn().is_none());
+
+    common.mark_disconnected(p);
+    common.mark_ai_takeover_position(p);
+    room.sync_presence(&common);
+    let smart = room.prepare_automatic_turn().unwrap();
+    assert!(room.players[p].intelligent);
+    assert!(room.apply(p, NiangniangAction::SetAuto { intelligent: false }));
+    room.sync_presence(&common);
+    assert!(!room.is_current_automatic_turn(smart.token));
+    assert!(!room.players[p].intelligent);
+    assert_eq!(
+        room.prepare_automatic_turn().unwrap().calculate(),
+        room.choose(p, false)
+    );
+
+    common.set_member_position(p, false);
+    assert!(room.apply(p, NiangniangAction::SetAuto { intelligent: true }));
+    room.sync_presence(&common);
+    assert!(!room.players[p].intelligent);
+}
+
+#[test]
 fn full_matches_keep_public_inventory_valid_through_tributes_and_reset() {
     for count in [DEFAULT_PLAYER_COUNT, MAX_PLAYER_COUNT] {
         for decks in 1..=2 {
@@ -233,9 +269,15 @@ fn full_matches_keep_public_inventory_valid_through_tributes_and_reset() {
                     decks,
                     &mut rng,
                 );
-                for player in &mut r.players {
-                    player.intelligent = true;
+                let mut common = ws_common::CommonGameState::new();
+                for p in 0..count {
+                    common.players.insert(p, (p as u64 + 1, format!("p{p}")));
+                    common.set_member_position(p, true);
+                    common.mark_away(p);
+                    common.mark_ai_takeover_position(p);
                 }
+                r.sync_presence(&common);
+                assert!(r.players.iter().all(|player| player.intelligent));
                 let mut actions = 0;
                 let mut rounds_with_tribute = 0;
                 while r.phase != NiangniangPhase::MATCH_OVER {

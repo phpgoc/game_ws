@@ -154,6 +154,39 @@ fn returning_to_the_same_presence_still_invalidates_the_old_turn() {
 
 #[cfg(feature = "official")]
 #[test]
+fn member_takeover_uses_ai_by_default_and_respects_an_explicit_opt_out() {
+    let mut room = room();
+    let p = room.current_position;
+    let mut common = ws_common::CommonGameState::new();
+    for seat in 0..3 {
+        common
+            .players
+            .insert(seat, (seat as u64 + 1, format!("p{seat}")));
+    }
+    common.set_member_position(p, true);
+    room.sync_presence(&common);
+    assert!(room.state_for(p).auto_intelligent);
+    assert!(!room.state_for((p + 1) % 3).auto_intelligent);
+    assert!(room.prepare_automatic_turn().is_none());
+
+    common.mark_away(p);
+    common.mark_ai_takeover_position(p);
+    room.sync_presence(&common);
+    let smart = room.prepare_automatic_turn().unwrap();
+    assert!(smart.intelligent);
+    assert!(room.apply(p, WhoIsLandlordAction::SetAuto { intelligent: false }));
+    room.sync_presence(&common);
+    assert!(!room.is_current_automatic_turn(&smart));
+    assert!(!room.prepare_automatic_turn().unwrap().intelligent);
+
+    common.set_member_position(p, false);
+    assert!(room.apply(p, WhoIsLandlordAction::SetAuto { intelligent: true }));
+    room.sync_presence(&common);
+    assert!(!room.prepare_automatic_turn().unwrap().intelligent);
+}
+
+#[cfg(feature = "official")]
+#[test]
 fn full_intelligent_takeover_finishes_with_eighteen_card_rules() {
     for seed in 0..4 {
         let mut room = Room::new(
@@ -161,11 +194,18 @@ fn full_intelligent_takeover_finishes_with_eighteen_card_rules() {
             ["A".into(), "B".into(), "C".into()],
             &mut StdRng::seed_from_u64(seed),
         );
-        for player in &mut room.players {
-            player.automated = true;
-            player.intelligent = true;
-            assert_eq!(player.hand.len(), 18);
+        let mut common = ws_common::CommonGameState::new();
+        for seat in 0..3 {
+            common
+                .players
+                .insert(seat, (seat as u64 + 1, format!("p{seat}")));
+            common.set_member_position(seat, true);
+            common.mark_disconnected(seat);
+            common.mark_ai_takeover_position(seat);
+            assert_eq!(room.players[seat].hand.len(), 18);
         }
+        room.sync_presence(&common);
+        assert!(room.players.iter().all(|player| player.intelligent));
         let mut steps = 0;
         while room.automatic_step() {
             steps += 1;
