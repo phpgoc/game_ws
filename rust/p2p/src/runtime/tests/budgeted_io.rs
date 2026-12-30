@@ -8,6 +8,41 @@ use tokio::{
 use super::BudgetedIo;
 
 #[tokio::test]
+async fn read_buf_appends_received_bytes_in_spare_capacity() {
+    let budget = Arc::new(Semaphore::new(4096));
+    let (server, mut client) = duplex(16);
+    let (mut server, read_budget) = BudgetedIo::new(server, budget.clone());
+    read_budget.assume_websocket_frames();
+    client.write_all(&[0x81, 1, b'a']).await.unwrap();
+    let mut bytes = Vec::with_capacity(128);
+    bytes.push(7u8);
+    assert_eq!(server.read_buf(&mut bytes).await.unwrap(), 3);
+    assert_eq!(bytes, [7, 0x81, 1, b'a']);
+    assert_eq!(budget.available_permits(), 4093);
+    read_budget.clear();
+    assert_eq!(budget.available_permits(), 4096);
+}
+
+#[tokio::test]
+async fn one_byte_reads_keep_one_charge_until_the_whole_message_is_released() {
+    let budget = Arc::new(Semaphore::new(8192));
+    let (server, mut client) = duplex(8192);
+    let (mut server, read_budget) = BudgetedIo::new(server, budget.clone());
+    read_budget.assume_websocket_frames();
+    let mut frame = vec![0x82, 126, 0x10, 0];
+    frame.resize(4100, 42);
+    client.write_all(&frame).await.unwrap();
+    for byte in &frame {
+        assert_eq!(server.read_u8().await.unwrap(), *byte);
+    }
+    let charge = read_budget.take().unwrap();
+    assert_eq!(budget.available_permits(), 8192 - frame.len());
+    assert_eq!(charge.num_permits(), frame.len());
+    drop(charge);
+    assert_eq!(budget.available_permits(), 8192);
+}
+
+#[tokio::test]
 async fn successful_reads_hold_only_the_bytes_read_until_budget_is_taken() {
     let budget = Arc::new(Semaphore::new(16 * 1024));
     let (server, mut client) = duplex(16);
@@ -21,15 +56,9 @@ async fn successful_reads_hold_only_the_bytes_read_until_budget_is_taken() {
     assert_eq!(&received, &frame);
     assert_eq!(budget.available_permits(), 16 * 1024 - frame.len());
 
-    let permits = read_budget.take();
-    assert_eq!(
-        permits
-            .iter()
-            .map(|permit| permit.num_permits())
-            .sum::<usize>(),
-        frame.len()
-    );
-    drop(permits);
+    let permit = read_budget.take().unwrap();
+    assert_eq!(permit.num_permits(), frame.len());
+    drop(permit);
     assert_eq!(budget.available_permits(), 16 * 1024);
 }
 
@@ -83,8 +112,10 @@ fn frame_tracker_charges_fragmented_data_but_ignores_interleaved_control_frames(
 
 #[test]
 fn frame_tracker_handles_partial_headers_and_extended_payload_lengths() {
-    let mut tracker = super::WebSocketFrameTracker::default();
-    tracker.upgraded = true;
+    let mut tracker = super::WebSocketFrameTracker {
+        upgraded: true,
+        ..Default::default()
+    };
     assert!(tracker.contains_data_frame(&[0x82]));
     assert!(tracker.contains_data_frame(&[126, 0, 126]));
     let payload = vec![b'x'; 126];

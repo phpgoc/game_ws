@@ -21,13 +21,13 @@ pub(super) struct ReadBudget(Arc<Mutex<ReadBudgetState>>);
 
 #[derive(Default)]
 struct ReadBudgetState {
-    permits: Vec<OwnedSemaphorePermit>,
+    permit: Option<OwnedSemaphorePermit>,
     frames: WebSocketFrameTracker,
 }
 
 impl ReadBudget {
-    pub(super) fn take(&self) -> Vec<OwnedSemaphorePermit> {
-        std::mem::take(&mut self.state().permits)
+    pub(super) fn take(&self) -> Option<OwnedSemaphorePermit> {
+        self.state().permit.take()
     }
 
     pub(super) fn clear(&self) {
@@ -43,7 +43,11 @@ impl ReadBudget {
     fn record(&self, bytes: &[u8], permit: OwnedSemaphorePermit) {
         let mut state = self.state();
         if state.frames.contains_data_frame(bytes) {
-            state.permits.push(permit);
+            // 本连接的读取额度均来自同一信号量，分片再多也只保留一个凭据。
+            match &mut state.permit {
+                Some(held) => held.merge(permit),
+                None => state.permit = Some(permit),
+            }
         }
     }
 
@@ -216,43 +220,21 @@ impl<S: AsyncRead + Unpin> AsyncRead for BudgetedIo<S> {
             return Poll::Ready(Ok(()));
         }
 
-        let mut permit = match self.poll_read_permit(cx, requested) {
-            Poll::Ready(Ok(permit)) => permit,
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Pending => return Poll::Pending,
-        };
+        let mut permit = std::task::ready!(self.poll_read_permit(cx, requested))?;
         let capacity = requested.min(permit.num_permits());
-        let mut limited = buf.take(capacity);
-        let result = Pin::new(&mut self.inner).poll_read(cx, &mut limited);
+        // 子 ReadBuf 不会更新外层已初始化长度；先在外层初始化本次可读的部分。
+        let mut limited = ReadBuf::new(buf.initialize_unfilled_to(capacity));
+        std::task::ready!(Pin::new(&mut self.inner).poll_read(cx, &mut limited))?;
         let bytes_read = limited.filled().len();
-
-        match result {
-            Poll::Ready(Ok(())) => {
-                if bytes_read == 0 {
-                    drop(limited);
-                    drop(permit);
-                } else {
-                    if let Some(unused) = permit.num_permits().checked_sub(bytes_read) {
-                        drop(permit.split(unused));
-                    }
-                    self.read_budget.record(limited.filled(), permit);
-                    drop(limited);
-                    buf.advance(bytes_read);
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(Ok(()))
+        if bytes_read != 0 {
+            let unused = permit.num_permits() - bytes_read;
+            if unused != 0 {
+                drop(permit.split(unused));
             }
-            Poll::Ready(Err(error)) => {
-                drop(limited);
-                drop(permit);
-                Poll::Ready(Err(error))
-            }
-            Poll::Pending => {
-                drop(limited);
-                drop(permit);
-                Poll::Pending
-            }
+            self.read_budget.record(limited.filled(), permit);
+            buf.advance(bytes_read);
         }
+        Poll::Ready(Ok(()))
     }
 }
 

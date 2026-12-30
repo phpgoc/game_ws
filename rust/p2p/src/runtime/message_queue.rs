@@ -45,7 +45,7 @@ pub(super) struct QueuedMessage {
 pub(super) struct BytePermit {
     _connection: OwnedSemaphorePermit,
     _runtime: Option<OwnedSemaphorePermit>,
-    _transport: Vec<OwnedSemaphorePermit>,
+    _transport: Option<OwnedSemaphorePermit>,
 }
 
 impl Sender {
@@ -73,13 +73,13 @@ impl Sender {
     }
 
     pub(super) fn send(&self, message: Message) -> Result<(), SendError> {
-        self.send_with_transport_budget(message, Vec::new())
+        self.send_with_transport_budget(message, None)
     }
 
     pub(super) fn send_with_transport_budget(
         &self,
         message: Message,
-        transport_budget: Vec<OwnedSemaphorePermit>,
+        transport_budget: Option<OwnedSemaphorePermit>,
     ) -> Result<(), SendError> {
         if *self.disconnect.borrow() {
             return Err(SendError::Closed);
