@@ -50,6 +50,7 @@ impl<'a> BudgetedJson<'a> {
         QueuedMessage {
             // serde_json 的 writer 只生成 UTF-8；不复制已经计入预算的缓冲区。
             message: Message::Text(String::from_utf8(self.bytes).expect("JSON is UTF-8").into()),
+            queued_at: tokio::time::Instant::now(),
             _budget: self.budget,
             _total_budget: self.total_budget,
         }

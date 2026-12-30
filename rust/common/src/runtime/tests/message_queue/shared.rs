@@ -22,6 +22,68 @@ fn channel(
     (sender, receiver, disconnected)
 }
 
+#[tokio::test(start_paused = true)]
+async fn already_expired_outbound_frame_never_reaches_a_ready_sink() {
+    let total = Arc::new(Semaphore::new(8));
+    let (sender, receiver, disconnected) = channel(&total, 4);
+    let disconnect = sender.disconnect.clone();
+    sender.send(Message::Text("obsolete".into())).unwrap();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let (tx, mut sent) = mpsc::unbounded_channel();
+    let sink = futures_util::sink::unfold(tx, |tx, frame| async move {
+        tx.send(frame).unwrap();
+        Ok::<_, io::Error>(tx)
+    });
+    drop(sender);
+    write_messages(
+        Box::pin(sink),
+        receiver,
+        disconnect,
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(*disconnected.borrow());
+    assert_eq!(total.available_permits(), 8);
+    assert!(sent.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn outbound_deadline_includes_time_spent_behind_previous_frames() {
+    let total = Arc::new(Semaphore::new(8));
+    let (sender, receiver, disconnected) = channel(&total, 4);
+    let disconnect = sender.disconnect.clone();
+    let local = sender.budget.clone();
+    sender.send(Message::Text("aa".into())).unwrap();
+    sender.send_serialized(&"bb").unwrap();
+    sender.send(Message::Text("cc".into())).unwrap();
+    assert_eq!(total.available_permits(), 0);
+    drop(sender);
+    let (tx, mut completed) = mpsc::unbounded_channel();
+    let sink = futures_util::sink::unfold(tx, |tx, frame| async move {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        tx.send(frame).unwrap();
+        Ok::<_, io::Error>(tx)
+    });
+    let start = tokio::time::Instant::now();
+    write_messages(
+        Box::pin(sink),
+        receiver,
+        disconnect,
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(
+        start.elapsed() <= Duration::from_secs(11),
+        "backlog retained for {:?}",
+        start.elapsed()
+    );
+    assert!(*disconnected.borrow());
+    assert_eq!(completed.try_recv().unwrap(), Message::Text("aa".into()));
+    assert!(completed.try_recv().is_err());
+    assert_eq!(local.available_permits(), 8);
+    assert_eq!(total.available_permits(), 8);
+}
+
 #[tokio::test]
 async fn connections_share_total_bytes_even_after_messages_leave_the_queue() {
     let total = Arc::new(Semaphore::new(12));

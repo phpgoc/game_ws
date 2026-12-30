@@ -38,6 +38,7 @@ pub(super) struct Sender {
 
 pub(super) struct QueuedMessage {
     pub(super) message: Message,
+    pub(super) queued_at: tokio::time::Instant,
     // 收发两侧均持有预算直到当前请求/写入完成或取消，出队不能提前归还。
     pub(super) _budget: BytePermit,
 }
@@ -102,6 +103,7 @@ impl Sender {
         self.tx
             .try_send(QueuedMessage {
                 message,
+                queued_at: tokio::time::Instant::now(),
                 _budget: BytePermit {
                     _connection: budget,
                     _runtime: runtime_budget,

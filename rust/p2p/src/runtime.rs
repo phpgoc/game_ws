@@ -559,7 +559,7 @@ async fn handle_connection(
     };
     let mut frame_diagnostics = ConnectionFrameDiagnostics::new(session_id, _peer);
     let request_loop = async {
-        while let Some(QueuedMessage { message, _budget }) = incoming.recv().await {
+        while let Some(QueuedMessage { message, _budget, .. }) = incoming.recv().await {
             let text = match message {
                 Message::Text(text) => text,
                 Message::Binary(_) => {

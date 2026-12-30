@@ -13,11 +13,20 @@ pub(super) async fn write_messages<S>(
 ) where
     S: Sink<Message> + Unpin,
 {
-    while let Some(QueuedMessage { message, _budget }) = receiver.recv().await {
-        if !matches!(
-            tokio::time::timeout(timeout, sink.send(message)).await,
-            Ok(Ok(()))
-        ) {
+    while let Some(QueuedMessage {
+        message,
+        queued_at,
+        _budget,
+    }) = receiver.recv().await
+    {
+        // 排队和写出共用期限；恢复调度时不再向慢连接发送已过期的信令。
+        let deadline = queued_at + timeout;
+        let sent = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => false,
+            result = sink.send(message), if tokio::time::Instant::now() < deadline => result.is_ok(),
+        };
+        if !sent {
             #[cfg(feature = "official")]
             tracing::debug!("p2p websocket write failed or timed out");
             disconnect.send_replace(true);

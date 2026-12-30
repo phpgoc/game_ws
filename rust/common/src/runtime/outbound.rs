@@ -15,14 +15,19 @@ pub(super) async fn write_messages<S>(
 {
     while let Some(QueuedMessage {
         message: frame,
+        queued_at,
         _budget,
         _total_budget,
     }) = receiver.recv().await
     {
-        if !matches!(
-            tokio::time::timeout(write_timeout, sink.send(frame)).await,
-            Ok(Ok(()))
-        ) {
+        // 排队和写出共用期限；恢复调度时不再向慢连接发送已过期的状态。
+        let deadline = queued_at + write_timeout;
+        let sent = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => false,
+            result = sink.send(frame), if tokio::time::Instant::now() < deadline => result.is_ok(),
+        };
+        if !sent {
             tracing::debug!("websocket write failed or timed out");
             disconnect.send_replace(true);
             break;

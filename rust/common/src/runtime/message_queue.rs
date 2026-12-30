@@ -19,6 +19,7 @@ pub(super) struct Sender {
 
 pub(super) struct QueuedMessage {
     pub(super) message: Message,
+    pub(super) queued_at: tokio::time::Instant,
     // 预算随消息保留至发送完成或取消，出队不能绕过限制。
     pub(super) _budget: OwnedSemaphorePermit,
     pub(super) _total_budget: OwnedSemaphorePermit,
@@ -78,6 +79,7 @@ impl Sender {
         self.tx
             .try_send(QueuedMessage {
                 message,
+                queued_at: tokio::time::Instant::now(),
                 _budget: budget,
                 _total_budget: total_budget,
             })
