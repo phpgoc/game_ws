@@ -12,6 +12,9 @@ use std::{
 use tokio::{sync::Semaphore, task::JoinHandle};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
+#[path = "authorization_capacity/session.rs"]
+mod session;
+
 type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Call = (GameId, &'static str);
 
@@ -125,6 +128,7 @@ struct Server {
     stop: RuntimeStopHandle,
     task: JoinHandle<anyhow::Result<RuntimeStats>>,
     slots: Arc<Semaphore>,
+    inbound: Arc<Semaphore>,
     games: Vec<Arc<GameSlot>>,
     probe: Arc<Probe>,
     normalized: mpsc::Receiver<(GameId, i32)>,
@@ -133,6 +137,10 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
+        Self::start_with_session_checks(false).await
+    }
+
+    async fn start_with_session_checks(check_sessions: bool) -> Self {
         let mut registry = GameRegistry::new();
         assert_eq!(registry.authorization_slots.available_permits(), 64);
         let slots = Arc::new(Semaphore::new(1));
@@ -155,6 +163,13 @@ impl Server {
                 })
                 .unwrap();
         }
+        if check_sessions {
+            registry = registry.with_user_room_claim_cache(
+                "session-check-test",
+                Arc::new(session::Cache(Arc::clone(&probe))),
+            );
+        }
+        let inbound = Arc::clone(&registry.inbound_budget);
         let games = registry.slots.clone();
         let (stop, signal) = runtime_stop_channel();
         let (ready, listening) = std::sync::mpsc::sync_channel(1);
@@ -179,6 +194,7 @@ impl Server {
             stop,
             task,
             slots,
+            inbound,
             games,
             probe,
             normalized,

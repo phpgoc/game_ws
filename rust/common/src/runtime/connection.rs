@@ -219,19 +219,32 @@ where
             if let (Some(connected_slot), Some(cache)) =
                 (bound_slot.as_ref(), registry.user_room_claim_cache.as_ref())
             {
-                let identity = connected_slot
-                    .room_service
-                    .lock()
-                    .await
-                    .official_session_for_user(session_id);
+                let Some(room) = lifecycle::while_connected(
+                    connected_slot.room_service.lock(),
+                    &mut stop_signal,
+                    &mut disconnect_rx,
+                )
+                .await
+                else {
+                    break;
+                };
+                let identity = room.official_session_for_user(session_id);
+                drop(room);
                 if let Some((user_id, official_session)) = identity {
-                    let current = authorization::run(
+                    // 与 JOIN、START 共用名额；排队时不构造查询，断线或停服即取消复核。
+                    let check = authorization::run(
                         &registry.authorization_slots,
                         authorization_timeout,
                         "SESSION",
-                        cache.is_current_session(user_id, official_session),
-                    )
-                    .await??;
+                        async { cache.is_current_session(user_id, official_session).await },
+                    );
+                    let Some(current) =
+                        lifecycle::while_connected(check, &mut stop_signal, &mut disconnect_rx)
+                            .await
+                    else {
+                        break;
+                    };
+                    let current = current??;
                     if !current {
                         let Some(room) = lifecycle::while_connected(
                             connected_slot.room_service.lock(),
