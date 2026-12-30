@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     future::Future,
     io,
     pin::Pin,
@@ -22,16 +23,24 @@ pub(super) struct ReadBudget(Arc<Mutex<ReadBudgetState>>);
 #[derive(Default)]
 struct ReadBudgetState {
     permit: Option<OwnedSemaphorePermit>,
+    completed: VecDeque<usize>,
     frames: WebSocketFrameTracker,
 }
 
 impl ReadBudget {
     pub(super) fn take(&self) -> Option<OwnedSemaphorePermit> {
-        self.state().permit.take()
+        let mut state = self.state();
+        let size = state.completed.pop_front()?;
+        let permit = state.permit.as_mut()?;
+        if permit.num_permits() == size {
+            state.permit.take()
+        } else {
+            permit.split(size)
+        }
     }
 
     pub(super) fn clear(&self) {
-        drop(self.take());
+        *self.state() = ReadBudgetState::default();
     }
 
     fn state(&self) -> MutexGuard<'_, ReadBudgetState> {
@@ -40,9 +49,18 @@ impl ReadBudget {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn record(&self, bytes: &[u8], permit: OwnedSemaphorePermit) {
+    fn record(&self, bytes: &[u8], mut permit: OwnedSemaphorePermit) {
         let mut state = self.state();
-        if state.frames.contains_data_frame(bytes) {
+        let ReadBudgetState {
+            frames, completed, ..
+        } = &mut *state;
+        // 一个读取块可能跨过多条消息。仅记录完整消息的长度，未完成的分片继续计费。
+        let charged = frames.track(bytes, completed);
+        if charged != 0 {
+            let unused = permit.num_permits() - charged;
+            if unused != 0 {
+                drop(permit.split(unused));
+            }
             // 本连接的读取额度均来自同一信号量，分片再多也只保留一个凭据。
             match &mut state.permit {
                 Some(held) => held.merge(permit),
@@ -68,12 +86,13 @@ struct WebSocketFrameTracker {
     header_needed: usize,
     payload_remaining: Option<u64>,
     current_is_data: bool,
+    message_bytes: usize,
 }
 
 impl WebSocketFrameTracker {
-    fn contains_data_frame(&mut self, bytes: &[u8]) -> bool {
+    fn track(&mut self, bytes: &[u8], completed: &mut VecDeque<usize>) -> usize {
         const HTTP_END: [u8; 4] = *b"\r\n\r\n";
-        let mut contains_data = false;
+        let mut charged = 0;
         let mut offset = 0;
 
         while offset < bytes.len() {
@@ -96,10 +115,13 @@ impl WebSocketFrameTracker {
             if let Some(remaining) = self.payload_remaining {
                 let available = bytes.len() - offset;
                 let consumed = remaining.min(available as u64) as usize;
-                contains_data |= self.current_is_data && consumed > 0;
+                if self.current_is_data {
+                    charged += consumed;
+                    self.message_bytes += consumed;
+                }
                 offset += consumed;
                 if consumed as u64 == remaining {
-                    self.reset_frame();
+                    self.finish_frame(completed);
                 } else {
                     self.payload_remaining = Some(remaining - consumed as u64);
                 }
@@ -111,9 +133,10 @@ impl WebSocketFrameTracker {
             if self.header_len == 0 {
                 let opcode = byte & 0x0f;
                 self.current_is_data = !matches!(opcode, 0x8..=0xA);
-                contains_data |= self.current_is_data;
-            } else if self.current_is_data {
-                contains_data = true;
+            }
+            if self.current_is_data {
+                charged += 1;
+                self.message_bytes += 1;
             }
             self.header[self.header_len] = byte;
             self.header_len += 1;
@@ -135,17 +158,20 @@ impl WebSocketFrameTracker {
                     length => length as u64,
                 };
                 if payload_length == 0 {
-                    self.reset_frame();
+                    self.finish_frame(completed);
                 } else {
                     self.payload_remaining = Some(payload_length);
                 }
             }
         }
 
-        contains_data
+        charged
     }
 
-    fn reset_frame(&mut self) {
+    fn finish_frame(&mut self, completed: &mut VecDeque<usize>) {
+        if self.current_is_data && self.header[0] & 0x80 != 0 {
+            completed.push_back(std::mem::take(&mut self.message_bytes));
+        }
         self.header_len = 0;
         self.header_needed = 2;
         self.payload_remaining = None;
@@ -220,17 +246,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for BudgetedIo<S> {
             return Poll::Ready(Ok(()));
         }
 
-        let mut permit = std::task::ready!(self.poll_read_permit(cx, requested))?;
+        let permit = std::task::ready!(self.poll_read_permit(cx, requested))?;
         let capacity = requested.min(permit.num_permits());
         // 子 ReadBuf 不会更新外层已初始化长度；先在外层初始化本次可读的部分。
         let mut limited = ReadBuf::new(buf.initialize_unfilled_to(capacity));
         std::task::ready!(Pin::new(&mut self.inner).poll_read(cx, &mut limited))?;
         let bytes_read = limited.filled().len();
         if bytes_read != 0 {
-            let unused = permit.num_permits() - bytes_read;
-            if unused != 0 {
-                drop(permit.split(unused));
-            }
             self.read_budget.record(limited.filled(), permit);
             buf.advance(bytes_read);
         }

@@ -63,6 +63,46 @@ async fn successful_reads_hold_only_the_bytes_read_until_budget_is_taken() {
 }
 
 #[tokio::test]
+async fn one_read_does_not_give_the_first_message_the_next_messages_budget() {
+    let budget = Arc::new(Semaphore::new(256));
+    let (server, mut client) = duplex(256);
+    let (mut server, charges) = BudgetedIo::new(server, budget.clone());
+    let first = [0x81, 0x81, 0, 0, 0, 0, b'a'];
+    let fragment = [0x02, 0x81, 0, 0, 0, 0, b'b'];
+    let ping = [0x89, 0x81, 0, 0, 0, 0, b'p'];
+    let last = [0x80, 0x81, 0, 0, 0, 0, b'c'];
+    let empty = [0x81, 0x80, 0, 0, 0, 0];
+    let start = [
+        b"GET / HTTP/1.1\r\n\r\n".as_slice(),
+        &first,
+        &fragment,
+        &ping,
+        &last[..1],
+    ]
+    .concat();
+    client.write_all(&start).await.unwrap();
+    assert_eq!(server.read(&mut [0; 128]).await.unwrap(), start.len());
+    let a = charges.take().unwrap();
+    assert_eq!(a.num_permits(), first.len());
+    assert!(charges.take().is_none(), "the second message is incomplete");
+    drop(a);
+    assert_eq!(budget.available_permits(), 256 - fragment.len() - 1);
+    let end = [&last[1..], &empty, &first[..2]].concat();
+    client.write_all(&end).await.unwrap();
+    assert_eq!(server.read(&mut [0; 128]).await.unwrap(), end.len());
+    let b = charges.take().unwrap();
+    let c = charges.take().unwrap();
+    assert_eq!(b.num_permits(), fragment.len() + last.len());
+    assert_eq!(c.num_permits(), empty.len());
+    drop(c);
+    assert_eq!(budget.available_permits(), 256 - b.num_permits() - 2);
+    charges.clear();
+    assert_eq!(budget.available_permits(), 256 - b.num_permits());
+    drop(b);
+    assert_eq!(budget.available_permits(), 256);
+}
+
+#[tokio::test]
 async fn pending_reads_do_not_reserve_memory() {
     let budget = Arc::new(Semaphore::new(16 * 1024));
     let (server, _client) = duplex(16);
@@ -103,11 +143,20 @@ async fn reads_wait_for_shared_capacity_and_resume_when_it_is_released() {
 #[test]
 fn frame_tracker_charges_fragmented_data_but_ignores_interleaved_control_frames() {
     let mut tracker = super::WebSocketFrameTracker::default();
-    assert!(!tracker.contains_data_frame(b"GET / HTTP/1.1\r\nUpgrade: websocket\r\n\r\n"));
-    assert!(tracker.contains_data_frame(&[0x01, 0x02, b'a', b'b']));
-    assert!(!tracker.contains_data_frame(&[0x89, 0x01, b'p']));
-    assert!(tracker.contains_data_frame(&[0x80, 0x01, b'c']));
-    assert!(!tracker.contains_data_frame(&[0x8a, 0x01, b'p']));
+    let mut completed = Default::default();
+    assert_eq!(
+        tracker.track(
+            b"GET / HTTP/1.1\r\nUpgrade: websocket\r\n\r\n",
+            &mut completed
+        ),
+        0
+    );
+    assert_eq!(tracker.track(&[0x01, 0x02, b'a', b'b'], &mut completed), 4);
+    assert_eq!(tracker.track(&[0x89, 0x01, b'p'], &mut completed), 0);
+    assert!(completed.is_empty());
+    assert_eq!(tracker.track(&[0x80, 0x01, b'c'], &mut completed), 3);
+    assert_eq!(tracker.track(&[0x8a, 0x01, b'p'], &mut completed), 0);
+    assert_eq!(completed, [7]);
 }
 
 #[test]
@@ -116,9 +165,11 @@ fn frame_tracker_handles_partial_headers_and_extended_payload_lengths() {
         upgraded: true,
         ..Default::default()
     };
-    assert!(tracker.contains_data_frame(&[0x82]));
-    assert!(tracker.contains_data_frame(&[126, 0, 126]));
+    let mut completed = Default::default();
+    assert_eq!(tracker.track(&[0x82], &mut completed), 1);
+    assert_eq!(tracker.track(&[126, 0, 126], &mut completed), 3);
     let payload = vec![b'x'; 126];
-    assert!(tracker.contains_data_frame(&payload));
-    assert!(!tracker.contains_data_frame(&[0x89, 0x01, b'p']));
+    assert_eq!(tracker.track(&payload, &mut completed), 126);
+    assert_eq!(tracker.track(&[0x89, 0x01, b'p'], &mut completed), 0);
+    assert_eq!(completed, [130]);
 }
