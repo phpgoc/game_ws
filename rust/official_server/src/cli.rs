@@ -48,6 +48,7 @@ async fn run(signal: ws_common::StopSignal) -> anyhow::Result<()> {
     #[cfg(feature = "official")]
     {
         data::init().await?;
+        data::service::game_match::recovery::start(runtime_common::runtime_dir()?).await?;
         // 模型加载失败时由各游戏沿用自己的 fallback，不能阻止统一服务启动。
         let _ = landlord::ai::initialize_play_model();
         let _ = landlord::ai::initialize_bid_model();
