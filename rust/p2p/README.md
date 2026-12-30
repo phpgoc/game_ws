@@ -142,6 +142,9 @@ SIGINT 和其他平台的 Ctrl+C 会触发同一停止流程，等待信令连�
 宿主进程信号。SIGKILL、进程崩溃和强制结束不保证执行清理；此流程未设置统一退出时限。
 官方入口保留初始化期间的停服请求，等待初始化收尾后沿同一停止通道退出；
 初始化失败仍返回失败状态并关闭数据层，不会被已收到的停服信号掩盖。
+启用 `official` 的 CLI 在 TCP 和 TURN 端口都绑定后创建独立的 `DataContext`，
+退房和 TURN 清理完成后关闭。嵌入方通过 `official::runtime_options(context.clone())`
+注入自己的实例，待服务返回后自行关闭。权限检查、占房、掉线超时和租约巡检都跟随该实例。
 宿主如需在自定义初始化前注册信号，可先创建 `P2pShutdownSignal`，用
 `run_until_shutdown` 包裹初始化与 `run_p2p_server_with_cli_until_stopped`，
 并传入同一 `watch` 停止通道。普通 `run_p2p_server_with_cli` 仍自动注册系统信号。

@@ -154,7 +154,7 @@ pub type P2pTurnPermissionChecker =
 #[derive(Clone)]
 pub struct P2pRuntimeOptions {
     #[cfg(feature = "official")]
-    pub official_rooms: bool,
+    pub official_data: Option<data::DataContext>,
     /// Maximum concurrent accepted TCP connections, including pending handshakes
     /// and permission checks. Must be greater than zero.
     pub max_connections: usize,
@@ -171,7 +171,7 @@ impl Default for P2pRuntimeOptions {
     fn default() -> Self {
         Self {
             #[cfg(feature = "official")]
-            official_rooms: false,
+            official_data: None,
             max_connections: 4_096,
             turn_permission_checker: None,
         }
@@ -646,14 +646,14 @@ async fn handle_request<'a>(
         return Vec::new().into();
     }
     #[cfg(feature = "official")]
-    if options.official_rooms
+    if let Some(context) = &options.official_data
         && [
             P2pRoutes::NETWORK_RESULT as i32,
             P2pRoutes::REFRESH_ICE_CONFIG as i32,
             P2pRoutes::SIGNAL as i32,
         ]
         .contains(&request.route)
-        && !official_room::current(state, session_id).await
+        && !official_room::current(context, state, session_id).await
     {
         return vec![response_delivery(
             sender,
@@ -687,7 +687,7 @@ async fn handle_request<'a>(
         }
         route if route == P2pRoutes::LEAVE as i32 => {
             #[cfg(feature = "official")]
-            if options.official_rooms {
+            if options.official_data.is_some() {
                 let reservation = state.lock().await.claims.take(session_id);
                 deliver(leave_room(state, session_id).await);
                 if let Some(reservation) = reservation {
@@ -810,16 +810,18 @@ async fn join_room<'a>(
         (rejection, Arc::clone(&state.turn_permission_slots))
     };
     #[cfg(feature = "official")]
-    let rejection = rejection
-        .filter(|code| !options.official_rooms || !matches!(code, WsResponseCode::ROOM_FULL));
+    let rejection = rejection.filter(|code| {
+        options.official_data.is_none() || !matches!(code, WsResponseCode::ROOM_FULL)
+    });
     if let Some(code) = rejection {
         return vec![response_delivery(sender, P2pRoutes::JOIN as i32, code)].into();
     }
 
     // 查询期间不持有房间锁，写入席位前仍须重新检查成员身份和容量。
     #[cfg(feature = "official")]
-    let (turn_allowed, reservation) = if options.official_rooms {
+    let (turn_allowed, reservation) = if let Some(context) = &options.official_data {
         match official_room::authorize(
+            context,
             state,
             permission_slots,
             &key,
@@ -1248,14 +1250,10 @@ async fn run_p2p_listener_inner(
     }
 
     let (runtime_stop, mut runtime_stop_signal) = watch::channel(false);
-    #[cfg(feature = "official")]
-    let official_rooms = options.official_rooms;
-    #[cfg(not(feature = "official"))]
-    let official_rooms = false;
     let shutdown_monitor = tokio::spawn(forward_shutdown_signal(
         stop_signal,
         runtime_stop,
-        wait_for_official_room_lease_loss(official_rooms),
+        wait_for_official_room_lease_loss(Arc::clone(&options)),
     ));
 
     enum AcceptEvent {
@@ -1493,9 +1491,9 @@ async fn forward_shutdown_signal(
     runtime_stop.send_replace(true);
 }
 
-async fn wait_for_official_room_lease_loss(official_rooms: bool) -> anyhow::Result<()> {
+async fn wait_for_official_room_lease_loss(options: Arc<P2pRuntimeOptions>) -> anyhow::Result<()> {
     #[cfg(feature = "official")]
-    if official_rooms {
+    if let Some(context) = &options.official_data {
         let mut interval = tokio::time::interval(OFFICIAL_ROOM_LEASE_CHECK_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
@@ -1503,7 +1501,10 @@ async fn wait_for_official_room_lease_loss(official_rooms: bool) -> anyhow::Resu
             interval.tick().await;
             let current = tokio::time::timeout(
                 AUTHORIZATION_TIMEOUT,
-                data::service::game_room::verify_user_room_server_lease(),
+                crate::official::run(
+                    context,
+                    data::service::game_room::verify_user_room_server_lease(),
+                ),
             )
             .await
             .context("official P2P room server lease check timed out")??;
@@ -1512,7 +1513,7 @@ async fn wait_for_official_room_lease_loss(official_rooms: bool) -> anyhow::Resu
     }
 
     #[cfg(not(feature = "official"))]
-    let _ = official_rooms;
+    let _ = options;
     std::future::pending::<anyhow::Result<()>>().await
 }
 

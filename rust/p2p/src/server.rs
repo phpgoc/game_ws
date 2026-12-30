@@ -35,17 +35,27 @@ pub struct P2pServerListener {
     turn_listener: EmbeddedTurnListener,
     ice: IceServiceConfig,
     options: P2pRuntimeOptions,
+    #[cfg(feature = "official")]
+    cli_data: Option<data::DataContext>,
 }
 
 impl P2pServerListener {
     pub async fn bind_with_cli() -> anyhow::Result<Self> {
         let config = P2pServiceConfig::from_env()?;
         let listen_addr = parse_listen_addr()?;
+        let prepared = Self::bind(&listen_addr, config, P2pRuntimeOptions::default()).await?;
         #[cfg(feature = "official")]
-        let options = crate::official::runtime_options();
-        #[cfg(not(feature = "official"))]
-        let options = P2pRuntimeOptions::default();
-        Self::bind(&listen_addr, config, options).await
+        let prepared = {
+            // 两个端口都成功绑定后才初始化数据库，任一失败均由 prepared 释放监听。
+            let context =
+                data::DataContext::connect(&data::config::DataConfig::from_env()?).await?;
+            Self {
+                options: crate::official::runtime_options(context.clone()),
+                cli_data: Some(context),
+                ..prepared
+            }
+        };
+        Ok(prepared)
     }
 
     pub async fn bind(
@@ -73,6 +83,8 @@ impl P2pServerListener {
             turn_listener,
             ice,
             options,
+            #[cfg(feature = "official")]
+            cli_data: None,
         })
     }
 
@@ -101,9 +113,20 @@ impl P2pServerListener {
             turn_listener,
             ice,
             options,
+            #[cfg(feature = "official")]
+            cli_data,
         } = self;
-        let turn_server = turn_listener.start().await?;
-        supervision::run(listener, ice, options, signal, ready, turn_server).await
+        let result = async {
+            let turn_server = turn_listener.start().await?;
+            supervision::run(listener, ice, options, signal, ready, turn_server).await
+        }
+        .await;
+        // 在服务任务内等待退房和 TURN 清理；宿主取消等待时也能完成，外部注入的上下文由宿主关闭。
+        #[cfg(feature = "official")]
+        if let Some(context) = cli_data {
+            context.close().await;
+        }
+        result
     }
 }
 
@@ -170,7 +193,10 @@ pub async fn run_p2p_server_with_cli() -> anyhow::Result<()> {
     let shutdown = P2pShutdownSignal::new()?;
     let (stop, signal) = watch::channel(false);
     shutdown
-        .run_until_shutdown(run_p2p_server_with_cli_until_stopped(signal), stop)
+        .run_until_shutdown(
+            Box::pin(run_p2p_server_with_cli_until_stopped(signal)),
+            stop,
+        )
         .await
 }
 

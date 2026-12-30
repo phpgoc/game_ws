@@ -8,8 +8,16 @@ fn test_key() -> RoomKey {
     }
 }
 
-fn test_reservation() -> Arc<Reservation> {
+async fn test_reservation() -> Arc<Reservation> {
+    let context = DataContext::connect(&data::config::DataConfig {
+        database_url: "sqlite::memory:".into(),
+        max_connections: 1,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     Arc::new(Reservation {
+        context,
         user: 7,
         owner: "test-owner".to_owned(),
         released: true,
@@ -17,7 +25,7 @@ fn test_reservation() -> Arc<Reservation> {
     })
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn repeated_reconnects_cancel_each_previous_expiration_task() {
     let state = Arc::new(Mutex::new(SignalingState::default()));
     let key = test_key();
@@ -25,7 +33,8 @@ async fn repeated_reconnects_cancel_each_previous_expiration_task() {
         key: key.clone(),
         position: 0,
     };
-    let reservation = test_reservation();
+    let reservation = test_reservation().await;
+    tokio::time::pause();
     let mut previous_timer: Option<tokio::task::AbortHandle> = None;
 
     for session in 1..=64 {
@@ -61,7 +70,7 @@ async fn repeated_reconnects_cancel_each_previous_expiration_task() {
     assert!(final_timer.is_finished());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn expiration_after_reconnect_grace_removes_the_away_seat() {
     let state = Arc::new(Mutex::new(SignalingState::default()));
     let key = test_key();
@@ -69,7 +78,8 @@ async fn expiration_after_reconnect_grace_removes_the_away_seat() {
         key: key.clone(),
         position: 0,
     };
-    let reservation = test_reservation();
+    let reservation = test_reservation().await;
+    tokio::time::pause();
     let timer = {
         let mut state_guard = state.lock().await;
         state_guard.claims.attach(&key, 0, 1, reservation.clone());
@@ -83,14 +93,15 @@ async fn expiration_after_reconnect_grace_removes_the_away_seat() {
             .expect("disconnect registers an expiration task")
     };
 
-    tokio::time::advance(ROOM_RECONNECT_GRACE).await;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-        if timer.is_finished() {
-            break;
-        }
-    }
-
+    let releases = Arc::clone(&state.lock().await.claims.release_tasks);
+    tokio::time::advance(ROOM_RECONNECT_GRACE - Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert!(!timer.is_finished());
+    assert!(state.lock().await.claims.away.contains_key(&key));
+    // 暂停时的时钟可能处在毫秒刻度之间。等待实际任务完成而非猜测调度轮数。
+    tokio::time::timeout(Duration::from_millis(3), releases.drain())
+        .await
+        .expect("the reservation must expire at the grace deadline");
     assert!(timer.is_finished());
     assert!(state.lock().await.claims.away.is_empty());
 }

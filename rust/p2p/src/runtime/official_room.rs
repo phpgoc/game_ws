@@ -3,6 +3,8 @@ use std::future::Future;
 use tokio::sync::Notify;
 
 use super::*;
+use crate::official::run;
+use data::DataContext;
 use data::service::game_room::{self, UserRoomClaimResult};
 use share_type_public::{GameId, WsOccupiedRoom, r#const::ROOM_RECONNECT_GRACE};
 
@@ -73,6 +75,7 @@ impl Drop for Away {
 }
 
 pub(super) struct Reservation {
+    context: DataContext,
     user: i32,
     owner: String,
     released: bool,
@@ -86,8 +89,9 @@ impl Drop for Reservation {
         }
         let user = self.user;
         let owner = self.owner.clone();
+        let context = self.context.clone();
         let _ = self.release_tasks.spawn(async move {
-            if let Err(error) = game_room::release_user_room(user, &owner).await {
+            if let Err(error) = run(&context, game_room::release_user_room(user, &owner)).await {
                 tracing::warn!(%error, user, "failed to release P2P room");
             }
         });
@@ -96,9 +100,12 @@ impl Drop for Reservation {
 
 pub(super) async fn release(reservation: Arc<Reservation>) {
     if let Ok(mut reservation) = Arc::try_unwrap(reservation) {
-        reservation.released = game_room::release_user_room(reservation.user, &reservation.owner)
-            .await
-            .is_ok();
+        reservation.released = run(
+            &reservation.context,
+            game_room::release_user_room(reservation.user, &reservation.owner),
+        )
+        .await
+        .is_ok();
     }
 }
 
@@ -243,6 +250,7 @@ impl Claims {
 mod tests;
 
 pub(super) async fn authorize(
+    context: &DataContext,
     state: &Arc<Mutex<SignalingState>>,
     slots: Arc<Semaphore>,
     key: &RoomKey,
@@ -263,7 +271,7 @@ pub(super) async fn authorize(
     };
     tokio::time::timeout(AUTHORIZATION_TIMEOUT, async {
         let _permit = slots.acquire_owned().await.map_err(|_| deny())?;
-        let auth = game_room::authorize(session, GameId::P2P)
+        let auth = run(context, game_room::authorize(session, GameId::P2P))
             .await
             .map_err(|_| deny())?;
         let user = auth.user_id;
@@ -277,18 +285,22 @@ pub(super) async fn authorize(
         let prior_owner = previous.as_ref().map(|held| held.owner.clone());
         let reservation = previous.unwrap_or_else(|| {
             Arc::new(Reservation {
+                context: context.clone(),
                 user,
                 owner: format!("p2p-{:032x}", rand::random::<u128>()),
                 released: false,
                 release_tasks,
             })
         });
-        match game_room::claim_user_room(
-            user,
-            session,
-            &location,
-            &reservation.owner,
-            prior_owner.as_deref(),
+        match run(
+            context,
+            game_room::claim_user_room(
+                user,
+                session,
+                &location,
+                &reservation.owner,
+                prior_owner.as_deref(),
+            ),
         )
         .await
         {
@@ -310,7 +322,11 @@ pub(super) async fn authorize(
 }
 
 /// 签发或续期 TURN 前验证双方仍持有原占房，重新登录后旧连接失效。
-pub(super) async fn current(state: &Arc<Mutex<SignalingState>>, session: SessionId) -> bool {
+pub(super) async fn current(
+    context: &DataContext,
+    state: &Arc<Mutex<SignalingState>>,
+    session: SessionId,
+) -> bool {
     let claims = {
         let state = state.lock().await;
         let Some(member) = state.memberships.get(&session) else {
@@ -329,7 +345,7 @@ pub(super) async fn current(state: &Arc<Mutex<SignalingState>>, session: Session
         claims
     };
     for (_, user, owner) in &claims {
-        if !game_room::owns_user_room(*user, owner)
+        if !run(context, game_room::owns_user_room(*user, owner))
             .await
             .unwrap_or(false)
         {
