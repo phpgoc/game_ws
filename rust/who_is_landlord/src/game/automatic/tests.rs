@@ -143,6 +143,84 @@ async fn entered(receiver: &mut mpsc::UnboundedReceiver<()>) {
         .unwrap();
 }
 
+#[cfg(feature = "official")]
+#[tokio::test]
+async fn expired_human_turn_rejects_late_input_and_plays_once() {
+    for member in [false, true] {
+        let mut fixture = Fixture::new();
+        let active = fixture.active.clone();
+        let (position, hand) = {
+            let mut round = active.round.lock().unwrap();
+            let position = round.core.playing_position().unwrap();
+            let mut common = active.common.lock().unwrap();
+            common.clear_away_position(position);
+            common.set_member_position(position, member);
+            round.clock.sync(
+                &common,
+                Some(position),
+                tokio::time::Instant::now() - Duration::from_secs(31),
+            );
+            (position, round.core.state_for(position).hand)
+        };
+        {
+            let mut service = active.service.lock().await;
+            let late = request(
+                &mut fixture.handler,
+                &mut service,
+                position as u64 + 1,
+                WhoIsLandlordRoutes::ACTION as i32,
+                json!({"action": WhoIsLandlordAction::Play { cards: vec![hand[0]] }}),
+            );
+            assert!(response(
+                &late,
+                WhoIsLandlordRoutes::ACTION as i32,
+                WsResponseCode::NOT_IN_RANGE
+            ));
+            assert_eq!(
+                active.round.lock().unwrap().core.state_for(position).hand,
+                hand
+            );
+        }
+        let (sender, mut events, _) = ws_common::session_sender_channel(32);
+        fixture
+            .senders
+            .lock()
+            .await
+            .insert(position as u64 + 1, sender);
+        let slots = Arc::new(Semaphore::new(1));
+        let task = tokio::spawn(run_loop(
+            active.clone(),
+            fixture.senders.clone(),
+            slots,
+            AutomaticTurn::calculate,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let first = events.recv().await.unwrap();
+            let event: serde_json::Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+            assert_eq!(event["code"], WsCode::AWAY as i32);
+            assert_eq!(event["data"]["position"], position);
+            assert_eq!(event["data"]["is_ai_takeover"], member);
+            loop {
+                let frame = events.recv().await.unwrap();
+                let event: serde_json::Value =
+                    serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(event["code"], WhoIsLandlordWsCode::STATE as i32);
+                if event["data"]["current_position"] != position {
+                    assert!(event["data"]["hand"].as_array().unwrap().len() < hand.len());
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        active.common.lock().unwrap().request_stop();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn running_loop_keeps_other_rooms_responsive_and_stops_before_worker_finishes() {
     let mut fixture = Fixture::new();

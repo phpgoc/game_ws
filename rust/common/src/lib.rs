@@ -33,6 +33,9 @@ mod official;
 mod room;
 mod runtime;
 mod transport;
+mod turn_clock;
+
+pub use turn_clock::HumanTurnClock;
 
 pub use automatic::{AutomaticCalculation, calculate_automatic_action};
 pub use client::{WsClientEvent, WsClientHandle, WsClientSendError, connect_ws_client};

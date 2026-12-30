@@ -171,6 +171,7 @@ async fn replacement_registry_entry_is_preserved_even_with_the_same_common_state
         base: fixture.active.common.clone(),
         observed_paused: false,
         snapshot_pending: false,
+        clock: Default::default(),
     }));
     let replacement_before = replacement.lock().unwrap().core.state_for(0);
     fixture

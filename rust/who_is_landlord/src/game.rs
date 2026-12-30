@@ -21,9 +21,35 @@ struct Round {
     base: Arc<Mutex<CommonGameState>>,
     observed_paused: bool,
     snapshot_pending: bool,
+    clock: ws_common::HumanTurnClock,
 }
 impl Round {
+    fn take_over_expired_turn(
+        &mut self,
+        service: &RoomService,
+        key: &str,
+        dispatch: &mut Dispatch,
+    ) {
+        let Some(position) = self.clock.expired_seat() else {
+            return;
+        };
+        let base = Arc::clone(&self.base);
+        let mut common = base.lock().unwrap();
+        if let Some(event) = common.take_over_timed_out_seat(position) {
+            self.sync_presence(&common);
+            drop(common);
+            service.broadcast_connected(key, WsCode::AWAY as i32, event, dispatch);
+        }
+    }
+
     fn sync_presence(&mut self, common: &CommonGameState) -> bool {
+        if cfg!(feature = "official") {
+            self.clock.sync(
+                common,
+                self.core.playing_position(),
+                tokio::time::Instant::now(),
+            );
+        }
         if self.observed_paused != common.paused {
             self.observed_paused = common.paused;
             self.core.invalidate_automatic_turn();
@@ -180,6 +206,7 @@ impl WhoIsLandlordHandler {
             base: Arc::clone(&common),
             observed_paused: common.lock().unwrap().paused,
             snapshot_pending: false,
+            clock: Default::default(),
         }));
         service.set_room_game_state(
             &key,
@@ -285,9 +312,12 @@ impl GameHandler for WhoIsLandlordHandler {
             }
             round.sync_presence(&base);
         }
-        if !round.core.apply(position, action.action) {
+        if round.clock.expired_seat() == Some(position)
+            || !round.core.apply(position, action.action)
+        {
             return service.error_response(session, request.route, WsResponseCode::NOT_IN_RANGE);
         }
+        round.sync_presence(&common.lock().unwrap());
         let mut dispatch = Dispatch::default();
         service.push_ok_response(&mut dispatch, session, request.route);
         settle(service, &key, &mut round);

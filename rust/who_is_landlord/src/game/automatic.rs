@@ -146,6 +146,7 @@ async fn apply_prepared(
                 .core
                 .apply_automatic_action(&prepared.turn, prepared.action.clone());
         if acted {
+            round.sync_presence(&active.common.lock().unwrap());
             settle(service, &active.key, round);
         }
         if !status.stopped && (acted || status.presence_changed) {
@@ -209,8 +210,11 @@ async fn run_loop(
                     (),
                     &mut dispatch,
                 );
-            } else if status.presence_changed {
-                snapshot(service, &active.key, round, &mut dispatch);
+            } else {
+                round.take_over_expired_turn(service, &active.key, &mut dispatch);
+                if round.snapshot_pending {
+                    snapshot(service, &active.key, round, &mut dispatch);
+                }
             }
             let turn = if status.stopped || status.paused {
                 None

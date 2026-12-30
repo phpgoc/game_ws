@@ -186,6 +186,10 @@ impl Room {
             history: Vec::new(),
         }
     }
+    pub(crate) fn playing_position(&self) -> Option<usize> {
+        (self.phase == WhoIsLandlordPhase::PLAY).then_some(self.current_position)
+    }
+
     pub(crate) fn sync_presence(&mut self, common: &ws_common::CommonGameState) -> bool {
         let mut changed = false;
         for (position, player) in self.players.iter_mut().enumerate() {

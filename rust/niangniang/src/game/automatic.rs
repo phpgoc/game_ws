@@ -121,6 +121,7 @@ impl ActiveRoom {
             }
             let acted = round.core.apply_automatic_action(token, action);
             if acted {
+                round.sync_presence(&self.common.lock().unwrap());
                 settle(service, &self.key, round);
             }
             if acted || round.snapshot_pending {
@@ -152,6 +153,7 @@ impl ActiveRoom {
                         return (true, None);
                     }
                     let turn = if status.can_act {
+                        round.take_over_expired_turn(service, &self.key, dispatch);
                         round.core.prepare_automatic_turn()
                     } else {
                         None

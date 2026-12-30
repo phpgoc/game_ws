@@ -227,6 +227,10 @@ impl Room {
         self.deal(rng);
         true
     }
+    pub(crate) fn playing_position(&self) -> Option<usize> {
+        (self.phase == NiangniangPhase::PLAY).then_some(self.current)
+    }
+
     pub(crate) fn sync_presence(&mut self, common: &ws_common::CommonGameState) -> bool {
         let mut changed = false;
         for (p, player) in self.players.iter_mut().enumerate() {
