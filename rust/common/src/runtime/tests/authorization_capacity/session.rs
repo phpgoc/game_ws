@@ -30,7 +30,11 @@ impl UserRoomClaimCache for Cache {
     }
 
     fn release(&self, claim: UserRoomClaim) -> UserRoomClaimFuture<bool> {
+        let slow = claim.room_key == "room-slow-release";
         self.0.released_rooms.lock().unwrap().push(claim.room_key);
+        if slow {
+            return self.0.query(claim.game_id, "RELEASE", Ok(true));
+        }
         Box::pin(async { Ok(true) })
     }
 
@@ -57,6 +61,75 @@ async fn wait_until(test: impl Fn() -> bool) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn quit_disconnect_frees_connection_before_cache_release_finishes() {
+    check_pending_release(Routes::QUIT, false).await;
+}
+
+#[tokio::test]
+async fn connected_quit_waits_for_cache_release_before_acknowledging() {
+    let mut server = Server::start_with_session_checks(true).await;
+    let mut client = begin_departure(&mut server, Routes::QUIT).await;
+    let mut ack = Box::pin(response(&mut client, Routes::QUIT, WsResponseCode::OK));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut ack)
+            .await
+            .is_err()
+    );
+    server.probe.release.add_permits(1);
+    ack.await;
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn disband_shutdown_frees_connection_and_still_drains_cache_release() {
+    check_pending_release(Routes::DISBAND, true).await;
+}
+
+async fn begin_departure(server: &mut Server, route: Routes) -> Client {
+    let mut client = server.client().await;
+    join(&mut client, GameId::LANDLORD, "slow-release").await;
+    response(&mut client, Routes::JOIN, WsResponseCode::JOINED).await;
+    send(&mut client, route, Value::Null).await;
+    server.began((GameId::LANDLORD, "SESSION")).await;
+    server.probe.release.add_permits(1);
+    server.began((GameId::LANDLORD, "RELEASE")).await;
+    assert_eq!(server.stats.room_count().await, 0);
+    client
+}
+
+async fn check_pending_release(route: Routes, stop: bool) {
+    let mut server = Server::start_with_session_checks(true).await;
+    let available = server.inbound.available_permits();
+    let mut client = begin_departure(&mut server, route).await;
+    // 请求已提交，故意阻塞释放缓存，并确认另一条请求已在同一连接排队。
+    send(&mut client, Routes::START, Value::String("x".repeat(4096))).await;
+    wait_until(|| server.inbound.available_permits() < available - 4096).await;
+    if stop {
+        server.stop.stop();
+    } else {
+        client.close(None).await.unwrap();
+    }
+    let disconnected = tokio::time::timeout(Duration::from_millis(500), async {
+        while server.stats.client_count().await != 0
+            || server.inbound.available_permits() != available
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let probe = server.probe.clone();
+    assert_eq!(probe.active.load(Ordering::SeqCst), 1);
+    assert!(
+        !server.task.is_finished(),
+        "shutdown must drain accepted work"
+    );
+    probe.release.add_permits(1);
+    server.finish().await;
+    assert_eq!(*probe.released_rooms.lock().unwrap(), ["room-slow-release"]);
+    disconnected.expect("a blocked cache must not retain the socket or queued requests");
 }
 
 #[tokio::test]

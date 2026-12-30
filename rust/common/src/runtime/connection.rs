@@ -680,10 +680,21 @@ where
                     .partition(|item| item.recipient == session_id);
                 deliver(Dispatch { messages: others }, &senders).await?;
                 drop(room);
-                super::user_room_claim::release_all(
+                let mut release = Box::pin(super::user_room_claim::release_all(
                     departure_claims.into_iter().chain(join_claim_reservation),
-                )
-                .await;
+                ));
+                let finished = tokio::select! {
+                    biased;
+                    _ = stop_signal.stopped() => false,
+                    _ = disconnect_rx.changed() => false,
+                    _ = &mut release => true,
+                };
+                if !finished {
+                    // 成员通知已提交。把原释放任务连同剩余期限移交通用清理队列，
+                    // 不能取消后重发，也不能让已断开的连接等缓存返回。
+                    registry.user_room_claim_tasks.spawn(release);
+                    break;
+                }
                 deliver(Dispatch { messages: private }, &senders).await?;
             }
 
