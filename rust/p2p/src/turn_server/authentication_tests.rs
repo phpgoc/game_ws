@@ -2,7 +2,7 @@ use super::*;
 use crate::config::IceServiceConfig;
 use stun::{
     attributes::{ATTR_NONCE, ATTR_REALM, ATTR_USERNAME},
-    error_code::{CODE_BAD_REQUEST, ErrorCodeAttribute},
+    error_code::{CODE_BAD_REQUEST, CODE_UNAUTHORIZED, ErrorCodeAttribute},
     fingerprint::FINGERPRINT,
     integrity::MessageIntegrity,
     message::{
@@ -41,6 +41,8 @@ async fn signed_allocation_requires_configured_realm_and_preserves_valid_request
         wrong_responses
             .push(allocate(&socket, address, &nonce, &realm, &username, &password).await);
     }
+    let manager = server.server.allocations.upgrade().unwrap();
+    let rejected_allocations = manager.get_allocations_info(None).await;
     // 同一 socket / nonce 随后仍可按正确 realm 分配，拒绝不能污染五元组。
     let valid = allocate(
         &socket,
@@ -51,13 +53,8 @@ async fn signed_allocation_requires_configured_realm_and_preserves_valid_request
         &password,
     )
     .await;
-    let allocations = server
-        .server
-        .allocations
-        .upgrade()
-        .unwrap()
-        .get_allocations_info(None)
-        .await;
+    let allocations = manager.get_allocations_info(None).await;
+    drop(manager);
     server.close().await.unwrap();
     assert!(UdpSocket::bind(address).await.is_ok());
     for allocation in allocations.values() {
@@ -70,8 +67,20 @@ async fn signed_allocation_requires_configured_realm_and_preserves_valid_request
         );
         let mut code = ErrorCodeAttribute::default();
         code.get_from(&response).unwrap();
-        assert!(code.code == CODE_BAD_REQUEST);
+        // turn 0.17.2 将回调拒绝映射为 400；0.17.4 直接校验 realm 并发回 401。
+        if code.code == CODE_UNAUTHORIZED {
+            assert_eq!(
+                Realm::get_from_as(&response, ATTR_REALM).unwrap().text,
+                config.realm
+            );
+            let challenge = Nonce::get_from_as(&response, ATTR_NONCE).unwrap();
+            assert!(!challenge.text.is_empty());
+            assert!(challenge.text != nonce.text);
+        } else {
+            assert!(code.code == CODE_BAD_REQUEST);
+        }
     }
+    assert!(rejected_allocations.is_empty());
     assert_eq!(valid.typ.class, CLASS_SUCCESS_RESPONSE);
     assert_eq!(
         allocations.len(),
