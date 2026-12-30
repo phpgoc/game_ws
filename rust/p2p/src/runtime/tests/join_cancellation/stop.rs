@@ -15,6 +15,7 @@ async fn stopped_connection_does_not_start_queued_permission_work() {
     let (sender, mut receiver) = message_channel(64, MAX_OUTBOUND_BYTES, disconnect);
     let (_stop, signal) = watch::channel(true);
     let sender = sender.with_stop_signal(signal);
+    let mut needs_leave = false;
     deliver(
         handle_request(
             &state,
@@ -26,10 +27,12 @@ async fn stopped_connection_does_not_start_queued_permission_work() {
                 route: P2pRoutes::JOIN as i32,
                 data: serde_json::to_value(request()).unwrap(),
             },
+            &mut needs_leave,
         )
         .await,
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!needs_leave);
     assert!(state.lock().await.rooms.is_empty());
     assert!(receiver.try_recv().is_err());
 }
@@ -80,6 +83,7 @@ async fn cancelled_pending_requests_do_not_forward_signals_or_change_network_sta
             P2pRoutes::SIGNAL,
             P2pRoutes::NETWORK_RESULT,
             P2pRoutes::REFRESH_ICE_CONFIG,
+            P2pRoutes::LEAVE,
         ] {
             let state = Arc::new(Mutex::new(SignalingState::default()));
             let ice = ice_config();
@@ -98,6 +102,7 @@ async fn cancelled_pending_requests_do_not_forward_signals_or_change_network_sta
             while receiver.try_recv().is_ok() {}
             while other_receiver.try_recv().is_ok() {}
             let held = state.lock().await;
+            let mut needs_leave = true;
             let pending = handle_request(
                 &state,
                 &ice,
@@ -114,6 +119,7 @@ async fn cancelled_pending_requests_do_not_forward_signals_or_change_network_sta
                         _ => serde_json::json!({}),
                     },
                 },
+                &mut needs_leave,
             );
             tokio::pin!(pending);
             assert!(futures_util::poll!(&mut pending).is_pending());

@@ -30,7 +30,7 @@ fn ice_config() -> IceServiceConfig {
     .unwrap()
 }
 
-async fn start(
+pub(super) async fn start(
     options: P2pRuntimeOptions,
 ) -> (
     watch::Sender<bool>,

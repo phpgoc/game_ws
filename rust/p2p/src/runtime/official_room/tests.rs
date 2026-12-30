@@ -4,6 +4,8 @@ use tokio::sync::Notify;
 
 #[path = "tests/admission.rs"]
 mod admission;
+#[path = "tests/leave.rs"]
+mod leave;
 #[path = "tests/recovery.rs"]
 mod recovery;
 

@@ -42,6 +42,7 @@ mod authorization;
 #[path = "../../common/src/runtime/budgeted_io.rs"]
 mod budgeted_io;
 mod connection_tasks;
+mod departure;
 mod diagnostics;
 mod dispatch;
 #[cfg(test)]
@@ -65,6 +66,7 @@ mod transport;
 mod transport_diagnostics;
 use accept_retry::AcceptRetry;
 use connection_tasks::ConnectionTasks;
+use departure::{leave_explicitly, leave_room};
 use diagnostics::{
     ConnectionFrameDiagnostics, ConnectionLimitDiagnostics, report_connection_limit,
 };
@@ -611,16 +613,12 @@ async fn handle_connection(
                 session_id,
                 sender.clone().with_request_deadline(Some(deadline)),
                 request,
+                &mut needs_leave,
             );
             let Some(mut deliveries) = deadline.run(work).await else {
                 break;
             };
             // 已提交的房间变更必须连同通知一起完成，不再经过可取消的等待。
-            if (request_route == P2pRoutes::JOIN as i32 || request_route == P2pRoutes::LEAVE as i32)
-                && let Some(registered) = deliveries.membership(session_id)
-            {
-                needs_leave = registered;
-            }
             annotate_request_id(&mut deliveries, request_route, request_id.as_deref());
             deliver(deliveries);
             if deadline.expired() {
@@ -665,6 +663,7 @@ async fn handle_request<'a>(
     session_id: SessionId,
     sender: Sender,
     request: WsRequest<Value>,
+    needs_leave: &mut bool,
 ) -> PendingDispatch<'a> {
     if !sender.can_process_requests() {
         return Vec::new().into();
@@ -696,7 +695,11 @@ async fn handle_request<'a>(
                 )]
                 .into();
             };
-            join_room(state, ice_config, options, session_id, sender, join).await
+            let deliveries = join_room(state, ice_config, options, session_id, sender, join).await;
+            if let Some(registered) = deliveries.membership(session_id) {
+                *needs_leave = registered;
+            }
+            deliveries
         }
         route if route == P2pRoutes::SIGNAL as i32 => {
             let Ok(signal) = serde_json::from_value::<WsP2pSignalRequest>(request.data) else {
@@ -710,18 +713,7 @@ async fn handle_request<'a>(
             forward_signal(state, session_id, sender, signal).await
         }
         route if route == P2pRoutes::LEAVE as i32 => {
-            #[cfg(feature = "official")]
-            if options.official_data.is_some() {
-                let reservation = state.lock().await.claims.take(session_id);
-                deliver(leave_room(state, session_id).await);
-                if let Some(reservation) = reservation {
-                    official_room::release(reservation).await;
-                }
-                return vec![response_delivery(sender, route, WsResponseCode::OK)].into();
-            }
-            let mut deliveries = leave_room(state, session_id).await;
-            deliveries.push(response_delivery(sender, route, WsResponseCode::OK));
-            deliveries
+            leave_explicitly(state, session_id, sender, needs_leave).await
         }
         route if route == P2pRoutes::NETWORK_RESULT as i32 => {
             let Ok(result) = serde_json::from_value::<WsP2pNetworkResultRequest>(request.data)
@@ -1074,44 +1066,6 @@ async fn refresh_ice_config<'a>(
         )),
     }
     PendingDispatch::ordered(deliveries, state)
-}
-
-async fn leave_room(
-    state: &Arc<Mutex<SignalingState>>,
-    session_id: SessionId,
-) -> PendingDispatch<'_> {
-    #[cfg(feature = "official")]
-    let shared = state;
-    let mut state = state.lock().await;
-    let Some(membership) = state.memberships.remove(&session_id) else {
-        return Vec::new().into();
-    };
-    #[cfg(feature = "official")]
-    state.claims.disconnect(shared, session_id, &membership);
-    let mut peer_delivery = None;
-    let mut remove_room = false;
-    if let Some(room) = state.rooms.get_mut(&membership.key) {
-        room.peers[membership.position] = None;
-        room.pairing_id = None;
-        room.turn_offered = false;
-        if let Some(peer) = room.peers[1 - membership.position].as_mut() {
-            // A replacement peer needs a new direct-connect attempt and, if
-            // necessary, a fresh pair of TURN credentials.
-            peer.direct_result = None;
-            peer_delivery = Some(event_delivery(
-                peer.sender.clone(),
-                P2pWsCode::PEER_LEFT,
-                &WsP2pPeerLeftEvent {
-                    peer_position: membership.position as i32,
-                },
-            ));
-        }
-        remove_room = room.peers.iter().all(Option::is_none);
-    }
-    if remove_room {
-        state.rooms.remove(&membership.key);
-    }
-    PendingDispatch::ordered(peer_delivery.into_iter().collect(), state)
 }
 
 fn response_delivery(sender: Sender, route: i32, code: WsResponseCode) -> Delivery {
