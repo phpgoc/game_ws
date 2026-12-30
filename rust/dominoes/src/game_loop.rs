@@ -157,12 +157,25 @@ fn advance_loop(
         append_action_outcome(room_service, room_key, outcome, dispatch);
         return LoopStep::Again;
     }
-    let (source, cap) = automatic_source_and_cap(state);
+    let (mut source, cap) = automatic_source_and_cap(state);
     if matches!(
         state.phase,
         DominoesPhase::Play | DominoesPhase::StarterSelection
     ) {
         changed |= state.cap_remaining_seconds(cap);
+        if state.remaining_seconds == 0 && source.is_none() {
+            let mut common = state.base.lock().expect("dominoes common state lock");
+            if let Some(event) = common.take_over_timed_out_seat(state.current_position) {
+                source = automatic_source(&common, state.current_position);
+                drop(common);
+                room_service.broadcast_connected(
+                    room_key,
+                    share_type_public::WsCode::AWAY as i32,
+                    event,
+                    dispatch,
+                );
+            }
+        }
     }
     if state.remaining_seconds == 0 {
         match state.phase {

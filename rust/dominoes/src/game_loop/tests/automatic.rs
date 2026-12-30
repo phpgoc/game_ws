@@ -12,6 +12,52 @@ const ROOM: &str = "dominoes-decision";
 const DEADLINE: Duration = Duration::from_secs(3);
 
 #[tokio::test]
+async fn human_timeout_announces_the_correct_policy_before_the_play() {
+    for member in [false, true] {
+        let (game, mut receiver) = table();
+        let (position, expected, countdown) = {
+            let mut state = game.state.lock().unwrap();
+            let position = state.current_position;
+            let mut common = game.common.lock().unwrap();
+            common.clear_away_position(position);
+            common.set_member_position(position, member);
+            drop(common);
+            state.remaining_seconds = 1;
+            let legal = state.legal_plays(position);
+            (
+                position,
+                legal[usize::from(member)],
+                Countdown::current(&state),
+            )
+        };
+        let step = game
+            .advance(
+                Some(countdown),
+                Arc::new(Semaphore::new(1)),
+                |_, _, legal| legal[1],
+            )
+            .await;
+        assert!(matches!(step, LoopStep::Again));
+        let away = event(receiver.try_recv().unwrap());
+        assert_eq!(away["code"], share_type_public::WsCode::AWAY as i32);
+        assert_eq!(away["data"]["position"], position);
+        assert_eq!(away["data"]["is_ai_takeover"], member);
+        let play = event(receiver.try_recv().unwrap());
+        assert_eq!(play["code"], DominoesWsCode::PLAY_TILE as i32);
+        let source = if member {
+            DominoesActionSource::AiTakeover
+        } else {
+            DominoesActionSource::Timeout
+        };
+        assert_eq!(play["data"]["source"], source as i32);
+        assert_eq!(play["data"]["placement"]["tile"]["id"], expected.tile_id);
+        let common = game.common.lock().unwrap();
+        assert!(common.is_away(position));
+        assert_eq!(common.is_ai_takeover_position(position), member);
+    }
+}
+
+#[tokio::test]
 async fn other_seat_control_changes_do_not_cancel_the_current_choice() {
     let (game, mut receiver) = table();
     let (release, task, selected) = blocked_choice(game.clone(), Arc::new(Semaphore::new(1))).await;

@@ -77,6 +77,13 @@ async fn background_action_keeps_room_locked_until_its_messages_are_queued() {
         .unwrap()
         .unwrap();
     let event: serde_json::Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+    assert_eq!(event["code"], share_type_public::WsCode::AWAY as i32);
+    assert_eq!(event["data"]["is_ai_takeover"], false);
+    let play = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+        .await
+        .unwrap()
+        .expect("timeout play follows away");
+    let event: serde_json::Value = serde_json::from_str(play.to_text().unwrap()).unwrap();
     assert_eq!(
         event["code"],
         share_type_public::DominoesWsCode::PLAY_TILE as i32

@@ -319,6 +319,32 @@ impl CommonGameState {
     pub fn is_member_position(&self, pos: usize) -> bool {
         self.member_positions.contains(&pos)
     }
+
+    /// 真人操作超时。调用方在当前回合锁内检查期限，随后按座位资格广播一次托管变更。
+    pub fn take_over_timed_out_seat(
+        &mut self,
+        pos: usize,
+    ) -> Option<share_type_public::WsPositionEvent> {
+        if self.paused
+            || self.stop_requested
+            || !self.players.contains_key(&pos)
+            || self.is_ai_position(pos)
+            || self.is_ai_takeover_position(pos)
+            || self.is_away(pos)
+            || self.is_disconnected(pos)
+        {
+            return None;
+        }
+        self.mark_away(pos);
+        let is_ai_takeover = self.is_member_position(pos);
+        if is_ai_takeover {
+            self.mark_ai_takeover_position(pos);
+        }
+        Some(share_type_public::WsPositionEvent {
+            position: pos as i32,
+            is_ai_takeover,
+        })
+    }
     /// 判断指定座位是否已因超时被标记为托管。
     pub fn is_away(&self, pos: usize) -> bool {
         self.away_positions.contains(&pos)
