@@ -5,11 +5,13 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
     task::{Context, Poll},
+    time::Duration,
 };
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{AcquireError, OwnedSemaphorePermit, Semaphore},
+    time::Instant,
 };
 
 pub(super) const READ_CHUNK_BYTES: usize = 4 * 1024;
@@ -25,9 +27,31 @@ struct ReadBudgetState {
     permit: Option<OwnedSemaphorePermit>,
     completed: VecDeque<usize>,
     frames: WebSocketFrameTracker,
+    incomplete_since: Option<Instant>,
 }
 
 impl ReadBudget {
+    /// 等待第一片时使用连接空闲期限。收到数据后，后续控制帧不能延长这条消息的期限。
+    pub(super) async fn read_with_timeout<F: Future>(
+        &self,
+        idle: Duration,
+        read: F,
+    ) -> Result<F::Output, ()> {
+        let started = self.state().incomplete_since;
+        let remaining = started.map_or(idle, |at| idle.saturating_sub(at.elapsed()));
+        if remaining.is_zero() {
+            return Err(());
+        }
+        let result = tokio::time::timeout(remaining, read)
+            .await
+            .map_err(|_| ())?;
+        // 数据与超时同轮就绪时，不能放行已经过期的尾片。
+        if started.is_some_and(|at| at.elapsed() >= idle) {
+            return Err(());
+        }
+        Ok(result)
+    }
+
     pub(super) fn take(&self) -> Option<OwnedSemaphorePermit> {
         let mut state = self.state();
         let size = state.completed.pop_front()?;
@@ -52,10 +76,19 @@ impl ReadBudget {
     fn record(&self, bytes: &[u8], mut permit: OwnedSemaphorePermit) {
         let mut state = self.state();
         let ReadBudgetState {
-            frames, completed, ..
+            frames,
+            completed,
+            incomplete_since,
+            ..
         } = &mut *state;
         // 一个读取块可能跨过多条消息。仅记录完整消息的长度，未完成的分片继续计费。
+        let before = completed.len();
         let charged = frames.track(bytes, completed);
+        if frames.message_bytes == 0 {
+            *incomplete_since = None;
+        } else if incomplete_since.is_none() || completed.len() != before {
+            *incomplete_since = Some(Instant::now());
+        }
         if charged != 0 {
             let unused = permit.num_permits() - charged;
             if unused != 0 {

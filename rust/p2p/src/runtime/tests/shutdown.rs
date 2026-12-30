@@ -115,6 +115,75 @@ async fn closed(client: &mut Client) {
 }
 
 #[tokio::test]
+async fn heartbeats_cannot_keep_an_incomplete_message_and_its_room_alive() {
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+    let idle = Duration::from_millis(500);
+    let (stop, stats, address, task) =
+        start_with_idle_timeout(P2pRuntimeOptions::default(), idle).await;
+    let budget = stats
+        .state
+        .lock()
+        .await
+        .queue_budgets
+        .inbound_transport
+        .clone();
+    let capacity = budget.available_permits();
+    let (mut client, _) = connect_async(format!("ws://{address}")).await.unwrap();
+    join(&mut client, "fragmented").await;
+    joined(&mut client).await;
+    client
+        .send(Message::Frame(Frame::message(
+            vec![b'x'; 8192],
+            OpCode::Data(Data::Text),
+            false,
+        )))
+        .await
+        .unwrap();
+    tokio::time::timeout(idle, async {
+        while budget.available_permits() > capacity - 8192 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut ticks = 0;
+    let mut pulse = tokio::time::interval(idle / 5);
+    tokio::time::timeout(idle * 3, async {
+        loop {
+            tokio::select! {
+                _ = pulse.tick() => {
+                    ticks += 1;
+                    if client.send(Message::Pong(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
+                frame = client.next() => if matches!(frame, None | Some(Err(_) | Ok(Message::Close(_)))) {
+                    break;
+                },
+            }
+        }
+    }).await.expect("control frames must not renew a partial message");
+    assert!(
+        ticks >= 3,
+        "ordinary fragmentation must not disconnect immediately"
+    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while stats.client_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("timed-out peer must be removed");
+    assert_eq!(stats.room_count().await, 0);
+    assert_eq!(budget.available_permits(), capacity);
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn stop_removes_room_memberships_before_returning() {
     let (stop, stats, address, task) = start(P2pRuntimeOptions::default()).await;
     let (mut first, _) = connect_async(format!("ws://{address}")).await.unwrap();

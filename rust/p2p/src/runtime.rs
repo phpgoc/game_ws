@@ -504,7 +504,10 @@ async fn handle_connection(
         async move {
             let mut rate_limiter = MessageRateLimiter::new();
             loop {
-                let frame = match tokio::time::timeout(idle_timeout, source.next()).await {
+                let frame = match reader_read_budget
+                    .read_with_timeout(idle_timeout, source.next())
+                    .await
+                {
                     Ok(Some(Ok(frame))) => frame,
                     Ok(Some(Err(_error))) => {
                         transport_diagnostics::read_failed(session_id, _peer, &_error);

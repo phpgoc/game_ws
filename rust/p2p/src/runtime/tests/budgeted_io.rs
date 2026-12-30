@@ -102,6 +102,35 @@ async fn one_read_does_not_give_the_first_message_the_next_messages_budget() {
     assert_eq!(budget.available_permits(), 256);
 }
 
+#[tokio::test(start_paused = true)]
+async fn continuation_does_not_renew_a_message_but_a_new_fragment_in_the_same_read_does() {
+    let (server, mut client) = duplex(128);
+    let (mut server, charges) = BudgetedIo::new(server, Arc::new(Semaphore::new(128)));
+    charges.assume_websocket_frames();
+    let idle = Duration::from_secs(10);
+    let mut bytes = [0; 32];
+    client.write_all(&[0x01, 1, b'a']).await.unwrap();
+    server.read_exact(&mut bytes[..3]).await.unwrap();
+    tokio::time::advance(Duration::from_secs(9)).await;
+    client.write_all(&[0x80, 0, 0x02, 1, b'b']).await.unwrap();
+    server.read_exact(&mut bytes[..5]).await.unwrap();
+    assert_eq!(charges.take().unwrap().num_permits(), 5);
+    tokio::time::advance(Duration::from_secs(8)).await;
+    client.write_all(&[0x00, 1, b'c', 0x89, 0]).await.unwrap();
+    charges
+        .read_with_timeout(idle, server.read_exact(&mut bytes[..5]))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(
+        charges
+            .read_with_timeout(idle, async { panic!("must not poll an expired message") })
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn a_short_tail_can_finish_with_less_than_a_full_read_chunk_free() {
     for wait_for_capacity in [false, true] {
