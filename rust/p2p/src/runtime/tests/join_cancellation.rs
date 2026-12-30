@@ -65,6 +65,37 @@ async fn permission_completion_after_disconnect_does_not_commit_a_join() {
     assert!(state.rooms.is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn request_deadline_during_permission_check_never_commits_a_seat() {
+    let state = Arc::new(Mutex::new(SignalingState::default()));
+    let (disconnect, _) = watch::channel(false);
+    let (sender, mut receiver) = message_channel(64, MAX_OUTBOUND_BYTES, disconnect);
+    let deadline = request_deadline::RequestDeadline::from_enqueue(tokio::time::Instant::now());
+    let options = Arc::new(P2pRuntimeOptions::turn_permission_gated(Arc::new(|_| {
+        Box::pin(async {
+            // 权限查询只用一秒，但请求已排队 29 秒。
+            tokio::time::advance(Duration::from_secs(1)).await;
+            true
+        })
+    })));
+    tokio::time::advance(Duration::from_secs(29)).await;
+    deliver(
+        join_room(
+            &state,
+            &ice_config(),
+            &options,
+            7,
+            sender.with_request_deadline(Some(deadline)),
+            request(),
+        )
+        .await,
+    );
+    let state = state.lock().await;
+    assert!(state.memberships.is_empty());
+    assert!(state.rooms.is_empty());
+    assert!(receiver.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn closed_output_receiver_does_not_admit_a_join() {
     let state = Arc::new(Mutex::new(SignalingState::default()));

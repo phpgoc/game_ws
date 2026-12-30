@@ -3,6 +3,8 @@ use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
+use super::request_deadline::RequestDeadline;
+
 const MAX_RUNTIME_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) struct RuntimeBudgets {
@@ -34,6 +36,7 @@ pub(super) struct Sender {
     runtime_budget: Option<Arc<Semaphore>>,
     disconnect: watch::Sender<bool>,
     stop_signal: Option<watch::Receiver<bool>>,
+    request_deadline: Option<RequestDeadline>,
 }
 
 pub(super) struct QueuedMessage {
@@ -50,6 +53,11 @@ pub(super) struct BytePermit {
 }
 
 impl Sender {
+    pub(super) fn with_request_deadline(mut self, deadline: Option<RequestDeadline>) -> Self {
+        self.request_deadline = deadline;
+        self
+    }
+
     pub(super) fn with_stop_signal(mut self, signal: watch::Receiver<bool>) -> Self {
         self.stop_signal = Some(signal);
         self
@@ -67,6 +75,7 @@ impl Sender {
     /// 取消后不再开始或提交请求；已提交的通知仍通过原发送路径按序入队。
     pub(super) fn can_process_requests(&self) -> bool {
         !self.is_closed()
+            && !self.request_deadline.is_some_and(RequestDeadline::expired)
             && self
                 .stop_signal
                 .as_ref()
@@ -137,6 +146,7 @@ pub(super) fn message_channel(
             runtime_budget: None,
             disconnect,
             stop_signal: None,
+            request_deadline: None,
         },
         rx,
     )

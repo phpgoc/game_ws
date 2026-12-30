@@ -59,6 +59,8 @@ mod message_queue;
 mod official_room;
 mod outbound;
 mod rate_limit;
+#[path = "../../common/src/runtime/request_deadline.rs"]
+mod request_deadline;
 mod transport;
 mod transport_diagnostics;
 use accept_retry::AcceptRetry;
@@ -559,7 +561,11 @@ async fn handle_connection(
     };
     let mut frame_diagnostics = ConnectionFrameDiagnostics::new(session_id, _peer);
     let request_loop = async {
-        while let Some(QueuedMessage { message, _budget, .. }) = incoming.recv().await {
+        while let Some(QueuedMessage { message, queued_at, _budget }) = incoming.recv().await {
+            let deadline = request_deadline::RequestDeadline::from_enqueue(queued_at);
+            if deadline.expired() {
+                break;
+            }
             let text = match message {
                 Message::Text(text) => text,
                 Message::Binary(_) => {
@@ -597,17 +603,23 @@ async fn handle_connection(
             };
             let request_route = request.route;
             let request_id = request_id_from_data(&request.data);
-            let mut deliveries = handle_request(
+            let work = handle_request(
                 &state,
                 &ice_config,
                 &options,
                 session_id,
-                sender.clone(),
+                sender.clone().with_request_deadline(Some(deadline)),
                 request,
-            )
-            .await;
+            );
+            let Some(mut deliveries) = deadline.run(work).await else {
+                break;
+            };
+            // 已提交的房间变更必须连同通知一起完成，不再经过可取消的等待。
             annotate_request_id(&mut deliveries, request_route, request_id.as_deref());
             deliver(deliveries);
+            if deadline.expired() {
+                break;
+            }
         }
 
         Ok(())
@@ -902,7 +914,8 @@ async fn join_room<'a>(
         room.peers[position] = Some(Peer {
             session_id,
             name: join.name,
-            sender: sender.clone(),
+            // 席位跨请求保存，不能继承本次 JOIN 的期限。
+            sender: sender.clone().with_request_deadline(None),
             turn_allowed,
             direct_result: None,
         });

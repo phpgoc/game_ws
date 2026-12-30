@@ -11,6 +11,31 @@ mod websocket;
 #[path = "inbound_queue/cleanup_budget.rs"]
 mod cleanup_budget;
 
+#[tokio::test(start_paused = true)]
+async fn request_deadline_counts_queue_time_even_if_lock_becomes_ready_at_expiry() {
+    use crate::runtime::request_deadline::RequestDeadline;
+    use std::time::Duration;
+
+    let budget = Arc::new(Semaphore::new(4));
+    let (sender, mut incoming) = channel(1, Arc::clone(&budget));
+    sender.try_send(Message::Text("play".into())).unwrap();
+    tokio::time::advance(Duration::from_secs(24)).await;
+    let frame = incoming.recv().await.unwrap();
+    let deadline = RequestDeadline::from_enqueue(frame.queued_at);
+    let room = tokio::sync::Mutex::new(0);
+    let held = room.lock().await;
+    let mut waiting = Box::pin(deadline.run(async {
+        *room.lock().await += 1;
+    }));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    tokio::time::advance(Duration::from_secs(6)).await;
+    drop(held);
+    assert!(waiting.await.is_none());
+    assert_eq!(*room.try_lock().unwrap(), 0, "expired move must not run");
+    drop(frame);
+    assert_eq!(budget.available_permits(), 4);
+}
+
 #[test]
 fn queued_frames_share_a_runtime_byte_budget_until_handling_finishes() {
     let total_budget = Arc::new(Semaphore::new(8));

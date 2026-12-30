@@ -14,6 +14,7 @@ pub(super) enum SendError {
 
 pub(super) struct QueuedFrame {
     pub(super) message: Message,
+    pub(super) queued_at: tokio::time::Instant,
     // 排队、等待鉴权和处理请求期间均持有预算，不能在出队时提前归还。
     pub(super) _budget: BytePermit,
 }
@@ -45,6 +46,7 @@ impl Sender {
         self.tx
             .try_send(QueuedFrame {
                 message,
+                queued_at: tokio::time::Instant::now(),
                 _budget: BytePermit {
                     _connection: connection,
                     _total: total,

@@ -1,9 +1,25 @@
 //! 单条连接的有界收发、请求分发与断连清理。
 
+use super::request_deadline::RequestDeadline;
 use super::transport::ConnectionTasks;
 use super::*;
 use anyhow::Context;
 use serde::Deserialize;
+
+impl RequestDeadline {
+    /// 只包住提交前的等待。取到锁或鉴权结果时再复查，避免同一次轮询内刚好到期。
+    async fn while_connected<T>(
+        self,
+        work: impl Future<Output = T>,
+        stop: &mut StopSignal,
+        disconnect: &mut watch::Receiver<bool>,
+    ) -> Option<T> {
+        let result = self
+            .run(lifecycle::while_connected(work, stop, disconnect))
+            .await??;
+        (!self.expired()).then_some(result)
+    }
+}
 
 pub(super) struct ConnectionContext {
     pub(super) idle_timeout: Duration,
@@ -170,12 +186,14 @@ where
                 .first_slot()
                 .expect("game registry must contain at least one handler");
             connected_slot = Some(Arc::clone(&slot));
-            let Some(mut room) = lifecycle::while_connected(
-                slot.room_service.lock(),
-                &mut stop_signal,
-                &mut disconnect_rx,
-            )
-            .await
+            let registration = RequestDeadline::from_enqueue(tokio::time::Instant::now());
+            let Some(mut room) = registration
+                .while_connected(
+                    slot.room_service.lock(),
+                    &mut stop_signal,
+                    &mut disconnect_rx,
+                )
+                .await
             else {
                 return Ok(());
             };
@@ -201,8 +219,13 @@ where
             };
             let inbound_queue::QueuedFrame {
                 message: frame,
+                queued_at,
                 _budget,
             } = frame;
+            let deadline = RequestDeadline::from_enqueue(queued_at);
+            if deadline.expired() {
+                break;
+            }
 
             let mut request = match from_message::<ClientRequest>(frame) {
                 Ok(Some(request)) => request,
@@ -228,12 +251,13 @@ where
             if let (Some(connected_slot), Some(cache)) =
                 (bound_slot.as_ref(), registry.user_room_claim_cache.as_ref())
             {
-                let Some(room) = lifecycle::while_connected(
-                    connected_slot.room_service.lock(),
-                    &mut stop_signal,
-                    &mut disconnect_rx,
-                )
-                .await
+                let Some(room) = deadline
+                    .while_connected(
+                        connected_slot.room_service.lock(),
+                        &mut stop_signal,
+                        &mut disconnect_rx,
+                    )
+                    .await
                 else {
                     break;
                 };
@@ -247,20 +271,21 @@ where
                         "SESSION",
                         async { cache.is_current_session(user_id, official_session).await },
                     );
-                    let Some(current) =
-                        lifecycle::while_connected(check, &mut stop_signal, &mut disconnect_rx)
-                            .await
+                    let Some(current) = deadline
+                        .while_connected(check, &mut stop_signal, &mut disconnect_rx)
+                        .await
                     else {
                         break;
                     };
                     let current = current??;
                     if !current {
-                        let Some(room) = lifecycle::while_connected(
-                            connected_slot.room_service.lock(),
-                            &mut stop_signal,
-                            &mut disconnect_rx,
-                        )
-                        .await
+                        let Some(room) = deadline
+                            .while_connected(
+                                connected_slot.room_service.lock(),
+                                &mut stop_signal,
+                                &mut disconnect_rx,
+                            )
+                            .await
                         else {
                             break;
                         };
@@ -308,12 +333,13 @@ where
                 } else {
                     share_type_public::WsResponseCode::NOT_LOGIN
                 };
-                let Some(room) = lifecycle::while_connected(
-                    fallback.room_service.lock(),
-                    &mut stop_signal,
-                    &mut disconnect_rx,
-                )
-                .await
+                let Some(room) = deadline
+                    .while_connected(
+                        fallback.room_service.lock(),
+                        &mut stop_signal,
+                        &mut disconnect_rx,
+                    )
+                    .await
                 else {
                     break;
                 };
@@ -333,12 +359,13 @@ where
                 && let Some(previous_game_id) = bound_game_id
                 && previous_game_id != join.game_id
             {
-                let Some(room) = lifecycle::while_connected(
-                    slot.room_service.lock(),
-                    &mut stop_signal,
-                    &mut disconnect_rx,
-                )
-                .await
+                let Some(room) = deadline
+                    .while_connected(
+                        slot.room_service.lock(),
+                        &mut stop_signal,
+                        &mut disconnect_rx,
+                    )
+                    .await
                 else {
                     break;
                 };
@@ -440,8 +467,9 @@ where
                     refresh_start_membership,
                 ))
             };
-            let Some(prepared) =
-                lifecycle::while_connected(preparation, &mut stop_signal, &mut disconnect_rx).await
+            let Some(prepared) = deadline
+                .while_connected(preparation, &mut stop_signal, &mut disconnect_rx)
+                .await
             else {
                 break;
             };
@@ -456,12 +484,13 @@ where
                 && bound_slot.is_none()
             {
                 connected_slot = Some(Arc::clone(&slot));
-                let Some(mut room) = lifecycle::while_connected(
-                    slot.room_service.lock(),
-                    &mut stop_signal,
-                    &mut disconnect_rx,
-                )
-                .await
+                let Some(mut room) = deadline
+                    .while_connected(
+                        slot.room_service.lock(),
+                        &mut stop_signal,
+                        &mut disconnect_rx,
+                    )
+                    .await
                 else {
                     break;
                 };
@@ -474,16 +503,17 @@ where
 
             // 房间状态与由它生成的消息按同一顺序提交。这里只写有界发送队列，
             // 不等待网络；后台游戏循环也须持有房间锁直到消息全部入队。
-            let Some((mut room, mut handler)) = lifecycle::while_connected(
-                async {
-                    let room = slot.room_service.lock().await;
-                    let handler = slot.handler.lock().await;
-                    (room, handler)
-                },
-                &mut stop_signal,
-                &mut disconnect_rx,
-            )
-            .await
+            let Some((mut room, mut handler)) = deadline
+                .while_connected(
+                    async {
+                        let room = slot.room_service.lock().await;
+                        let handler = slot.handler.lock().await;
+                        (room, handler)
+                    },
+                    &mut stop_signal,
+                    &mut disconnect_rx,
+                )
+                .await
             else {
                 break;
             };
@@ -703,11 +733,19 @@ where
                 bound_game_id = parsed_join.as_ref().map(|join| join.game_id);
             } else if provisional_slot.is_some() && !joined_room {
                 let provisional = provisional_slot.expect("checked above");
-                let (cleanup_dispatch, cleanup) = provisional
-                    .room_service
-                    .lock()
+                // 仍未取到锁就超时，交给断线出口清理已登记的临时会话。
+                let Some(mut room) = deadline
+                    .while_connected(
+                        provisional.room_service.lock(),
+                        &mut stop_signal,
+                        &mut disconnect_rx,
+                    )
                     .await
-                    .disconnect_with_cleanup_grace(session_id);
+                else {
+                    break;
+                };
+                let (cleanup_dispatch, cleanup) = room.disconnect_with_cleanup_grace(session_id);
+                drop(room);
                 connected_slot = None;
                 deliver(cleanup_dispatch, &senders).await?;
                 if let Some(cleanup) = cleanup {

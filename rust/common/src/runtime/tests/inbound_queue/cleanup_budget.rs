@@ -61,6 +61,7 @@ enum Disconnect {
     Abrupt,
     OutboundOverflow,
     InboundOverflow,
+    RequestDeadline,
     Stop,
 }
 
@@ -82,6 +83,11 @@ async fn outbound_overflow_returns_queued_bytes_before_room_cleanup_can_lock() {
 #[tokio::test]
 async fn inbound_overflow_returns_queued_bytes_before_room_cleanup_can_lock() {
     check_disconnect_releases_queue(Disconnect::InboundOverflow).await;
+}
+
+#[tokio::test]
+async fn request_deadline_returns_queued_bytes_while_room_is_locked() {
+    check_disconnect_releases_queue(Disconnect::RequestDeadline).await;
 }
 
 #[tokio::test]
@@ -187,6 +193,12 @@ async fn check_disconnect_releases_queue(end: Disconnect) {
             );
         }
         Disconnect::InboundOverflow => client.send(Message::Text("y".into())).await.unwrap(),
+        Disconnect::RequestDeadline => {
+            // 对端仍在线，未触及 60 秒空闲超时。
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            tokio::time::resume();
+        }
         Disconnect::Stop => stop.stop(),
     }
     tokio::time::timeout(Duration::from_secs(2), async {

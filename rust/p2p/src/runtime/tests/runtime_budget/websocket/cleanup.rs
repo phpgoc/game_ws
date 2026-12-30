@@ -6,6 +6,7 @@ enum Disconnect {
     Abrupt,
     OutboundOverflow,
     InboundOverflow,
+    RequestDeadline,
     Stop,
 }
 
@@ -27,6 +28,11 @@ async fn outbound_overflow_returns_inbound_budget_before_waiting_for_room_cleanu
 #[tokio::test]
 async fn inbound_overflow_returns_inbound_budget_before_waiting_for_room_cleanup() {
     check_disconnect(Disconnect::InboundOverflow).await;
+}
+
+#[tokio::test]
+async fn request_deadline_returns_inbound_budget_while_room_is_locked() {
+    check_disconnect(Disconnect::RequestDeadline).await;
 }
 
 #[tokio::test]
@@ -110,6 +116,12 @@ async fn check_disconnect(end: Disconnect) {
             )))
             .await
             .unwrap(),
+        Disconnect::RequestDeadline => {
+            // Ping 已获响应，未触及 60 秒空闲超时。
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            tokio::time::resume();
+        }
         Disconnect::Stop => {
             stop.send(true).unwrap();
         }
