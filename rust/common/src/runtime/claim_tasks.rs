@@ -8,12 +8,14 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Notify, Semaphore},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
     task::AbortHandle,
     time::Instant,
 };
 
 pub(crate) const MAX_RELEASES: usize = 16;
+// 容纳默认连接上限及一轮断线保留。限制整个生命周期，而非满载时丢弃退房清理。
+const MAX_TRACKED_CLAIMS: usize = 8_192;
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(2);
@@ -23,6 +25,7 @@ pub(crate) struct ClaimTasks {
     pending: AtomicUsize,
     finished: Notify,
     slots: OnceLock<Semaphore>,
+    reservations: OnceLock<Arc<Semaphore>>,
     shutdown_deadline: OnceLock<Instant>,
     failed: AtomicUsize,
 }
@@ -38,6 +41,22 @@ impl Drop for TaskCompletion {
 }
 
 impl ClaimTasks {
+    pub(crate) fn reserve(&self) -> Option<OwnedSemaphorePermit> {
+        self.reservations
+            .get_or_init(|| Arc::new(Semaphore::new(MAX_TRACKED_CLAIMS)))
+            .clone()
+            .try_acquire_owned()
+            .ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            reservations: OnceLock::from(Arc::new(Semaphore::new(capacity))),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn spawn(
         self: &Arc<Self>,
         work: impl Future<Output = ()> + Send + 'static,

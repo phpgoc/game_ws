@@ -63,16 +63,19 @@ impl UserRoomClaimCache for DelayedReleaseCache {
 }
 
 fn reservation(tasks: Arc<UserRoomClaimTasks>) -> Arc<UserRoomClaimReservation> {
-    Arc::new(UserRoomClaimReservation::new(
-        Arc::new(NoopClaimCache),
-        tasks,
-        UserRoomClaim {
-            user_id: 1,
-            game_id: GameId::DOMINOES,
-            room_key: "claim-expiration-test".to_owned(),
-            owner: "owner".to_owned(),
-        },
-    ))
+    Arc::new(
+        UserRoomClaimReservation::try_new(
+            Arc::new(NoopClaimCache),
+            tasks,
+            UserRoomClaim {
+                user_id: 1,
+                game_id: GameId::DOMINOES,
+                room_key: "claim-expiration-test".to_owned(),
+                owner: "owner".to_owned(),
+            },
+        )
+        .unwrap(),
+    )
 }
 
 #[tokio::test]
@@ -122,19 +125,22 @@ async fn close_games_waits_for_detached_claim_release_work() {
     let registry = crate::runtime::GameRegistry::new();
     let started = Arc::new(Notify::new());
     let finish = Arc::new(Notify::new());
-    let reservation = Arc::new(UserRoomClaimReservation::new(
-        Arc::new(DelayedReleaseCache {
-            started: Arc::clone(&started),
-            finish: Arc::clone(&finish),
-        }),
-        Arc::clone(&registry.user_room_claim_tasks),
-        UserRoomClaim {
-            user_id: 1,
-            game_id: GameId::DOMINOES,
-            room_key: "claim-shutdown-test".to_owned(),
-            owner: "owner".to_owned(),
-        },
-    ));
+    let reservation = Arc::new(
+        UserRoomClaimReservation::try_new(
+            Arc::new(DelayedReleaseCache {
+                started: Arc::clone(&started),
+                finish: Arc::clone(&finish),
+            }),
+            Arc::clone(&registry.user_room_claim_tasks),
+            UserRoomClaim {
+                user_id: 1,
+                game_id: GameId::DOMINOES,
+                room_key: "claim-shutdown-test".to_owned(),
+                owner: "owner".to_owned(),
+            },
+        )
+        .unwrap(),
+    );
     drop(reservation);
     started.notified().await;
 

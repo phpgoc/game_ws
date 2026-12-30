@@ -47,23 +47,23 @@ pub(crate) struct UserRoomClaimReservation {
     cache: Arc<dyn UserRoomClaimCache>,
     tasks: Arc<UserRoomClaimTasks>,
     pub(crate) claim: UserRoomClaim,
-    released: bool,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
     expiration_task: StdMutex<Option<AbortHandle>>,
 }
 
 impl UserRoomClaimReservation {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         cache: Arc<dyn UserRoomClaimCache>,
         tasks: Arc<UserRoomClaimTasks>,
         claim: UserRoomClaim,
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        Some(Self {
+            slot: Some(tasks.reserve()?),
             cache,
             tasks,
             claim,
-            released: false,
             expiration_task: StdMutex::new(None),
-        }
+        })
     }
 
     pub(crate) fn replace_expiration_task(&self, task: AbortHandle) {
@@ -96,26 +96,25 @@ impl UserRoomClaimReservation {
     }
 
     pub(super) fn mark_unclaimed(&mut self) {
-        self.released = true;
+        self.slot = None;
     }
 
     pub(crate) async fn release(&mut self) {
         self.cancel_expiration_task();
         release_claim(&self.tasks, self.cache.as_ref(), &self.claim).await;
-        self.released = true;
+        self.slot = None;
     }
 }
 
 impl Drop for UserRoomClaimReservation {
     fn drop(&mut self) {
         self.cancel_expiration_task();
-        if self.released {
-            return;
-        }
+        let Some(slot) = self.slot.take() else { return };
         let cache = Arc::clone(&self.cache);
         let tasks = Arc::clone(&self.tasks);
         let claim = self.claim.clone();
         self.tasks.spawn(async move {
+            let _slot = slot;
             release_claim(&tasks, cache.as_ref(), &claim).await;
         });
     }

@@ -34,20 +34,19 @@ pub(super) struct Reservation {
     context: DataContext,
     user: i32,
     owner: String,
-    released: bool,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
     release_tasks: Arc<ClaimReleaseTasks>,
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if self.released {
-            return;
-        }
+        let Some(slot) = self.slot.take() else { return };
         let user = self.user;
         let owner = self.owner.clone();
         let context = self.context.clone();
         let tasks = self.release_tasks.clone();
         self.release_tasks.spawn(async move {
+            let _slot = slot;
             tasks
                 .release(|| run(&context, game_room::release_user_room(user, &owner)))
                 .await;
@@ -84,7 +83,7 @@ async fn release_claim(reservation: Arc<Reservation>) {
                 )
             })
             .await;
-        reservation.released = true;
+        reservation.slot = None;
     }
 }
 
@@ -265,15 +264,17 @@ pub(super) async fn authorize(
             )
         };
         let prior_owner = previous.as_ref().map(|held| held.owner.clone());
-        let mut reservation = previous.unwrap_or_else(|| {
+        let mut reservation = if let Some(previous) = previous {
+            previous
+        } else {
             Arc::new(Reservation {
+                slot: Some(release_tasks.reserve().ok_or_else(deny)?),
                 context: context.clone(),
                 user,
                 owner: format!("p2p-{:032x}", rand::random::<u128>()),
-                released: false,
                 release_tasks,
             })
-        });
+        };
         let outcome = run(
             context,
             game_room::claim_user_room(
@@ -293,7 +294,7 @@ pub(super) async fn authorize(
             )
             && let Some(candidate) = Arc::get_mut(&mut reservation)
         {
-            candidate.released = true;
+            candidate.slot = None;
         }
         match outcome {
             Ok(UserRoomClaimResult::Claimed) => Ok((auth.has_active_membership, reservation)),

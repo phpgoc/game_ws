@@ -49,7 +49,7 @@ async fn test_reservation() -> Arc<Reservation> {
         context: test_context().await,
         user: 7,
         owner: "test-owner".to_owned(),
-        released: true,
+        slot: None,
         release_tasks: Arc::new(ClaimReleaseTasks::default()),
     })
 }
@@ -196,7 +196,7 @@ async fn shutdown_releases_online_and_away_seats_after_other_releases_finish() {
                 context: context.clone(),
                 user,
                 owner,
-                released: false,
+                slot: Some(tasks.reserve().unwrap()),
                 release_tasks: tasks.clone(),
             }),
         );

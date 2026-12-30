@@ -64,6 +64,28 @@ async fn wait_until(test: impl Fn() -> bool) {
 }
 
 #[tokio::test]
+async fn disconnected_departure_still_counts_until_cleanup_returns_its_slot() {
+    let mut registry = GameRegistry::new();
+    let tasks = Arc::new(crate::runtime::UserRoomClaimTasks::with_capacity(1));
+    registry.user_room_claim_tasks = tasks.clone();
+    let mut server = Server::start_with_registry(registry, true).await;
+    let mut first = begin_departure(&mut server, Routes::QUIT).await;
+    first.close(None).await.unwrap();
+    let mut next = server.client().await;
+    join(&mut next, GameId::DOMINOES, "pending").await;
+    // 满额时连缓存占房请求都不能开始。pending 请求一旦被发起将保持挂起。
+    response(&mut next, Routes::JOIN, WsResponseCode::NO_PERMISSION).await;
+    assert!(server.begun.try_recv().is_err());
+    server.probe.release.add_permits(1);
+    wait_until(|| tasks.reserve().is_some()).await;
+    join(&mut next, GameId::DOMINOES, "replacement").await;
+    response(&mut next, Routes::JOIN, WsResponseCode::JOINED).await;
+    assert!(tasks.reserve().is_none());
+    server.finish().await;
+    assert!(tasks.reserve().is_some());
+}
+
+#[tokio::test]
 async fn quit_disconnect_frees_connection_before_cache_release_finishes() {
     check_pending_release(Routes::QUIT, false).await;
 }

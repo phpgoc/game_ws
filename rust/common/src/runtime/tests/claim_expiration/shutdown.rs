@@ -77,16 +77,19 @@ async fn rooms(
         )
         .unwrap();
         assert!(room.room_exists(&key));
-        room.attach_claim(Arc::new(UserRoomClaimReservation::new(
-            cache.clone(),
-            registry.user_room_claim_tasks.clone(),
-            UserRoomClaim {
-                user_id,
-                game_id: GameId::LANDLORD,
-                room_key: key,
-                owner: format!("owner-{user_id}"),
-            },
-        )));
+        room.attach_claim(Arc::new(
+            UserRoomClaimReservation::try_new(
+                cache.clone(),
+                registry.user_room_claim_tasks.clone(),
+                UserRoomClaim {
+                    user_id,
+                    game_id: GameId::LANDLORD,
+                    room_key: key,
+                    owner: format!("owner-{user_id}"),
+                },
+            )
+            .unwrap(),
+        ));
     }
     drop(room);
     (registry, events, finish)

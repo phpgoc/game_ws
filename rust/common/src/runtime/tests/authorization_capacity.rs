@@ -142,7 +142,10 @@ impl Server {
     }
 
     async fn start_with_session_checks(check_sessions: bool) -> Self {
-        let mut registry = GameRegistry::new();
+        Self::start_with_registry(GameRegistry::new(), check_sessions).await
+    }
+
+    async fn start_with_registry(mut registry: GameRegistry, check_sessions: bool) -> Self {
         assert_eq!(registry.authorization_slots.available_permits(), 64);
         let slots = Arc::new(Semaphore::new(1));
         registry.authorization_slots = Arc::clone(&slots);

@@ -848,7 +848,9 @@ async fn claim_authorized_room(
     let prior_owner = previous.as_ref().map(|r| r.claim.owner.clone());
     // 重连暂时借用原占房。只有房间和所有在途 JOIN 都放弃该对象才释放它。
     let fresh = previous.is_none();
-    let mut reservation = previous.unwrap_or_else(|| {
+    let mut reservation = if let Some(previous) = previous {
+        previous
+    } else {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let claim = UserRoomClaim {
@@ -857,12 +859,17 @@ async fn claim_authorized_room(
             room_key: join.password.clone(),
             owner: format!("{server_id}-{session_id}-{seq}"),
         };
-        Arc::new(UserRoomClaimReservation::new(
+        let Some(reservation) = UserRoomClaimReservation::try_new(
             Arc::clone(cache),
             Arc::clone(&registry.user_room_claim_tasks),
             claim,
-        ))
-    });
+        ) else {
+            authorization.can_create_room = false;
+            authorization.can_join_existing_room = false;
+            return (authorization, None, None);
+        };
+        Arc::new(reservation)
+    };
     let outcome = cache
         .claim(
             reservation.claim.clone(),
