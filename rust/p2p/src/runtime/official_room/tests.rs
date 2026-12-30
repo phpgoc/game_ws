@@ -1,6 +1,9 @@
 use super::*;
 use share_type_public::r#const::ROOM_RECONNECT_GRACE;
 
+#[path = "tests/admission.rs"]
+mod admission;
+
 fn test_key() -> RoomKey {
     RoomKey {
         game: "xiangqi".to_owned(),
@@ -8,16 +11,19 @@ fn test_key() -> RoomKey {
     }
 }
 
-async fn test_reservation() -> Arc<Reservation> {
-    let context = DataContext::connect(&data::config::DataConfig {
+async fn test_context() -> DataContext {
+    DataContext::connect(&data::config::DataConfig {
         database_url: "sqlite::memory:".into(),
         max_connections: 1,
         ..Default::default()
     })
     .await
-    .unwrap();
+    .unwrap()
+}
+
+async fn test_reservation() -> Arc<Reservation> {
     Arc::new(Reservation {
-        context,
+        context: test_context().await,
         user: 7,
         owner: "test-owner".to_owned(),
         released: true,

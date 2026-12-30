@@ -269,8 +269,7 @@ pub(super) async fn authorize(
         game: game.to_owned(),
         room: key.room.clone(),
     };
-    tokio::time::timeout(AUTHORIZATION_TIMEOUT, async {
-        let _permit = slots.acquire_owned().await.map_err(|_| deny())?;
+    authorization::bounded(slots, async {
         let auth = run(context, game_room::authorize(session, GameId::P2P))
             .await
             .map_err(|_| deny())?;
@@ -318,7 +317,7 @@ pub(super) async fn authorize(
         }
     })
     .await
-    .unwrap_or_else(|_| Err(deny()))
+    .unwrap_or_else(|| Err(deny()))
 }
 
 /// 签发或续期 TURN 前验证双方仍持有原占房，重新登录后旧连接失效。
@@ -327,7 +326,7 @@ pub(super) async fn current(
     state: &Arc<Mutex<SignalingState>>,
     session: SessionId,
 ) -> bool {
-    let claims = {
+    let (slots, pairing, claims) = {
         let state = state.lock().await;
         let Some(member) = state.memberships.get(&session) else {
             return false;
@@ -342,22 +341,39 @@ pub(super) async fn current(
             };
             claims.push((peer.session_id, claim.user, claim.owner.clone()));
         }
-        claims
+        (
+            state.turn_permission_slots.clone(),
+            room.pairing_id.clone(),
+            claims,
+        )
     };
-    for (_, user, owner) in &claims {
-        if !run(context, game_room::owns_user_room(*user, owner))
-            .await
-            .unwrap_or(false)
-        {
-            return false;
+    authorization::bounded(slots, async {
+        for (_, user, owner) in &claims {
+            if !run(context, game_room::owns_user_room(*user, owner))
+                .await
+                .unwrap_or(false)
+            {
+                return false;
+            }
         }
-    }
-    let state = state.lock().await;
-    claims.iter().all(|(id, _, owner)| {
-        state
-            .claims
-            .active
-            .get(id)
-            .is_some_and(|current| current.owner == *owner)
+        let state = state.lock().await;
+        let Some(room) = state
+            .memberships
+            .get(&session)
+            .and_then(|member| state.rooms.get(&member.key))
+        else {
+            return false;
+        };
+        // 排队或复核期间另一位玩家可能刚入房，不能把单人时的结果用于新配对。
+        room.pairing_id == pairing
+            && claims.iter().all(|(id, _, owner)| {
+                state
+                    .claims
+                    .active
+                    .get(id)
+                    .is_some_and(|current| current.owner == *owner)
+            })
     })
+    .await
+    .unwrap_or(false)
 }
