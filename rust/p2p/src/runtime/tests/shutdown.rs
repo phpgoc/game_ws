@@ -15,8 +15,6 @@ mod configuration;
 mod handshake_capacity;
 #[path = "ordering.rs"]
 mod ordering;
-#[path = "preflight.rs"]
-mod preflight;
 #[path = "stop_signal.rs"]
 mod stop_signal;
 
