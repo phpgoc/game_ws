@@ -56,6 +56,24 @@ impl Drop for Reservation {
 }
 
 pub(super) async fn release(reservation: Arc<Reservation>) {
+    // LEAVE 随连接取消，但已经受理的退房不能重新排队或重置超时。
+    // 先在当前任务尝试释放；遇到等待才把同一笔工作移交停服时会排空的任务组。
+    let tasks = Arc::clone(&reservation.release_tasks);
+    let mut work = Box::pin(release_claim(reservation));
+    if futures_util::poll!(&mut work).is_ready() {
+        return;
+    }
+    let (finished, wait) = tokio::sync::oneshot::channel();
+    tasks.spawn(async move {
+        work.await;
+        let _ = finished.send(());
+    });
+    if wait.await.is_err() {
+        tasks.record_failure();
+    }
+}
+
+async fn release_claim(reservation: Arc<Reservation>) {
     if let Ok(mut reservation) = Arc::try_unwrap(reservation) {
         reservation
             .release_tasks
@@ -170,7 +188,7 @@ impl Claims {
                 state.claims.expire_away(&timer_key, position, session)
             };
             if let Some(expired) = expired {
-                release(expired).await;
+                release_claim(expired).await;
             }
         });
         if let Some(task) = task {
@@ -204,7 +222,7 @@ impl Claims {
         );
         release_tasks.begin_shutdown();
         futures_util::stream::iter(reservations)
-            .for_each_concurrent(claim_tasks::MAX_RELEASES, release)
+            .for_each_concurrent(claim_tasks::MAX_RELEASES, release_claim)
             .await;
         release_tasks.drain().await;
     }

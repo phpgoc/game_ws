@@ -216,15 +216,8 @@ async fn shutdown_releases_online_and_away_seats_after_other_releases_finish() {
         .clone()
         .unwrap();
     // 用已经在途的释放占满名额，停服不能绕过它们，也不能保留重连定时器。
-    let gate = Arc::new(Semaphore::new(0));
-    let mut occupied = Box::pin(futures_util::future::join_all(
-        (0..claim_tasks::MAX_RELEASES).map(|_| {
-            tasks.release(|| async {
-                gate.acquire().await.unwrap().forget();
-                Ok::<_, ()>(true)
-            })
-        }),
-    ));
+    let gate = Semaphore::new(0);
+    let mut occupied = Box::pin(occupy_release_slots(&tasks, &gate));
     assert!(futures_util::poll!(&mut occupied).is_pending());
     let mut shutdown = Box::pin(claims.shutdown());
     assert!(futures_util::poll!(&mut shutdown).is_pending());
@@ -255,6 +248,66 @@ async fn shutdown_releases_online_and_away_seats_after_other_releases_finish() {
             .unwrap()
         );
     }
+    context.close().await;
+}
+
+async fn occupy_release_slots(tasks: &ClaimReleaseTasks, gate: &Semaphore) {
+    futures_util::future::join_all((0..claim_tasks::MAX_RELEASES).map(|_| {
+        tasks.release(|| async {
+            gate.acquire().await.unwrap().forget();
+            Ok::<_, ()>(true)
+        })
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn cancelled_leave_keeps_its_place_in_the_release_queue() {
+    let context = test_context().await;
+    let (user, session) = test_session(&context, "leaving-peer").await;
+    let state = Arc::new(Mutex::new(SignalingState::default()));
+    let tasks = state.lock().await.claims.release_tasks.clone();
+    let (disconnect, _) = watch::channel(false);
+    let (sender, _rx) = message_channel(4, MAX_OUTBOUND_BYTES, disconnect);
+    let Ok((_, seat)) = authorize(
+        &context,
+        &state,
+        Arc::new(Semaphore::new(1)),
+        &test_key(),
+        Some(&session),
+        &sender,
+    )
+    .await
+    else {
+        panic!("a real session must acquire its room");
+    };
+    let owner = seat.owner.clone();
+    let gate = Semaphore::new(0);
+    let mut occupied = Box::pin(occupy_release_slots(&tasks, &gate));
+    assert!(futures_util::poll!(&mut occupied).is_pending());
+
+    // 退房先排队，另一笔清理随后排队。连接取消时不能把第一笔重新排到队尾。
+    let mut leaving = Box::pin(release(seat));
+    assert!(futures_util::poll!(&mut leaving).is_pending());
+    let mut later = Box::pin(tasks.release(|| async {
+        assert!(
+            !run(&context, game_room::owns_user_room(user, &owner))
+                .await
+                .unwrap(),
+            "cancelled LEAVE lost the first free release slot"
+        );
+        Ok::<_, ()>(true)
+    }));
+    assert!(futures_util::poll!(&mut later).is_pending());
+    drop(leaving);
+    gate.add_permits(1);
+    assert!(futures_util::poll!(&mut occupied).is_pending());
+    tokio::time::timeout(Duration::from_secs(1), later)
+        .await
+        .unwrap();
+    gate.add_permits(claim_tasks::MAX_RELEASES - 1);
+    occupied.await;
+    tasks.drain().await;
     context.close().await;
 }
 
