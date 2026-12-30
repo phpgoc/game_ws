@@ -63,6 +63,9 @@ where
     let mut websocket_config = WebSocketConfig::default();
     websocket_config.max_message_size = Some(64 * 1024);
     websocket_config.max_frame_size = Some(16 * 1024);
+    websocket_config.read_buffer_size = budgeted_io::READ_CHUNK_BYTES;
+    let (stream, read_budget) =
+        budgeted_io::BudgetedIo::new(stream, Arc::clone(&registry.inbound_transport));
     let ws = tokio::select! {
         biased;
         _ = stop_signal.stopped() => return Ok(()),
@@ -98,7 +101,10 @@ where
         async move {
             let mut rate_limiter = MessageRateLimiter::new();
             loop {
-                let frame = match tokio::time::timeout(idle_timeout, source.next()).await {
+                let frame = match read_budget
+                    .read_with_timeout(idle_timeout, source.next())
+                    .await
+                {
                     Ok(Some(Ok(frame))) => frame,
                     Ok(Some(Err(error))) => {
                         diagnostics::connection_reset(session_id, peer, &error);
@@ -126,6 +132,8 @@ where
                     Message::Ping(_) | Message::Pong(_) => continue,
                     _ => {}
                 }
+                // 消息入队后由应用层预算继续计费。未完成的后续分片仍留在传输预算内。
+                let _transport = read_budget.take();
                 if let Err(error) = incoming_tx.try_send(frame) {
                     let reason = match error {
                         inbound_queue::SendError::Full => "full",
@@ -138,6 +146,7 @@ where
                     break;
                 }
             }
+            read_budget.clear();
         },
         reader_disconnect,
     );

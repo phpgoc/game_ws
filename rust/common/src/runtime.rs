@@ -51,6 +51,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 mod accept_retry;
 mod authorization;
+mod budgeted_io;
 mod delivery;
 mod diagnostics;
 mod heartbeat;

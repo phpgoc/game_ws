@@ -74,6 +74,75 @@ async fn budget_is(budget: &Semaphore, expected: usize) {
 }
 
 #[tokio::test]
+async fn unfinished_frames_share_transport_capacity_and_stop_unblocks_all_readers() {
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+
+    let mut registry = GameRegistry::new();
+    let transport = registry.inbound_transport.clone();
+    let application = registry.inbound_budget.clone();
+    assert!(!Arc::ptr_eq(&application, &transport));
+    let capacity = transport.available_permits();
+    registry
+        .register(Handler {
+            entered: Arc::new(Notify::new()),
+        })
+        .unwrap();
+    let (stop, signal) = runtime_stop_channel();
+    let (ready, listening) = std::sync::mpsc::sync_channel(1);
+    let task = tokio::spawn(run_multi_game_runtime_until_stopped_with_ready(
+        RuntimeConfig {
+            service_name: "fragment-capacity",
+            listen_addr: "127.0.0.1:0".into(),
+            idle_timeout: Duration::from_secs(60),
+            heartbeat_interval: Duration::from_secs(20),
+        },
+        registry,
+        signal,
+        ready,
+    ));
+    let stats = tokio::task::spawn_blocking(move || {
+        listening.recv_timeout(Duration::from_secs(2)).unwrap()
+    })
+    .await
+    .unwrap();
+    let url = format!("ws://{}", stats.listen_addr());
+    let (mut first, _) = connect_async(&url).await.unwrap();
+    let (mut second, _) = connect_async(&url).await.unwrap();
+    let reserved = transport
+        .clone()
+        .try_acquire_many_owned((capacity - 12 * 1024) as u32)
+        .unwrap();
+    for client in [&mut first, &mut second] {
+        client
+            .send(Message::Frame(Frame::message(
+                vec![b'x'; 8192],
+                OpCode::Data(Data::Text),
+                false,
+            )))
+            .await
+            .unwrap();
+    }
+    budget_is(&transport, 0).await;
+    assert_eq!(stats.client_count().await, 2);
+    assert_eq!(
+        application.available_permits(),
+        super::super::MAX_TOTAL_BYTES
+    );
+    stop.stop();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(stats.client_count().await, 0);
+    drop(reserved);
+    assert_eq!(transport.available_permits(), capacity);
+}
+
+#[tokio::test]
 async fn connections_share_inbound_bytes_and_disconnect_returns_their_charge() {
     check_runtime_budget(false).await;
 }

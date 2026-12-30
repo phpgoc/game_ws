@@ -1,3 +1,4 @@
+//! 牌桌和 P2P 信令共用的 WebSocket 入站传输额度和分片接收期限。
 use std::{
     collections::VecDeque,
     future::Future,

@@ -39,6 +39,7 @@ use tokio::sync::mpsc;
 
 mod accept_retry;
 mod authorization;
+#[path = "../../common/src/runtime/budgeted_io.rs"]
 mod budgeted_io;
 mod connection_tasks;
 mod diagnostics;
