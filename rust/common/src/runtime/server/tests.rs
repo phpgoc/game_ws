@@ -6,7 +6,7 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -58,7 +58,7 @@ fn contained<T>(result: std::thread::Result<T>) -> Option<T> {
     }
 }
 
-struct LeaseHealthCache(Arc<AtomicBool>);
+struct LeaseHealthCache(Box<dyn Fn() -> UserRoomClaimFuture<bool> + Send + Sync>);
 
 impl UserRoomClaimCache for LeaseHealthCache {
     fn claim(
@@ -79,8 +79,7 @@ impl UserRoomClaimCache for LeaseHealthCache {
     }
 
     fn verify_server_lease(&self) -> UserRoomClaimFuture<bool> {
-        let healthy = Arc::clone(&self.0);
-        Box::pin(async move { Ok(healthy.load(Ordering::Acquire)) })
+        (self.0)()
     }
 }
 
@@ -109,15 +108,17 @@ impl GameHandler for LeaseHealthHandler {
     }
 }
 
-#[tokio::test]
-async fn lost_official_room_lease_disconnects_existing_connections_and_drains() {
-    let healthy = Arc::new(AtomicBool::new(true));
+async fn lease_server(
+    verify: impl Fn() -> UserRoomClaimFuture<bool> + Send + Sync + 'static,
+) -> (
+    RuntimeStopHandle,
+    RuntimeStats,
+    tokio::task::JoinHandle<anyhow::Result<RuntimeStats>>,
+) {
     let mut registry = GameRegistry::new();
     registry.register(LeaseHealthHandler).unwrap();
-    let registry = registry.with_user_room_claim_cache(
-        "lease-test",
-        Arc::new(LeaseHealthCache(Arc::clone(&healthy))),
-    );
+    let registry = registry
+        .with_user_room_claim_cache("lease-test", Arc::new(LeaseHealthCache(Box::new(verify))));
     let (stop, signal) = runtime_stop_channel();
     let (ready, listening) = std::sync::mpsc::sync_channel(1);
     let runtime = tokio::spawn(run_multi_game_runtime_until_stopped_with_ready(
@@ -136,6 +137,37 @@ async fn lost_official_room_lease_disconnects_existing_connections_and_drains() 
     })
     .await
     .unwrap();
+    (stop, stats, runtime)
+}
+
+async fn next_lease_check() {
+    tokio::time::pause();
+    tokio::time::advance(OFFICIAL_ROOM_LEASE_CHECK_INTERVAL).await;
+    tokio::time::resume();
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_poll_runs_one_due_check_then_keeps_the_original_cadence() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let cache = LeaseHealthCache(Box::new(move || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(true) })
+    }));
+    let mut monitor = Box::pin(wait_for_lease_loss(Some(&cache), "delayed-lease"));
+    assert!(futures_util::poll!(&mut monitor).is_pending());
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    tokio::time::advance(OFFICIAL_ROOM_LEASE_CHECK_INTERVAL * 2 + Duration::from_secs(1)).await;
+    assert!(futures_util::poll!(&mut monitor).is_pending());
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    tokio::time::advance(OFFICIAL_ROOM_LEASE_CHECK_INTERVAL - Duration::from_secs(1)).await;
+    assert!(futures_util::poll!(&mut monitor).is_pending());
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn lost_official_room_lease_disconnects_existing_connections_and_drains() {
+    let (stop, stats, runtime) = lease_server(|| Box::pin(async { Ok(false) })).await;
     // 真实 TCP 握手和服务端登记期间不能自动推进虚拟时钟，否则可能先触发握手或空闲超时。
     let _client = tokio::time::timeout(Duration::from_secs(2), async {
         let (client, _) = connect_async(format!("ws://{}", stats.listen_addr()))
@@ -150,10 +182,7 @@ async fn lost_official_room_lease_disconnects_existing_connections_and_drains() 
     .expect("websocket registered before simulating lease loss");
     assert_eq!(stats.client_count().await, 1);
 
-    tokio::time::pause();
-    healthy.store(false, Ordering::Release);
-    tokio::time::advance(OFFICIAL_ROOM_LEASE_CHECK_INTERVAL).await;
-    tokio::time::resume();
+    next_lease_check().await;
 
     let stopped = tokio::time::timeout(Duration::from_secs(2), runtime)
         .await
@@ -163,6 +192,124 @@ async fn lost_official_room_lease_disconnects_existing_connections_and_drains() 
     assert_eq!(stopped.client_count().await, 0);
     assert!(TcpStream::connect(stopped.listen_addr()).await.is_err());
     drop(stop);
+}
+
+#[tokio::test]
+async fn stalled_lease_check_does_not_delay_explicit_stop() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let checking = started.clone();
+    let (stop, stats, runtime) = lease_server(move || {
+        checking.notify_one();
+        Box::pin(std::future::pending())
+    })
+    .await;
+    let _client = connect_async(format!("ws://{}", stats.listen_addr()))
+        .await
+        .unwrap();
+    next_lease_check().await;
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    stop.stop();
+    tokio::time::timeout(Duration::from_secs(2), runtime)
+        .await
+        .expect("stop must not wait for the lease deadline")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stats.client_count().await, 0);
+    assert!(TcpStream::connect(stats.listen_addr()).await.is_err());
+}
+
+#[tokio::test]
+async fn pending_lease_check_allows_handshakes_but_still_stops_on_loss() {
+    let (started, mut checks) = tokio::sync::mpsc::unbounded_channel();
+    let (_stop, stats, runtime) = lease_server(move || {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        started.send(reply).unwrap();
+        Box::pin(async move { Ok(result.await.unwrap()) })
+    })
+    .await;
+    let url = format!("ws://{}", stats.listen_addr());
+    let _first = connect_async(&url).await.unwrap();
+    next_lease_check().await;
+    let reply = tokio::time::timeout(Duration::from_secs(2), checks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let _second = tokio::time::timeout(Duration::from_secs(2), connect_async(&url))
+        .await
+        .expect("slow cache must not freeze the listener")
+        .unwrap();
+    assert!(checks.try_recv().is_err());
+    reply
+        .send(false)
+        .expect("accept must not cancel or restart lease verification");
+    tokio::time::timeout(Duration::from_secs(2), runtime)
+        .await
+        .expect("lost lease stops the listener")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stats.client_count().await, 0);
+    assert!(TcpStream::connect(stats.listen_addr()).await.is_err());
+}
+
+#[tokio::test]
+async fn listener_activity_does_not_extend_a_stalled_lease_deadline() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let checking = started.clone();
+    let (_stop, stats, runtime) = lease_server(move || {
+        checking.notify_one();
+        Box::pin(std::future::pending())
+    })
+    .await;
+    let url = format!("ws://{}", stats.listen_addr());
+    let _first = connect_async(&url).await.unwrap();
+    next_lease_check().await;
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(AUTHORIZATION_TIMEOUT / 2).await;
+    tokio::time::resume();
+    let _second = tokio::time::timeout(Duration::from_secs(2), connect_async(&url))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(AUTHORIZATION_TIMEOUT / 2).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(2), runtime)
+        .await
+        .expect("accept must not reset the original lease deadline")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stats.client_count().await, 0);
+    assert!(TcpStream::connect(stats.listen_addr()).await.is_err());
+}
+
+#[tokio::test]
+async fn lease_callback_failures_follow_normal_connection_cleanup() {
+    for panics in [false, true] {
+        let (_stop, stats, runtime) = lease_server(move || {
+            if panics {
+                panic!("test lease callback panic");
+            }
+            Box::pin(async { anyhow::bail!("test lease backend unavailable") })
+        })
+        .await;
+        let _client = connect_async(format!("ws://{}", stats.listen_addr()))
+            .await
+            .unwrap();
+        next_lease_check().await;
+        tokio::time::timeout(Duration::from_secs(2), runtime)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(stats.client_count().await, 0);
+        assert_eq!(stats.connection_slots.available_permits(), MAX_CONNECTIONS);
+        assert!(TcpStream::connect(stats.listen_addr()).await.is_err());
+    }
 }
 
 #[tokio::test]

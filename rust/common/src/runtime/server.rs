@@ -213,37 +213,35 @@ pub(super) async fn run_game_registry_runtime(
     let mut handshake_limit_diagnostics = diagnostics::ConnectionLimitDiagnostics::new();
     let mut connections = JoinSet::new();
     let mut events = ListenerEvents::new();
-    let lease_check_enabled = registry.user_room_claim_cache.is_some();
-    let mut lease_check_tick = tokio::time::interval(OFFICIAL_ROOM_LEASE_CHECK_INTERVAL);
-    lease_check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    lease_check_tick.tick().await;
+    // 跨多次 accept / 回收保留同一个检查和截止时间，不阻塞监听，也不派生脱管任务。
+    let mut lease_loss = Box::pin(wait_for_lease_loss(
+        registry.user_room_claim_cache.as_deref(),
+        config.service_name,
+    ));
 
     enum AcceptEvent {
         Accepted(std::io::Result<(tokio::net::TcpStream, SocketAddr)>),
         RetryElapsed,
-        VerifyOfficialRoomLease,
     }
     loop {
         let event = match events
             .next(
                 async {
-                    tokio::select! {
-                        biased;
-                        _ = lease_check_tick.tick(), if lease_check_enabled => {
-                            AcceptEvent::VerifyOfficialRoomLease
-                        }
-                        event = async {
-                            if accept_retry.is_waiting() {
-                                accept_retry.wait().await;
-                                AcceptEvent::RetryElapsed
-                            } else {
-                                AcceptEvent::Accepted(listener.accept().await)
-                            }
-                        } => event,
+                    if accept_retry.is_waiting() {
+                        accept_retry.wait().await;
+                        AcceptEvent::RetryElapsed
+                    } else {
+                        AcceptEvent::Accepted(listener.accept().await)
                     }
                 },
                 &mut connections,
-                stop_signal.stopped(),
+                async {
+                    tokio::select! {
+                        biased;
+                        _ = stop_signal.stopped() => {}
+                        _ = &mut lease_loss => stop_signal.request_stop(),
+                    }
+                },
             )
             .await
         {
@@ -258,30 +256,6 @@ pub(super) async fn run_game_registry_runtime(
             AcceptEvent::RetryElapsed => {
                 accept_retry.retry();
                 continue;
-            }
-            AcceptEvent::VerifyOfficialRoomLease => {
-                let cache = registry
-                    .user_room_claim_cache
-                    .as_ref()
-                    .expect("lease checks are enabled only with a claim cache");
-                match tokio::time::timeout(AUTHORIZATION_TIMEOUT, cache.verify_server_lease()).await
-                {
-                    Ok(Ok(true)) => continue,
-                    Ok(Ok(false)) => {
-                        error!(
-                            service = config.service_name,
-                            "official room server lease was lost; stopping service"
-                        );
-                    }
-                    Ok(Err(error)) => {
-                        error!(service = config.service_name, %error, "official room server lease check failed; stopping service");
-                    }
-                    Err(error) => {
-                        error!(service = config.service_name, %error, "official room server lease check timed out; stopping service");
-                    }
-                }
-                stop_signal.request_stop();
-                break;
             }
             AcceptEvent::Accepted(Ok(connection)) => {
                 accept_retry.reset();
@@ -345,6 +319,8 @@ pub(super) async fn run_game_registry_runtime(
         ));
     }
 
+    // 外部停服可能打断进行中的检查，先归还它持有的缓存连接与租约锁再排空房间。
+    drop(lease_loss);
     if let Some(rejected_connections) = connection_limit_diagnostics.finish() {
         report_admission_limit(
             rejected_connections,
@@ -374,6 +350,56 @@ pub(super) async fn run_game_registry_runtime(
     // 等待期间不持有房间锁，允许已派发任务完成创建、结算及首次结束标记。
     lifecycle::close_games(&registry).await?;
     Ok(stats)
+}
+
+async fn wait_for_lease_loss(cache: Option<&dyn UserRoomClaimCache>, service: &'static str) {
+    let Some(cache) = cache else {
+        return std::future::pending().await;
+    };
+    // 直接安排首次检查，避免忽略首个 tick 时因调度延迟跳过整个检查周期。
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + OFFICIAL_ROOM_LEASE_CHECK_INTERVAL,
+        OFFICIAL_ROOM_LEASE_CHECK_INTERVAL,
+    );
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let check = async { cache.verify_server_lease().await };
+        let Ok(result) = tokio::time::timeout(
+            AUTHORIZATION_TIMEOUT,
+            AssertUnwindSafe(check).catch_unwind(),
+        )
+        .await
+        else {
+            error!(
+                service,
+                "official room server lease check timed out; stopping service"
+            );
+            return;
+        };
+        match result {
+            Ok(Ok(true)) => continue,
+            Ok(Ok(false)) => error!(
+                service,
+                "official room server lease was lost; stopping service"
+            ),
+            Ok(Err(error)) => {
+                error!(
+                    service,
+                    "official room server lease check failed; stopping service"
+                );
+                let _ = catch_callback(|| drop(error));
+            }
+            Err(panic) => {
+                error!(
+                    service,
+                    "official room server lease check panicked; stopping service"
+                );
+                discard_callback_panic(panic);
+            }
+        }
+        return;
+    }
 }
 
 async fn supervise_connection(
