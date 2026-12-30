@@ -109,7 +109,7 @@ impl GameHandler for LeaseHealthHandler {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn lost_official_room_lease_disconnects_existing_connections_and_drains() {
     let healthy = Arc::new(AtomicBool::new(true));
     let mut registry = GameRegistry::new();
@@ -136,13 +136,24 @@ async fn lost_official_room_lease_disconnects_existing_connections_and_drains() 
     })
     .await
     .unwrap();
-    let (_client, _) = connect_async(format!("ws://{}", stats.listen_addr()))
-        .await
-        .unwrap();
+    // 真实 TCP 握手和服务端登记期间不能自动推进虚拟时钟，否则可能先触发握手或空闲超时。
+    let _client = tokio::time::timeout(Duration::from_secs(2), async {
+        let (client, _) = connect_async(format!("ws://{}", stats.listen_addr()))
+            .await
+            .unwrap();
+        while stats.client_count().await == 0 {
+            tokio::task::yield_now().await;
+        }
+        client
+    })
+    .await
+    .expect("websocket registered before simulating lease loss");
     assert_eq!(stats.client_count().await, 1);
 
+    tokio::time::pause();
     healthy.store(false, Ordering::Release);
     tokio::time::advance(OFFICIAL_ROOM_LEASE_CHECK_INTERVAL).await;
+    tokio::time::resume();
 
     let stopped = tokio::time::timeout(Duration::from_secs(2), runtime)
         .await
